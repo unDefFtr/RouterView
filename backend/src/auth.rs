@@ -1001,7 +1001,7 @@ fn write_setup_token_file(path: &FsPath, token: &str) -> Result<(), AppError> {
         file.write_all(token.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        std::fs::rename(&temporary_path, path)?;
+        crate::platform_fs::atomic_replace(&temporary_path, path)?;
         Ok(())
     })();
 

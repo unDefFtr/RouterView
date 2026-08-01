@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,24 +34,17 @@ impl DatabaseLock {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if error
-                .raw_os_error()
-                .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN)
-            {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        set_private_file_mode(&mut options);
+        let file = options.open(&path)?;
+        set_private_permissions(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(DatabaseError::InUse(database_path.to_path_buf()));
             }
-            return Err(DatabaseError::Io(error));
+            Err(error) => return Err(DatabaseError::Io(error.into())),
         }
         file.set_len(0)?;
         writeln!(&file, "{}", std::process::id())?;
@@ -58,7 +55,7 @@ impl DatabaseLock {
 
 impl Drop for DatabaseLock {
     fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self._file.unlock();
     }
 }
 
@@ -221,7 +218,7 @@ pub fn restore_database(
         sync_file(&temporary)?;
         set_private_permissions(&temporary)?;
         remove_sqlite_sidecars(target)?;
-        fs::rename(&temporary, target)?;
+        crate::platform_fs::atomic_replace(&temporary, target)?;
         sync_directory(target_parent)?;
         Ok(())
     })();
@@ -309,7 +306,7 @@ fn quarantine_database_files(
         "routerview-pre-restore-quarantine-{timestamp}-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    create_private_directory(&directory)?;
 
     let result = (|| -> DatabaseResult<QuarantineArtifact> {
         let mut file_checksums = BTreeMap::new();
@@ -334,11 +331,10 @@ fn quarantine_database_files(
         }
 
         let manifest_path = directory.join("SHA256SUMS");
-        let mut manifest = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&manifest_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        set_private_file_mode(&mut options);
+        let mut manifest = options.open(&manifest_path)?;
         for (name, checksum) in &file_checksums {
             writeln!(manifest, "{checksum}  {name}")?;
         }
@@ -360,11 +356,10 @@ fn quarantine_database_files(
 
 fn copy_private_file(source: &Path, destination: &Path) -> DatabaseResult<()> {
     let mut input = File::open(source)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(destination)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    set_private_file_mode(&mut options);
+    let mut output = options.open(destination)?;
     std::io::copy(&mut input, &mut output)?;
     output.sync_all()?;
     Ok(())
@@ -511,7 +506,7 @@ pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupAr
         }
         sync_file(&temporary)?;
         set_private_permissions(&temporary)?;
-        fs::rename(&temporary, destination)?;
+        crate::platform_fs::atomic_replace(&temporary, destination)?;
         sync_directory(parent)?;
         Ok(())
     })();
@@ -650,7 +645,7 @@ where
         let backup_report = normalize_and_check_snapshot(&temporary, true)?;
         sync_file(&temporary)?;
         set_private_permissions(&temporary)?;
-        fs::rename(&temporary, destination)?;
+        crate::platform_fs::atomic_replace(&temporary, destination)?;
         sync_directory(parent)?;
         Ok(backup_report)
     })();
@@ -823,18 +818,17 @@ fn verify_manifest(path: &Path) -> DatabaseResult<()> {
 fn write_manifest(path: &Path, sha256: &str) -> DatabaseResult<PathBuf> {
     let destination = manifest_path(path);
     let temporary = temporary_path(&destination, "manifest");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    set_private_file_mode(&mut options);
+    let mut file = options.open(&temporary)?;
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("database.db");
     writeln!(file, "{sha256}  {name}")?;
     file.sync_all()?;
-    fs::rename(&temporary, &destination)?;
+    crate::platform_fs::atomic_replace(&temporary, &destination)?;
     sync_directory(destination.parent().unwrap_or_else(|| Path::new(".")))?;
     Ok(destination)
 }
@@ -915,6 +909,7 @@ fn ensure_available_space(path: &Path, required_bytes: u64) -> DatabaseResult<()
     Ok(())
 }
 
+#[cfg(unix)]
 fn available_space(path: &Path) -> DatabaseResult<u64> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| DatabaseError::Verification("filesystem path contains NUL".into()))?;
@@ -931,28 +926,87 @@ fn available_space(path: &Path) -> DatabaseResult<u64> {
     Ok(available_bytes)
 }
 
+#[cfg(windows)]
+fn available_space(path: &Path) -> DatabaseResult<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available_bytes = 0_u64;
+    let result = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        Err(DatabaseError::Io(std::io::Error::last_os_error()))
+    } else {
+        Ok(available_bytes)
+    }
+}
+
 fn create_private_empty_file(path: &Path) -> DatabaseResult<()> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?
-        .sync_all()?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    set_private_file_mode(&mut options);
+    options.open(path)?.sync_all()?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn set_private_permissions(path: &Path) -> DatabaseResult<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
+#[cfg(windows)]
+fn set_private_permissions(_path: &Path) -> DatabaseResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file_mode(options: &mut OpenOptions) {
+    options.mode(0o600);
+}
+
+#[cfg(windows)]
+fn set_private_file_mode(_options: &mut OpenOptions) {}
+
+#[cfg(unix)]
+fn create_private_directory(path: &Path) -> DatabaseResult<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_private_directory(path: &Path) -> DatabaseResult<()> {
+    fs::create_dir(path)?;
+    Ok(())
+}
+
 fn sync_file(path: &Path) -> DatabaseResult<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> DatabaseResult<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> DatabaseResult<()> {
-    File::open(path)?.sync_all()?;
+#[cfg(windows)]
+fn sync_directory(_path: &Path) -> DatabaseResult<()> {
+    // File contents are synced before publication, and atomic_replace requests
+    // write-through. Windows does not support opening directories via File::open.
     Ok(())
 }
 
@@ -1027,6 +1081,8 @@ fn is_memory_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     struct TestDirectory(PathBuf);
 
@@ -1143,6 +1199,7 @@ mod tests {
 
         let checked = check_database(&database).unwrap();
         assert_eq!(checked.user_version, CURRENT_SCHEMA_VERSION);
+        #[cfg(unix)]
         assert_eq!(
             database.metadata().unwrap().permissions().mode() & 0o777,
             0o600
@@ -1622,6 +1679,7 @@ mod tests {
         let backup = backup_database(&database, &destination).unwrap();
         assert_eq!(backup.sha256, sha256_file(&destination).unwrap());
         verify_manifest(&destination).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             destination.metadata().unwrap().permissions().mode() & 0o777,
             0o600
@@ -1783,7 +1841,11 @@ mod tests {
     #[test]
     fn restore_ignores_unmanifested_wal_and_supports_legacy_wal_header() {
         let directory = TestDirectory::new("restore-immutable-source");
-        let source = directory.join("legacy backup #%?.db");
+        let source = directory.join(if cfg!(windows) {
+            "legacy backup #%25.db"
+        } else {
+            "legacy backup #%?.db"
+        });
         let target = directory.join("target.db");
         let backups = directory.join("backups");
         create_current_database(&source, &backups);
@@ -1817,10 +1879,13 @@ mod tests {
                 > 0
         );
         let untrusted_journal = sqlite_related_path(&source, "-journal");
-        let oversized_sidecar_len = available_space(&directory.0).unwrap().saturating_add(4096);
+        #[cfg(unix)]
+        let untrusted_sidecar_len = available_space(&directory.0).unwrap().saturating_add(4096);
+        #[cfg(windows)]
+        let untrusted_sidecar_len = 4096;
         File::create(&untrusted_journal)
             .unwrap()
-            .set_len(oversized_sidecar_len)
+            .set_len(untrusted_sidecar_len)
             .unwrap();
 
         Connection::open(&target)
@@ -1843,7 +1908,7 @@ mod tests {
         drop(restored);
         assert_eq!(
             untrusted_journal.metadata().unwrap().len(),
-            oversized_sidecar_len
+            untrusted_sidecar_len
         );
         drop(writer);
         assert_no_sqlite_sidecars(&target);
@@ -1930,6 +1995,7 @@ mod tests {
         let quarantine = report
             .quarantine
             .expect("corrupt target must be quarantined");
+        #[cfg(unix)]
         assert_eq!(
             quarantine
                 .directory
@@ -1952,6 +2018,7 @@ mod tests {
             fs::read(quarantine.directory.join("database.db-shm")).unwrap(),
             original_shm
         );
+        #[cfg(unix)]
         assert_eq!(
             quarantine
                 .manifest_path
@@ -1969,6 +2036,7 @@ mod tests {
                 &sha256_file(&quarantine.directory.join(name)).unwrap()
             );
             assert!(manifest.contains(&format!("{checksum}  {name}")));
+            #[cfg(unix)]
             assert_eq!(
                 quarantine
                     .directory

@@ -174,7 +174,7 @@ impl Config {
             server_port: parse_env::<u16>("SERVER_PORT", 3001)?,
             setup_port: parse_env::<u16>("SETUP_PORT", 3002)?,
             setup_token_file: env::var("SETUP_TOKEN_FILE")
-                .unwrap_or_else(|_| "/tmp/routerview-setup-token".to_string()),
+                .unwrap_or_else(|_| default_setup_token_file()),
             public_origin,
             trusted_proxy_cidrs,
             master_key_file: env::var("ROUTERVIEW_MASTER_KEY_FILE").map_err(|_| {
@@ -190,6 +190,21 @@ impl Config {
             latency_poor_ms: parse_env::<u64>("LATENCY_POOR_MS", 100)?,
             oidc,
         })
+    }
+}
+
+fn default_setup_token_file() -> String {
+    #[cfg(windows)]
+    {
+        env::temp_dir()
+            .join("routerview-setup-token")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[cfg(not(windows))]
+    {
+        "/tmp/routerview-setup-token".to_string()
     }
 }
 
@@ -527,6 +542,18 @@ mod tests {
         ));
         std::fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn setup_token_default_uses_platform_temp_location() {
+        #[cfg(windows)]
+        assert_eq!(
+            std::path::PathBuf::from(default_setup_token_file()),
+            std::env::temp_dir().join("routerview-setup-token")
+        );
+
+        #[cfg(not(windows))]
+        assert_eq!(default_setup_token_file(), "/tmp/routerview-setup-token");
     }
 
     #[test]

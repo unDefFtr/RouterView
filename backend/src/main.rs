@@ -5,6 +5,7 @@ mod error;
 mod key_cli;
 mod oidc;
 mod oui;
+mod platform_fs;
 mod router;
 mod state;
 
@@ -560,9 +561,9 @@ async fn run_admin_cli() -> Result<bool, Box<dyn std::error::Error>> {
     ConfigStore::load(&database, &env_config, &secret_cipher)?;
     database.finish_migrations()?;
     auth::create_admin_from_cli(&database, username, &password, command == "reset-password")?;
-    let setup_token_file = std::env::var("SETUP_TOKEN_FILE")
-        .unwrap_or_else(|_| "/tmp/routerview-setup-token".to_string());
-    if let Err(error) = auth::remove_setup_token_file(std::path::Path::new(&setup_token_file)) {
+    if let Err(error) =
+        auth::remove_setup_token_file(std::path::Path::new(&env_config.setup_token_file))
+    {
         tracing::error!(%error, "administrator updated but setup token cleanup failed");
     }
     println!("Administrator credentials updated successfully.");

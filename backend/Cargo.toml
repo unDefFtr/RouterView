@@ -50,8 +50,13 @@ rand = "0.8"
 ipnet = "2"
 rpassword = "7"
 hex = "0.4"
-libc = "0.2"
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 rcgen = "0.14"
