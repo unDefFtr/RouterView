@@ -12,6 +12,10 @@ import {
 
 const execFile = promisify(execFileCallback)
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const pnpmInvocation =
+  process.platform === 'win32'
+    ? { command: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/s', '/c', 'pnpm.cmd'] }
+    : { command: 'pnpm', args: [] }
 
 function usage() {
   console.error(`usage: prepare-third-party-licenses.mjs [options]
@@ -93,8 +97,17 @@ async function main() {
       'cargo metadata',
     ),
     commandJson(
-      'pnpm',
-      ['--dir', 'frontend', 'list', '--json', '--depth', 'Infinity', '--no-optional'],
+      pnpmInvocation.command,
+      [
+        ...pnpmInvocation.args,
+        '--dir',
+        'frontend',
+        'list',
+        '--json',
+        '--depth',
+        'Infinity',
+        '--no-optional',
+      ],
       'pnpm release dependency listing',
     ),
   ])

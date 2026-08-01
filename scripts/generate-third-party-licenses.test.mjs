@@ -28,7 +28,9 @@ const generatorPath = path.join(scriptDirectory, 'generate-third-party-licenses.
 
 async function fixtureJson(name) {
   const contents = await readFile(path.join(fixtureRoot, name), 'utf8')
-  return JSON.parse(contents.replaceAll('__FIXTURE_ROOT__', fixtureRoot))
+  return JSON.parse(contents, (_key, value) =>
+    typeof value === 'string' ? value.replaceAll('__FIXTURE_ROOT__', fixtureRoot) : value,
+  )
 }
 
 async function temporaryDirectory(t) {
@@ -70,25 +72,13 @@ test('deduplicates repeated pnpm dependencies after validating each copy', async
   const entries = await readdir(path.join(output, 'pnpm'), { withFileTypes: true })
   const packageDirectories = entries.filter((entry) => entry.isDirectory())
   assert.deepEqual(packageDirectories.map((entry) => entry.name), ['fixture-package-1.2.3'])
-  assert.equal(
-    await readFile(path.join(output, 'pnpm', 'fixture-package-1.2.3', 'LICENSE'), 'utf8'),
-    'Fixture license text.\n',
-  )
-  assert.equal(
-    await readFile(path.join(output, 'pnpm', 'fixture-package-1.2.3', 'UNLICENSE'), 'utf8'),
-    'Fixture unlicense text.\n',
-  )
-  assert.equal(
-    await readFile(path.join(output, 'pnpm', 'fixture-package-1.2.3', 'COPYRIGHT'), 'utf8'),
-    'Fixture copyright notice.\n',
-  )
-  assert.equal(
-    await readFile(
-      path.join(output, 'pnpm', 'fixture-package-1.2.3', 'ThirdPartyNoticeText.txt'),
-      'utf8',
-    ),
-    'Fixture third-party notice.\n',
-  )
+  const packageFixture = path.join(fixtureRoot, 'packages', 'fixture-package')
+  for (const filename of ['LICENSE', 'UNLICENSE', 'COPYRIGHT', 'ThirdPartyNoticeText.txt']) {
+    assert.equal(
+      await readFile(path.join(output, 'pnpm', 'fixture-package-1.2.3', filename), 'utf8'),
+      await readFile(path.join(packageFixture, filename), 'utf8'),
+    )
+  }
   if (process.platform !== 'win32') {
     const bundleStat = await stat(path.join(output, 'pnpm'))
     const packageStat = await stat(path.join(output, 'pnpm', 'fixture-package-1.2.3'))
