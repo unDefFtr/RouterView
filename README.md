@@ -118,6 +118,8 @@ requirements, outage handling, rotation, and emergency revocation.
 
 Toolchains are pinned in `rust-toolchain.toml` and `.nvmrc`.
 
+### Linux and macOS
+
 ```bash
 # Terminal 1
 mkdir -p secrets
@@ -138,6 +140,45 @@ pnpm dev
 cargo run --package routerview-backend -- admin setup-token
 ```
 
+### Windows PowerShell
+
+Run the backend from the repository root:
+
+```powershell
+New-Item -ItemType Directory -Force secrets | Out-Null
+$keyPath = Join-Path $PWD 'secrets\routerview-dev-master-key'
+$keyBytes = [byte[]]::new(32)
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try {
+    $rng.GetBytes($keyBytes)
+    [IO.File]::WriteAllBytes($keyPath, $keyBytes)
+} finally {
+    [Array]::Clear($keyBytes, 0, $keyBytes.Length)
+    $rng.Dispose()
+}
+$principal = "$env:USERDOMAIN\$env:USERNAME"
+icacls.exe $keyPath /inheritance:r /grant:r "${principal}:(F)" | Out-Null
+$env:ROUTERVIEW_MASTER_KEY_FILE = (Resolve-Path $keyPath).Path
+$env:PUBLIC_ORIGIN = 'http://localhost:5173'
+cargo run --package routerview-backend
+```
+
+In a second PowerShell terminal, start Vite:
+
+```powershell
+corepack enable
+corepack prepare pnpm@10.24.0 --activate
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend dev
+```
+
+After the backend is running, request the setup token from a third terminal:
+
+```powershell
+$env:PUBLIC_ORIGIN = 'http://localhost:5173'
+cargo run --package routerview-backend -- admin setup-token
+```
+
 The backend binds port 3001 on all interfaces; keep that port firewalled from
 untrusted networks. Vite listens on `http://localhost:5173` and proxies API and
 WebSocket requests to the backend. `PUBLIC_ORIGIN` must exactly match the URL
@@ -147,6 +188,11 @@ does not open SQLite directly. Enter its output at
 `http://localhost:5173/setup-required`, then complete the initialization wizard.
 The other administrator CLI commands are offline writers: stop the backend
 before using `admin setup` or `admin reset-password` against the same database.
+
+On Windows, the setup token file defaults to the current user's temporary
+directory. Native Windows operation is supported for development and
+administration; production deployments continue to use the Compose topology
+documented in [Operations](docs/operations.md).
 
 ## Verification
 
