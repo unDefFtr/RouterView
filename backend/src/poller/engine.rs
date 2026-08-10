@@ -155,18 +155,8 @@ pub struct PollEngine {
     /// Router backend — None when unconfigured or unreachable.
     client: Option<Box<dyn RouterBackend>>,
     /// Last connection params that produced a working client.
-    /// Includes transport policy so allowlist changes rebuild the pinned client.
-    last_conn_params: (
-        RouterType,
-        String,
-        u16,
-        String,
-        String,
-        String,
-        bool,
-        Vec<ipnet::IpNet>,
-        bool,
-    ),
+    /// Includes transport policy so connection parameter changes rebuild the client.
+    last_conn_params: (RouterType, String, u16, String, String, String, bool, bool),
     config: Arc<RwLock<MergedConfig>>,
     broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
     /// Shared snapshot cache — written after every poll, read by new WS clients.
@@ -234,7 +224,6 @@ impl PollEngine {
                     cfg.router_username.clone(),
                     cfg.router_password.clone(),
                     cfg.accept_invalid_certs,
-                    cfg.router_management_cidrs.clone(),
                     cfg.allow_insecure_router_http,
                 ),
                 cfg.latency_good_ms as f64,
@@ -409,7 +398,6 @@ impl PollEngine {
                 cfg.router_username.clone(),
                 cfg.router_password.clone(),
                 cfg.accept_invalid_certs,
-                cfg.router_management_cidrs.clone(),
                 cfg.allow_insecure_router_http,
             )
         };
@@ -451,7 +439,6 @@ impl PollEngine {
                 username: cfg.router_username.clone(),
                 password: cfg.router_password.clone(),
                 accept_invalid_certs: cfg.accept_invalid_certs,
-                management_cidrs: cfg.router_management_cidrs.clone(),
                 allow_insecure_http: cfg.allow_insecure_router_http,
             }
         };

@@ -276,7 +276,7 @@ completion report.
 - RouterOS credentials must be encrypted with the mounted master key before
   storage. Do not add plaintext password environment variables or fallback
   storage.
-- Keep target validation constrained by `ROUTER_MANAGEMENT_CIDRS`. Redirects,
+- Keep target validation constrained by safe resolved-address checks. Redirects,
   DNS resolution, proxy variables, and probe targets must not bypass that
   boundary.
 - Insecure RouterOS HTTP or TLS behavior must remain an explicit, narrow opt-in

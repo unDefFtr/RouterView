@@ -25,8 +25,8 @@ openssl rand -out secrets/routerview_master_key 32
 chmod 0444 secrets/routerview_master_key
 ```
 
-Edit `.env`, especially `ROUTERVIEW_DOMAIN` and `ROUTER_MANAGEMENT_CIDRS`, and
-set both published images to the same exact version:
+Edit `.env`, especially `ROUTERVIEW_DOMAIN`, and set both published images to
+the same exact version:
 
 ```dotenv
 ROUTERVIEW_BACKEND_IMAGE=ghcr.io/undefftr/routerview-backend:0.2.1
