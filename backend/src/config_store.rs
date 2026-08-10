@@ -42,8 +42,6 @@ pub struct MergedConfig {
     pub latency_good_ms: u64,
     pub latency_poor_ms: u64,
 
-    // Deployment-enforced router target policy
-    pub router_management_cidrs: Vec<ipnet::IpNet>,
     pub allow_insecure_router_http: bool,
 }
 
@@ -128,7 +126,6 @@ impl MergedConfig {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(env.latency_poor_ms),
 
-            router_management_cidrs: env.router_management_cidrs.clone(),
             allow_insecure_router_http: env.allow_insecure_router_http,
         }
     }
@@ -308,7 +305,6 @@ mod tests {
             theme: "system".into(),
             latency_good_ms: 30,
             latency_poor_ms: 100,
-            router_management_cidrs: vec!["192.168.0.0/16".parse().unwrap()],
             allow_insecure_router_http: false,
         }
     }

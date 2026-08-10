@@ -43,8 +43,7 @@ unless intentionally renaming the administrator.
    `routerview.local`, that resolves to that address from administrator devices.
 3. Restrict inbound TCP 80/443 to the management LAN in the host firewall.
    RouterView does not require any other inbound port.
-4. Copy `.env.compose.example` to `.env`. Set `ROUTERVIEW_DOMAIN` and narrow
-   `ROUTER_MANAGEMENT_CIDRS` to the actual router management subnet.
+4. Copy `.env.compose.example` to `.env`. Set `ROUTERVIEW_DOMAIN`.
 5. Create the encryption key without putting its bytes in shell history:
 
    ```bash
@@ -610,9 +609,10 @@ not run the whole container as root.
 
 The `router_access` bridge permits outbound access because RouterOS and probe
 targets are outside Docker. Backend target validation remains mandatory:
-resolved addresses must fall within `ROUTER_MANAGEMENT_CIDRS`, redirects and
-proxy environment variables must not escape that policy, and insecure HTTP is
-allowed only when explicitly enabled for a management subnet.
+resolved addresses must not be unspecified, loopback, multicast, link-local,
+broadcast, or IPv4-mapped IPv6. Redirects and proxy environment variables must
+not change that validation, and insecure HTTP is allowed only when explicitly
+enabled.
 
 The Caddy-only `edge` bridge is intentionally not marked `internal`; Docker
 Desktop does not reliably publish host ports for a container attached only to

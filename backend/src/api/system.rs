@@ -401,7 +401,6 @@ pub async fn test_connection(
             username: cfg.router_username.clone(),
             password: cfg.router_password.clone(),
             accept_invalid_certs: cfg.accept_invalid_certs,
-            management_cidrs: cfg.router_management_cidrs.clone(),
             allow_insecure_http: cfg.allow_insecure_router_http,
         }
     } else {
@@ -426,7 +425,6 @@ pub async fn test_connection(
             username: required(body.router_username, "router_username")?,
             password: required(body.router_password, "router_password")?,
             accept_invalid_certs: body.accept_invalid_certs.unwrap_or(false),
-            management_cidrs: cfg.router_management_cidrs.clone(),
             allow_insecure_http: cfg.allow_insecure_router_http,
         }
     };
@@ -531,7 +529,6 @@ mod tests {
             theme: "system".into(),
             latency_good_ms: 30,
             latency_poor_ms: 100,
-            router_management_cidrs: vec!["192.168.88.0/24".parse().unwrap()],
             allow_insecure_router_http: true,
         };
 

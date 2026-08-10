@@ -35,8 +35,6 @@ pub struct Config {
     pub trusted_proxy_cidrs: Vec<IpNet>,
     /// Path to the 256-bit key used to encrypt RouterOS credentials
     pub master_key_file: String,
-    /// Networks in which RouterOS management targets may resolve
-    pub router_management_cidrs: Vec<IpNet>,
     /// Explicit opt-in for cleartext RouterOS management traffic
     pub allow_insecure_router_http: bool,
     /// Latency probe interval in seconds (separate from main poll)
@@ -96,68 +94,38 @@ impl Config {
     /// Supports both new `ROUTER_*` and legacy `ROUTEROS_*` env var names
     /// for backward compatibility.
     pub fn from_env() -> Result<Self, ConfigError> {
-        // Attempt to load .env file — ignore if missing
         let _ = dotenvy::dotenv();
 
         let scheme = env_host("ROUTER_SCHEME", "ROUTEROS_SCHEME")
             .map(|s| s.to_lowercase())
             .unwrap_or_else(|| "https".to_string());
-
-        // Validate scheme
         if scheme != "http" && scheme != "https" {
             return Err(ConfigError::InvalidFormat(
                 "ROUTER_SCHEME (or ROUTEROS_SCHEME) must be 'http' or 'https'".to_string(),
             ));
         }
-
-        // Default port depends on scheme
         let default_port: u16 = if scheme == "http" { 80 } else { 443 };
-
         let router_type =
             env_host("ROUTER_TYPE", "ROUTEROS_TYPE").unwrap_or_else(|| "routeros".to_string());
-
         let router_type = match router_type.to_lowercase().as_str() {
             "routeros" => RouterType::RouterOs,
             other => {
                 return Err(ConfigError::InvalidFormat(format!(
                     "Unknown router type: '{other}'. Supported: routeros"
-                )));
+                )))
             }
         };
-
         let allow_insecure_router_http = parse_bool_env("ALLOW_INSECURE_ROUTER_HTTP", false)?;
         if scheme == "http" && !allow_insecure_router_http {
             return Err(ConfigError::InvalidFormat(
                 "ROUTER_SCHEME=http requires ALLOW_INSECURE_ROUTER_HTTP=true".to_string(),
             ));
         }
-
-        let router_management_cidrs = env::var("ROUTER_MANAGEMENT_CIDRS")
-            .unwrap_or_else(|_| "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7".to_string())
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value.parse::<IpNet>().map_err(|_| {
-                    ConfigError::InvalidFormat(format!(
-                        "ROUTER_MANAGEMENT_CIDRS contains invalid network '{value}'"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if router_management_cidrs.is_empty() {
-            return Err(ConfigError::InvalidFormat(
-                "ROUTER_MANAGEMENT_CIDRS must contain at least one network".to_string(),
-            ));
-        }
-
         let public_origin = normalize_public_origin(
             &env::var("PUBLIC_ORIGIN").unwrap_or_else(|_| "https://localhost".to_string()),
         )?;
         let trusted_proxy_cidrs = parse_optional_cidrs_env("TRUSTED_PROXY_CIDRS")?;
-
         let oidc = load_oidc_config(&public_origin)?;
-
         Ok(Config {
             router_type,
             router_host: env_host("ROUTER_HOST", "ROUTEROS_HOST")
@@ -180,7 +148,6 @@ impl Config {
             master_key_file: env::var("ROUTERVIEW_MASTER_KEY_FILE").map_err(|_| {
                 ConfigError::MissingRequired("ROUTERVIEW_MASTER_KEY_FILE".to_string())
             })?,
-            router_management_cidrs,
             allow_insecure_router_http,
             probe_interval_secs: parse_env::<u64>("PROBE_INTERVAL_SECS", 60)?,
             db_path: env::var("DB_PATH").unwrap_or_else(|_| "traffic.db".to_string()),

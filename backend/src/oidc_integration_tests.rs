@@ -525,7 +525,6 @@ fn test_merged_config() -> MergedConfig {
         theme: "system".into(),
         latency_good_ms: 30,
         latency_poor_ms: 100,
-        router_management_cidrs: vec!["192.168.0.0/16".parse().unwrap()],
         allow_insecure_router_http: false,
     }
 }

@@ -587,14 +587,9 @@ async fn resolve_management_target(
                 IpAddr::V4(ipv4) => ipv4.is_link_local() || ipv4.is_broadcast(),
                 IpAddr::V6(ipv6) => ipv6.is_unicast_link_local() || ipv6.to_ipv4_mapped().is_some(),
             };
-        if forbidden
-            || !config
-                .management_cidrs
-                .iter()
-                .any(|network| network.contains(&ip))
-        {
+        if forbidden {
             return Err(AppError::Forbidden(format!(
-                "router target resolved outside ROUTER_MANAGEMENT_CIDRS ({ip})"
+                "router target address is forbidden ({ip})"
             )));
         }
     }
@@ -625,7 +620,7 @@ async fn read_limited_body(
 mod tests {
     use super::*;
 
-    fn config(host: &str, cidr: &str) -> RouterConnectionConfig {
+    fn config(host: &str) -> RouterConnectionConfig {
         RouterConnectionConfig {
             router_type: crate::backends::RouterType::RouterOs,
             host: host.to_string(),
@@ -634,22 +629,21 @@ mod tests {
             username: "admin".to_string(),
             password: "password".to_string(),
             accept_invalid_certs: false,
-            management_cidrs: vec![cidr.parse().unwrap()],
             allow_insecure_http: false,
         }
     }
 
     #[tokio::test]
-    async fn rejects_loopback_even_when_cidr_contains_it() {
-        let error = resolve_management_target(&config("127.0.0.1", "127.0.0.0/8"))
+    async fn rejects_loopback_address() {
+        let error = resolve_management_target(&config("127.0.0.1"))
             .await
             .unwrap_err();
         assert!(matches!(error, AppError::Forbidden(_)));
     }
 
     #[tokio::test]
-    async fn accepts_allowlisted_private_address() {
-        let addresses = resolve_management_target(&config("192.168.88.1", "192.168.0.0/16"))
+    async fn accepts_private_address_without_cidr_allowlist() {
+        let addresses = resolve_management_target(&config("192.168.88.1"))
             .await
             .unwrap();
         assert_eq!(addresses[0].ip().to_string(), "192.168.88.1");
