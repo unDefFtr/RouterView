@@ -238,3 +238,153 @@ export function trafficHistoryErrorMessage(error: unknown): string {
   }
   return '历史数据加载失败，请稍后重试';
 }
+
+const TRAFFIC_CSV_HEADER =
+  'timestamp,interval_ms,download_bytes,upload_bytes,download_bps,upload_bps,status';
+const DECIMAL_BYTES = /^\d+$/;
+
+interface TrafficCsvPoint {
+  startedAtMs: number;
+  durationMs: number;
+  downloadBytes: string;
+  uploadBytes: string;
+  downloadBps: number;
+  uploadBps: number;
+}
+
+function safeInteger(value: unknown, field: string, minimum = Number.MIN_SAFE_INTEGER): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(`Invalid traffic CSV ${field}`);
+  }
+  return value;
+}
+
+function decimalBytes(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !DECIMAL_BYTES.test(value)) {
+    throw new Error(`Invalid traffic CSV ${field}`);
+  }
+  return value;
+}
+
+function finiteRate(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`Invalid traffic CSV ${field}`);
+  }
+  return value;
+}
+
+function utcIso(timestampMs: number): string {
+  try {
+    return new Date(timestampMs).toISOString();
+  } catch {
+    throw new Error('Invalid traffic CSV timestamp');
+  }
+}
+
+function csvPointsByBucket(
+  response: TrafficHistoryResponse,
+  startMs: number,
+  endMs: number,
+  bucketSizeMs: number,
+): Map<number, TrafficCsvPoint> {
+  if (!Array.isArray(response.points)) throw new Error('Invalid traffic CSV points');
+  const points = new Map<number, TrafficCsvPoint>();
+  response.points.forEach((point, index) => {
+    const prefix = `point ${index}`;
+    const timestampMs = safeInteger(point.timestamp_ms, `${prefix} timestamp_ms`);
+    const startedAtMs = safeInteger(point.started_at_ms, `${prefix} started_at_ms`);
+    const endedAtMs = safeInteger(point.ended_at_ms, `${prefix} ended_at_ms`);
+    const durationMs = safeInteger(point.duration_ms, `${prefix} duration_ms`, 0);
+    if (timestampMs !== startedAtMs || startedAtMs < startMs || startedAtMs >= endMs) {
+      throw new Error(`Invalid traffic CSV ${prefix} bucket start`);
+    }
+    const offset = startedAtMs - startMs;
+    if (!Number.isSafeInteger(offset) || offset % bucketSizeMs !== 0) {
+      throw new Error(`Invalid traffic CSV ${prefix} bucket alignment`);
+    }
+    const bucketSpanMs = Math.min(bucketSizeMs, endMs - startedAtMs);
+    if (endedAtMs !== startedAtMs + bucketSpanMs || durationMs > bucketSpanMs) {
+      throw new Error(`Invalid traffic CSV ${prefix} coverage`);
+    }
+    if (points.has(startedAtMs)) throw new Error(`Duplicate traffic CSV bucket ${startedAtMs}`);
+    points.set(startedAtMs, {
+      startedAtMs,
+      durationMs,
+      downloadBytes: decimalBytes(point.download_bytes, `${prefix} download_bytes`),
+      uploadBytes: decimalBytes(point.upload_bytes, `${prefix} upload_bytes`),
+      downloadBps: finiteRate(point.download_bps, `${prefix} download_bps`),
+      uploadBps: finiteRate(point.upload_bps, `${prefix} upload_bps`),
+    });
+  });
+  return points;
+}
+
+function validateCsvRange(startMs: number, endMs: number): void {
+  safeInteger(startMs, 'start');
+  safeInteger(endMs, 'end');
+  const durationMs = endMs - startMs;
+  if (!Number.isSafeInteger(durationMs) || durationMs <= 0) {
+    throw new Error('Invalid traffic CSV range');
+  }
+  utcIso(startMs);
+  utcIso(endMs);
+}
+
+export function buildTrafficCsv(
+  response: TrafficHistoryResponse,
+  startMs: number,
+  endMs: number,
+): string {
+  validateCsvRange(startMs, endMs);
+  if (response.schema_version !== 4) throw new Error('Traffic CSV requires a v4 response');
+  const bucketSizeMs = safeInteger(response.bucket_size_ms, 'bucket_size_ms', 1);
+  const points = csvPointsByBucket(response, startMs, endMs, bucketSizeMs);
+  const rows = [TRAFFIC_CSV_HEADER];
+
+  for (let bucketStartMs = startMs; bucketStartMs < endMs;) {
+    const bucketSpanMs = Math.min(bucketSizeMs, endMs - bucketStartMs);
+    const point = points.get(bucketStartMs);
+    if (!point || point.durationMs === 0) {
+      rows.push(`${utcIso(bucketStartMs)},0,0,0,0,0,missing`);
+    } else {
+      const status = point.durationMs === bucketSpanMs ? 'ok' : 'partial';
+      rows.push([
+        utcIso(bucketStartMs),
+        point.durationMs,
+        point.downloadBytes,
+        point.uploadBytes,
+        point.downloadBps,
+        point.uploadBps,
+        status,
+      ].join(','));
+    }
+    bucketStartMs += bucketSpanMs;
+  }
+  return `${rows.join('\r\n')}\r\n`;
+}
+
+function filenameTimestamp(timestampMs: number): string {
+  return utcIso(timestampMs).replace(/[-:.]/g, '');
+}
+
+function filenameExit(value: string): string {
+  const sanitized = value.normalize('NFKC').replace(/[^\p{L}\p{N}._-]+/gu, '_');
+  return sanitized || 'wan';
+}
+
+export function trafficCsvFilename(
+  response: TrafficHistoryResponse,
+  startMs: number,
+  endMs: number,
+): string {
+  validateCsvRange(startMs, endMs);
+  if (response.schema_version !== 4 || !response.interface) {
+    throw new Error('Traffic CSV requires v4 interface metadata');
+  }
+  if (typeof response.interface.name !== 'string'
+    || typeof response.interface.aggregate !== 'boolean') {
+    throw new Error('Invalid traffic CSV interface metadata');
+  }
+  const exit = response.interface.aggregate ? 'all-wan' : filenameExit(response.interface.name);
+  return `routerview-traffic-${exit}-${filenameTimestamp(startMs)}-${filenameTimestamp(endMs)}.csv`;
+}

@@ -2,17 +2,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import TrafficView from './TrafficView.vue';
-import { ApiError, type TrafficHistoryResponse } from '@/api/index';
+import { ApiError, type TrafficHistoryResponse, type TrafficRouterSourcesResponse } from '@/api/index';
 
 const apiMocks = vi.hoisted(() => ({
   fetchTrafficHistory: vi.fn(),
+  fetchTrafficRouters: vi.fn(),
 }));
 
 vi.mock('@/api/index', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/index')>(),
   fetchTrafficHistory: apiMocks.fetchTrafficHistory,
+  fetchTrafficRouters: apiMocks.fetchTrafficRouters,
 }));
-
 vi.mock('@/composables/useECharts', async () => {
   const { ref } = await import('vue');
   return {
@@ -39,6 +40,22 @@ const interfaceMetadata = (id: string) => ({
   last_seen_at_ms: 20,
 });
 
+function routerSources(): TrafficRouterSourcesResponse {
+  return {
+    current_router_id: 'router-1',
+    routers: [{
+      router: {
+        id: 'router-1',
+        hardware_identity: 'serial-1',
+        fallback_target: '192.168.88.1',
+        identity_source: 'hardware',
+        first_seen_at_ms: 10,
+        last_seen_at_ms: 20,
+      },
+      wan_interfaces: [interfaceMetadata('*1'), interfaceMetadata('*2')],
+    }],
+  };
+}
 function trafficResponse(): TrafficHistoryResponse {
   return {
     schema_version: 4,
@@ -89,6 +106,8 @@ function trafficResponse(): TrafficHistoryResponse {
 describe('TrafficView interface selection', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    apiMocks.fetchTrafficRouters.mockReset();
+    apiMocks.fetchTrafficRouters.mockResolvedValue(routerSources());
     apiMocks.fetchTrafficHistory.mockReset();
     apiMocks.fetchTrafficHistory.mockResolvedValue(trafficResponse());
   });
@@ -117,7 +136,7 @@ describe('TrafficView interface selection', () => {
     expect(apiMocks.fetchTrafficHistory).toHaveBeenLastCalledWith(
       expect.any(Number),
       expect.any(Number),
-      { interfaceId: '*2' },
+      { routerId: 'router-1', interfaceId: '*2' },
       expect.any(AbortSignal),
     );
   });

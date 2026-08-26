@@ -200,6 +200,11 @@ pub(crate) struct TrafficHistorySnapshot {
     pub wan_interfaces: Vec<RouterInterfaceRecord>,
     pub result: TrafficQueryResult,
 }
+#[derive(Debug)]
+pub(crate) struct TrafficRouterSources {
+    pub current_router_id: Option<String>,
+    pub routers: Vec<(RouterRecord, Vec<RouterInterfaceRecord>)>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TrafficInterfaceSelector<'a> {
@@ -211,6 +216,7 @@ pub(crate) enum TrafficInterfaceSelector<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrafficHistoryRequest<'a> {
     pub fallback_target: &'a str,
+    pub router_id: Option<&'a str>,
     pub selector: TrafficInterfaceSelector<'a>,
     pub from_ms: i64,
     pub to_ms: i64,
@@ -1047,6 +1053,46 @@ impl TrafficDb {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         router_wan_interfaces_on_connection(&conn, router_id)
     }
+    pub(crate) fn traffic_router_sources_cancellable(
+        &self,
+        fallback_target: &str,
+        control: TrafficQueryControl,
+    ) -> DatabaseResult<TrafficRouterSources> {
+        self.with_traffic_read_snapshot(Some(control), |conn| {
+            let current_router = current_router_for_target_on_connection(conn, fallback_target)?;
+            let current_router_db_id = current_router.as_ref().map(|router| router.id);
+            let mut statement = conn.prepare(
+                "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
+                        first_seen_at_ms, last_seen_at_ms
+                 FROM routers AS router
+                 WHERE EXISTS(
+                     SELECT 1 FROM router_interfaces AS interface
+                     WHERE interface.router_id = router.id
+                 )
+                 ORDER BY (id = ?1) DESC, last_seen_at_ms DESC, id DESC",
+            )?;
+            let router_records = statement
+                .query_map(params![current_router_db_id], map_router)?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+
+            let mut routers = Vec::with_capacity(router_records.len());
+            for router in router_records {
+                let wan_interfaces = router_wan_interfaces_on_connection(conn, router.id)?;
+                routers.push((router, wan_interfaces));
+            }
+            let current_router_id = current_router.and_then(|current| {
+                routers
+                    .iter()
+                    .any(|(router, _)| router.id == current.id)
+                    .then_some(current.internal_uuid)
+            });
+            Ok(TrafficRouterSources {
+                current_router_id,
+                routers,
+            })
+        })
+    }
 
     pub(crate) fn query_traffic_history_cancellable(
         &self,
@@ -1065,9 +1111,11 @@ impl TrafficDb {
         )?;
 
         self.with_traffic_read_snapshot(Some(control), |conn| {
-            let Some(router) =
-                current_router_for_target_on_connection(conn, request.fallback_target)?
-            else {
+            let router = match request.router_id {
+                Some(router_id) => router_by_internal_uuid(conn, router_id)?,
+                None => current_router_for_target_on_connection(conn, request.fallback_target)?,
+            };
+            let Some(router) = router else {
                 return Ok(TrafficHistoryLookup::RouterNotFound);
             };
             let interface = match request.selector {
@@ -2142,6 +2190,19 @@ fn current_router_for_target_on_connection(
     )
 }
 
+fn router_by_internal_uuid(
+    conn: &rusqlite::Connection,
+    internal_uuid: &str,
+) -> DatabaseResult<Option<RouterRecord>> {
+    router_query(
+        conn,
+        "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
+                first_seen_at_ms, last_seen_at_ms
+         FROM routers WHERE internal_uuid = ?1",
+        params![internal_uuid],
+    )
+}
+
 fn router_by_id(conn: &rusqlite::Connection, id: i64) -> DatabaseResult<Option<RouterRecord>> {
     Ok(conn
         .query_row(
@@ -2317,6 +2378,7 @@ mod tests {
             .query_traffic_history_cancellable(
                 &TrafficHistoryRequest {
                     fallback_target: "192.0.2.1",
+                    router_id: None,
                     selector: TrafficInterfaceSelector::InterfaceKey("ether1"),
                     from_ms: 0,
                     to_ms: 5_000,
@@ -3248,6 +3310,7 @@ mod tests {
             let result = worker_db.query_traffic_history_cancellable(
                 &TrafficHistoryRequest {
                     fallback_target: "192.0.2.1",
+                    router_id: None,
                     selector: TrafficInterfaceSelector::Aggregate,
                     from_ms: 0,
                     to_ms: 1,
@@ -3495,6 +3558,109 @@ mod tests {
             .unwrap();
         assert_eq!(adopted_history.totals.estimated_download_bytes, "1000");
         assert_eq!(adopted_history.coverage.estimated_duration_ms, 5_000);
+    }
+    #[test]
+    fn router_sources_and_explicit_history_queries_are_isolated() {
+        let db = database();
+        let first = db
+            .resolve_router(Some("serial-a"), "192.0.2.1", 100)
+            .unwrap();
+        let second = db
+            .resolve_router(Some("serial-b"), "192.0.2.2", 200)
+            .unwrap();
+        let first_wan = db
+            .upsert_router_interface(first.id, "wan-a", "pppoe-a", "wan", None, 100)
+            .unwrap();
+        let second_wan = db
+            .upsert_router_interface(second.id, "wan-b", "pppoe-b", "wan", None, 200)
+            .unwrap();
+        let first_aggregate = db
+            .upsert_router_interface(
+                first.id,
+                "__aggregate__",
+                "Aggregate",
+                "aggregate",
+                None,
+                100,
+            )
+            .unwrap();
+        let second_aggregate = db
+            .upsert_router_interface(
+                second.id,
+                "__aggregate__",
+                "Aggregate",
+                "aggregate",
+                None,
+                200,
+            )
+            .unwrap();
+        insert_sample(&db, first.id, first_aggregate.id, 0, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            second.id,
+            second_aggregate.id,
+            0,
+            TrafficQuality::Exact,
+        );
+
+        let sources = db
+            .traffic_router_sources_cancellable(
+                "192.0.2.1",
+                TrafficQueryControl::with_deadline(
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + Duration::from_secs(1),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            sources.current_router_id.as_deref(),
+            Some(first.internal_uuid.as_str())
+        );
+        assert_eq!(sources.routers.len(), 2);
+        assert_eq!(sources.routers[0].0.id, first.id);
+        assert_eq!(sources.routers[1].0.id, second.id);
+        assert_eq!(sources.routers[0].1[0].id, first_wan.id);
+        assert_eq!(sources.routers[1].1[0].id, second_wan.id);
+
+        let lookup = db
+            .query_traffic_history_cancellable(
+                &TrafficHistoryRequest {
+                    fallback_target: "192.0.2.1",
+                    router_id: Some(&second.internal_uuid),
+                    selector: TrafficInterfaceSelector::InterfaceKey("wan-b"),
+                    from_ms: 0,
+                    to_ms: 5_000,
+                    max_points: 10,
+                },
+                TrafficQueryControl::with_deadline(
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + Duration::from_secs(1),
+                ),
+            )
+            .unwrap();
+        let TrafficHistoryLookup::Found(snapshot) = lookup else {
+            panic!("explicit router history was not found");
+        };
+        assert_eq!(snapshot.router.id, second.id);
+        assert_eq!(snapshot.interface.id, second_wan.id);
+
+        let unknown = db
+            .query_traffic_history_cancellable(
+                &TrafficHistoryRequest {
+                    fallback_target: "192.0.2.1",
+                    router_id: Some("missing-router"),
+                    selector: TrafficInterfaceSelector::Aggregate,
+                    from_ms: 0,
+                    to_ms: 5_000,
+                    max_points: 10,
+                },
+                TrafficQueryControl::with_deadline(
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + Duration::from_secs(1),
+                ),
+            )
+            .unwrap();
+        assert!(matches!(unknown, TrafficHistoryLookup::RouterNotFound));
     }
 
     #[test]
