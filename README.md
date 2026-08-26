@@ -118,6 +118,55 @@ requirements, outage handling, rotation, and emergency revocation.
 
 Toolchains are pinned in `rust-toolchain.toml` and `.nvmrc`.
 
+### Nix Flake development and runtime apps
+
+With Nix installed, enter the pinned Rust, Node, and pnpm environment with:
+
+```bash
+nix develop
+```
+
+Create the synthetic local development key once (the key bytes stay outside the
+Flake), then use the same two-terminal flow described above:
+
+```bash
+mkdir -p secrets
+openssl rand -out secrets/routerview-dev-master-key 32
+chmod 0600 secrets/routerview-dev-master-key
+```
+
+The Flake uses the nixpkgs Node 24 and pnpm 10 package lines; their patch
+versions may differ from `.nvmrc` and `package.json` as nixpkgs advances.
+Build the standalone artifacts with:
+
+```bash
+nix build .#routerview-backend
+nix build .#routerview-frontend
+nix build .#routerview-caddy
+```
+
+Run the backend with a temporary or existing SQLite path and master-key file:
+
+```bash
+ROUTERVIEW_MASTER_KEY_FILE="$PWD/secrets/routerview-dev-master-key" \
+DB_PATH="$PWD/secrets/routerview-dev.db" \
+PUBLIC_ORIGIN=http://127.0.0.1:5173 \
+nix run .#backend
+```
+
+The standalone Caddy app expects the backend on `127.0.0.1:3001`. Set the
+domain before starting it; Caddy uses its normal user state directories for
+local certificates and other mutable state:
+
+```bash
+ROUTERVIEW_DOMAIN=127.0.0.1 nix run .#caddy
+```
+
+Compose remains the supported production deployment path because it supplies
+the hardened users, networks, file-backed secrets, persistent volumes, and
+Caddy CA lifecycle required for production.
+
+
 ### Linux and macOS
 
 ```bash

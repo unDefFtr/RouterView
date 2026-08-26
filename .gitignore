@@ -48,4 +48,8 @@ THIRD-PARTY-LICENSES.md
 *.spdx.json
 SHA256SUMS
 release/
+result
+result-*
+.direnv/
+.devenv/
 routerview-local-ca.crt
