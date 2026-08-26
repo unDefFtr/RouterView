@@ -28,7 +28,7 @@ pub use traffic_v4::{
 };
 pub(crate) use traffic_v4::{
     TrafficHistoryLookup, TrafficHistoryRequest, TrafficHistorySnapshot, TrafficInterfaceSelector,
-    TrafficQueryControl,
+    TrafficQueryControl, TrafficRouterSources,
 };
 #[allow(unused_imports)]
 pub use types::{

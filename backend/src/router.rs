@@ -41,6 +41,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/probes/reset", post(api::probes::reset_probes))
         .route("/api/traffic", get(api::traffic::query_traffic))
+        .route(
+            "/api/traffic/routers",
+            get(api::traffic::list_traffic_routers),
+        )
         .route("/api/oui/lookup", get(api::oui::lookup_oui))
         .route("/api/devices", get(api::devices::list_overrides))
         .route("/api/devices/{mac}", put(api::devices::update_override))

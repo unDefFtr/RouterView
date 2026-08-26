@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{
     DatabaseError, RouterInterfaceRecord, RouterRecord, TrafficBucket, TrafficCoverage,
     TrafficHistoryLookup, TrafficHistoryRequest, TrafficHistorySnapshot, TrafficInterfaceSelector,
-    TrafficQueryControl, TrafficQueryResult, TrafficTotals,
+    TrafficQueryControl, TrafficQueryResult, TrafficRouterSources, TrafficTotals,
 };
 use crate::error::{ApiQuery, AppError};
 use crate::state::AppState;
@@ -28,6 +28,9 @@ fn default_max_points() -> usize {
 #[derive(Debug, Deserialize)]
 pub struct TrafficQueryParams {
     pub start: i64,
+    /// Stable RouterOS device UUID. Omit to preserve current-router behavior.
+    #[serde(default)]
+    pub router_id: Option<String>,
     pub end: i64,
     /// Omit to query the synthetic all-WAN aggregate interface.
     #[serde(default)]
@@ -62,6 +65,17 @@ pub struct InterfaceMetadataResponse {
     pub aggregate: bool,
     pub first_seen_at_ms: i64,
     pub last_seen_at_ms: i64,
+}
+#[derive(Debug, Serialize)]
+pub struct TrafficRouterSourceResponse {
+    pub router: RouterMetadataResponse,
+    pub wan_interfaces: Vec<InterfaceMetadataResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrafficRouterSourcesResponse {
+    pub current_router_id: Option<String>,
+    pub routers: Vec<TrafficRouterSourceResponse>,
 }
 
 /// A downsampled traffic bucket. Byte values are decimal strings so JSON
@@ -122,6 +136,55 @@ pub struct TrafficResponse {
     pub interval_secs: u32,
 }
 
+/// List RouterOS devices with queryable traffic interfaces.
+pub async fn list_traffic_routers(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<TrafficRouterSourcesResponse>, AppError> {
+    let fallback_target = { state.config.read().await.router_host.clone() };
+    let permit = state
+        .traffic_query_limit
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited {
+            retry_after_secs: 1,
+        })?;
+    let traffic_db = state.traffic_db.clone();
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let query_cancellation = cancellation.clone();
+    let mut cancellation_guard = TrafficQueryCancellationGuard::new(cancellation);
+    let query_deadline_at = Instant::now() + TRAFFIC_QUERY_DEADLINE;
+    let shutdown_rx = state.shutdown_tx.subscribe();
+    let query_task = spawn_blocking_with_permit(permit, move || {
+        traffic_db
+            .traffic_router_sources_cancellable(
+                &fallback_target,
+                TrafficQueryControl::with_deadline(query_cancellation, query_deadline_at),
+            )
+            .map(build_traffic_router_sources_response)
+            .map_err(map_database_error)
+    });
+    tokio::pin!(query_task);
+    let query_deadline =
+        tokio::time::sleep_until(tokio::time::Instant::from_std(query_deadline_at));
+    tokio::pin!(query_deadline);
+    let query_result = tokio::select! {
+        result = &mut query_task => result,
+        () = wait_for_traffic_query_shutdown(shutdown_rx) => {
+            cancellation_guard.cancel();
+            return Err(traffic_query_unavailable());
+        }
+        () = &mut query_deadline => {
+            cancellation_guard.cancel();
+            return Err(traffic_query_timed_out());
+        }
+    };
+    cancellation_guard.disarm();
+    let response = query_result.map_err(|error| {
+        AppError::Internal(format!("traffic router query task failed: {error}"))
+    })??;
+    Ok(Json(response))
+}
+
 /// Query exact and estimated traffic history for one interface.
 ///
 /// GET /api/traffic?start=<unix_ms>&end=<unix_ms>&wan_name=<optional>
@@ -164,6 +227,12 @@ pub async fn query_traffic(
             "interface_id must contain between 1 and 255 characters".into(),
         ));
     }
+    let router_id = params.router_id.as_deref().map(str::trim);
+    if router_id.is_some_and(|value| value.is_empty() || value.len() > 64) {
+        return Err(AppError::InvalidData(
+            "router_id must contain between 1 and 64 bytes".into(),
+        ));
+    }
 
     let fallback_target = { state.config.read().await.router_host.clone() };
     let permit = state
@@ -176,6 +245,7 @@ pub async fn query_traffic(
     let traffic_db = state.traffic_db.clone();
     let wan_name = wan_name.map(str::to_string);
     let interface_id = interface_id.map(str::to_string);
+    let router_id = router_id.map(str::to_string);
     let start = params.start;
     let end = params.end;
     let max_points = params.max_points;
@@ -196,6 +266,7 @@ pub async fn query_traffic(
                 .query_traffic_history_cancellable(
                     &TrafficHistoryRequest {
                         fallback_target: &fallback_target,
+                        router_id: router_id.as_deref(),
                         selector,
                         from_ms: start,
                         to_ms: end,
@@ -205,9 +276,13 @@ pub async fn query_traffic(
                 )
                 .map_err(map_database_error)?
             {
-                TrafficHistoryLookup::RouterNotFound => Err(traffic_not_found(
-                    "traffic history has not been initialized",
-                )),
+                TrafficHistoryLookup::RouterNotFound => {
+                    let message = router_id.as_deref().map_or_else(
+                        || "traffic history has not been initialized".into(),
+                        |router_id| format!("selected router '{router_id}' has no traffic history"),
+                    );
+                    Err(traffic_not_found(message))
+                }
                 TrafficHistoryLookup::InterfaceNotFound => {
                     let message = if let Some(interface_id) = interface_id.as_deref() {
                         format!("interface '{interface_id}' has no traffic history")
@@ -273,7 +348,6 @@ impl TrafficQueryCancellationGuard {
         self.armed = false;
     }
 }
-
 impl Drop for TrafficQueryCancellationGuard {
     fn drop(&mut self) {
         if self.armed {
@@ -308,6 +382,36 @@ where
     .await
 }
 
+fn build_traffic_router_sources_response(
+    sources: TrafficRouterSources,
+) -> TrafficRouterSourcesResponse {
+    TrafficRouterSourcesResponse {
+        current_router_id: sources.current_router_id,
+        routers: sources
+            .routers
+            .into_iter()
+            .map(|(router, wan_interfaces)| TrafficRouterSourceResponse {
+                router: router_metadata_response(router),
+                wan_interfaces: wan_interfaces
+                    .into_iter()
+                    .map(interface_metadata_response)
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn router_metadata_response(router: RouterRecord) -> RouterMetadataResponse {
+    RouterMetadataResponse {
+        id: router.internal_uuid,
+        hardware_identity: router.hardware_identity,
+        fallback_target: router.fallback_target,
+        identity_source: router.identity_source,
+        first_seen_at_ms: router.first_seen_at_ms,
+        last_seen_at_ms: router.last_seen_at_ms,
+    }
+}
+
 fn build_traffic_response(
     router: RouterRecord,
     interface: RouterInterfaceRecord,
@@ -339,14 +443,7 @@ fn build_traffic_response(
 
     Ok(TrafficResponse {
         schema_version: 4,
-        router: RouterMetadataResponse {
-            id: router.internal_uuid,
-            hardware_identity: router.hardware_identity,
-            fallback_target: router.fallback_target,
-            identity_source: router.identity_source,
-            first_seen_at_ms: router.first_seen_at_ms,
-            last_seen_at_ms: router.last_seen_at_ms,
-        },
+        router: router_metadata_response(router),
         interface: interface_metadata_response(interface),
         wan_interfaces: wan_interfaces
             .into_iter()

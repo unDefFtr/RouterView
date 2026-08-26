@@ -1,11 +1,38 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildTrafficCsv,
   formatByteCount,
   isAbortError,
   resolveTrafficTotals,
+  trafficCsvFilename,
   trafficHistoryErrorMessage,
 } from './trafficHistory';
 import { ApiError } from '@/api';
+
+const csvResponse = {
+  schema_version: 4 as const,
+  interface: {
+    id: '*1', name: 'pppoe-out1', kind: 'wan', hardware_id: null, aggregate: false,
+    first_seen_at_ms: 0, last_seen_at_ms: 0,
+  },
+  bucket_size_ms: 60_000,
+  points: [
+    {
+      timestamp_ms: 1_787_702_400_000,
+      started_at_ms: 1_787_702_400_000,
+      ended_at_ms: 1_787_702_460_000,
+      duration_ms: 60_000,
+      download_bytes: '9007199254740993', upload_bytes: '2', download_bps: 8, upload_bps: 4,
+    },
+    {
+      timestamp_ms: 1_787_702_520_000,
+      started_at_ms: 1_787_702_520_000,
+      ended_at_ms: 1_787_702_580_000,
+      duration_ms: 30_000,
+      download_bytes: '3', upload_bytes: '4', download_bps: 6, upload_bps: 2,
+    },
+  ],
+} as never;
 
 describe('resolveTrafficTotals', () => {
   it('integrates legacy bit rates as estimated bytes using each point duration', () => {
@@ -150,6 +177,24 @@ describe('resolveTrafficTotals', () => {
     expect(totals.downloadBytes).toBe(1_000n);
     expect(totals.uploadBytes).toBe(2_000n);
     expect(totals.estimated).toBe(true);
+  });
+});
+
+describe('traffic CSV export', () => {
+  it('fills missing buckets and preserves decimal byte strings', () => {
+    const start = 1_787_702_400_000;
+    const end = start + 180_000;
+    const csv = buildTrafficCsv(csvResponse, start, end);
+    expect(csv).toBe([
+      'timestamp,interval_ms,download_bytes,upload_bytes,download_bps,upload_bps,status',
+      '2026-08-26T00:00:00.000Z,60000,9007199254740993,2,8,4,ok',
+      '2026-08-26T00:01:00.000Z,0,0,0,0,0,missing',
+      '2026-08-26T00:02:00.000Z,30000,3,4,6,2,partial',
+      '',
+    ].join('\r\n'));
+    expect(trafficCsvFilename(csvResponse, start, end)).toBe(
+      'routerview-traffic-pppoe-out1-20260826T000000000Z-20260826T000300000Z.csv',
+    );
   });
 });
 

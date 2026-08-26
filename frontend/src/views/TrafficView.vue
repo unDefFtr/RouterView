@@ -1,14 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
-import { useThemeStore } from '@/stores/theme';
-import { useDashboardStore } from '@/stores/dashboard';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
+import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import { useECharts } from '@/composables/useECharts';
 import { useEChartsDataZoom } from '@/composables/useEChartsDataZoom';
-import FeatherIcon from '@/components/shared/FeatherIcon.vue';
+import { useDashboardStore } from '@/stores/dashboard';
+import { useThemeStore } from '@/stores/theme';
 import {
   buildTrafficChartOption,
-  formatBitrate,
   HISTORY_TIME_RANGE_OPTIONS,
   timeRangeToMs,
   type TimeRange,
@@ -16,20 +15,24 @@ import {
 } from '@/types/charts';
 import {
   fetchTrafficHistory,
+  fetchTrafficRouters,
   type TrafficHistoryResponse,
   type TrafficHistorySelector,
   type TrafficInterfaceMetadata,
+  type TrafficRouterSource,
 } from '@/api/index';
 import {
+  buildTrafficCsv,
   formatByteCount,
   isAbortError,
   resolveTrafficTotals,
+  trafficCsvFilename,
   trafficHistoryErrorMessage,
 } from '@/utils/trafficHistory';
 
 const themeStore = useThemeStore();
 const dashboardStore = useDashboardStore();
-const { wanNames, selectedWan } = storeToRefs(dashboardStore);
+const { selectedWan } = storeToRefs(dashboardStore);
 const isDark = computed(() => themeStore.mode === 'dark');
 useEChartsDataZoom();
 const { chartRef, initChart, updateOption, hasInstance } = useECharts(isDark);
@@ -39,6 +42,14 @@ const customStart = ref('');
 const customEnd = ref('');
 const loading = ref(false);
 const error = ref<string | null>(null);
+const directoryLoading = ref(true);
+const directoryError = ref<string | null>(null);
+const routerSources = ref<TrafficRouterSource[]>([]);
+const selectedRouterId = ref<string | null>(null);
+const trafficInterfaces = ref<TrafficInterfaceMetadata[]>([]);
+const selectedInterfaceId = ref<string | null>(null);
+const exporting = ref(false);
+const exportError = ref<string | null>(null);
 const chartData = ref<TrafficChartData[]>([]);
 const intervalSecs = ref<number | null>(null);
 const totalDownload = ref(0n);
@@ -51,36 +62,45 @@ const totalsEstimated = ref(false);
 const totalsComplete = ref(true);
 const coverageRatio = ref<number | null>(null);
 const gapCount = ref<number | null>(null);
-const trafficInterfaces = ref<TrafficInterfaceMetadata[]>([]);
-const selectedInterfaceId = ref<string | null>(null);
-const selectedLegacyWanName = ref<string | null>(selectedWan.value);
+let directoryController: AbortController | null = null;
 let requestController: AbortController | null = null;
+let exportController: AbortController | null = null;
 let requestGeneration = 0;
 
-interface InterfaceOption {
+interface SelectOption {
   value: string;
   label: string;
 }
 
-const interfaceOptions = computed<InterfaceOption[]>(() => {
-  if (trafficInterfaces.value.length > 0) {
-    const nameCounts = new Map<string, number>();
-    for (const candidate of trafficInterfaces.value) {
-      nameCounts.set(candidate.name, (nameCounts.get(candidate.name) ?? 0) + 1);
-    }
-    return trafficInterfaces.value.map((candidate) => ({
-      value: candidate.id,
-      label: (nameCounts.get(candidate.name) ?? 0) > 1
-        ? `${candidate.name} (${candidate.id})`
-        : candidate.name,
-    }));
-  }
-  return wanNames.value.map((name) => ({ value: `legacy:${name}`, label: name }));
-});
-const hasInterfaceSelector = computed(() => interfaceOptions.value.length > 1);
-const selectedInterfaceValue = computed(() => selectedInterfaceId.value
-  ?? (selectedLegacyWanName.value ? `legacy:${selectedLegacyWanName.value}` : ''));
+interface TimeRangeBounds {
+  startMs: number;
+  endMs: number;
+}
 
+const selectedRouterSource = computed(() => routerSources.value.find(
+  source => source.router.id === selectedRouterId.value,
+) ?? null);
+const routerOptions = computed<SelectOption[]>(() => routerSources.value.map((source) => {
+  const router = source.router;
+  if (router.identity_source === 'legacy') {
+    return { value: router.id, label: '旧版迁移数据' };
+  }
+  const hardware = router.hardware_identity ? `（${router.hardware_identity}）` : '';
+  return { value: router.id, label: `${router.fallback_target}${hardware}` };
+}));
+const interfaceOptions = computed<SelectOption[]>(() => {
+  const nameCounts = new Map<string, number>();
+  for (const candidate of trafficInterfaces.value) {
+    nameCounts.set(candidate.name, (nameCounts.get(candidate.name) ?? 0) + 1);
+  }
+  return trafficInterfaces.value.map((candidate) => ({
+    value: candidate.id,
+    label: (nameCounts.get(candidate.name) ?? 0) > 1
+      ? `${candidate.name} (${candidate.id})`
+      : candidate.name,
+  }));
+});
+const selectedInterfaceValue = computed(() => selectedInterfaceId.value ?? '');
 const intervalLabel = computed(() =>
   intervalSecs.value === null ? '逐点' : `${intervalSecs.value}s`,
 );
@@ -91,101 +111,159 @@ const hasTotalsBreakdown = computed(() =>
   || estimatedDownload.value !== null
   || estimatedUpload.value !== null,
 );
+const customTimeValid = computed(() => {
+  if (selectedRange.value !== 'custom') return true;
+  if (!customStart.value || !customEnd.value) return false;
+  const startMs = new Date(customStart.value).getTime();
+  const endMs = new Date(customEnd.value).getTime();
+  return Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs;
+});
+const exportDisabled = computed(() =>
+  directoryLoading.value
+  || directoryError.value !== null
+  || selectedRouterId.value === null
+  || routerSources.value.length === 0
+  || !customTimeValid.value
+  || loading.value
+  || exporting.value,
+);
 
 function formatOptionalByteCount(value: bigint | null): string {
   return value === null ? '—' : formatByteCount(value);
 }
 
 function trafficSelector(): TrafficHistorySelector | undefined {
-  if (selectedInterfaceId.value) return { interfaceId: selectedInterfaceId.value };
-  if (selectedLegacyWanName.value) return { wanName: selectedLegacyWanName.value };
-  return undefined;
-}
-
-function applyInterfaceMetadata(response: TrafficHistoryResponse): void {
-  if (!response.wan_interfaces || response.wan_interfaces.length === 0) return;
-  trafficInterfaces.value = response.wan_interfaces;
-
-  if (response.interface && !response.interface.aggregate) {
-    selectedInterfaceId.value = response.interface.id;
-    selectedLegacyWanName.value = null;
-    return;
+  if (!selectedRouterId.value) return undefined;
+  if (selectedInterfaceId.value) {
+    return { routerId: selectedRouterId.value, interfaceId: selectedInterfaceId.value };
   }
-  if (
-    selectedInterfaceId.value
-    && !trafficInterfaces.value.some((candidate) => candidate.id === selectedInterfaceId.value)
-  ) {
-    selectedInterfaceId.value = null;
+  return { routerId: selectedRouterId.value };
+}
+
+function resolveTimeRange(range: TimeRange | 'custom'): TimeRangeBounds | null {
+  if (range === 'custom') {
+    if (!customStart.value || !customEnd.value) return null;
+    const startMs = new Date(customStart.value).getTime();
+    const endMs = new Date(customEnd.value).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+    return { startMs, endMs };
   }
+  const endMs = Date.now();
+  return { startMs: endMs - timeRangeToMs(range), endMs };
 }
 
-function selectInterface(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value;
-  if (value.startsWith('legacy:')) {
-    selectedInterfaceId.value = null;
-    selectedLegacyWanName.value = value.slice('legacy:'.length) || null;
-  } else {
-    selectedInterfaceId.value = value || null;
-    selectedLegacyWanName.value = null;
-  }
-  void loadHistory(selectedRange.value);
-}
-
-function rangeLabel(range: TimeRange | 'custom'): string {
-  if (range === 'custom') return '自定义';
-  const opt = HISTORY_TIME_RANGE_OPTIONS.find(o => o.key === range);
-  return opt?.label || range;
-}
-
-async function loadHistory(range: TimeRange | 'custom') {
+function cancelHistoryRequest(): void {
   requestGeneration++;
   requestController?.abort();
   requestController = null;
   loading.value = false;
+}
 
-  let startMs: number;
-  let endMs: number;
+function cancelExportRequest(): void {
+  exportController?.abort();
+  exportController = null;
+  exporting.value = false;
+}
 
-  if (range === 'custom') {
-    if (!customStart.value || !customEnd.value) {
-      return;
+function resetHistoryData(): void {
+  chartData.value = [];
+  intervalSecs.value = null;
+  totalDownload.value = 0n;
+  totalUpload.value = 0n;
+  exactDownload.value = null;
+  exactUpload.value = null;
+  estimatedDownload.value = null;
+  estimatedUpload.value = null;
+  totalsEstimated.value = false;
+  totalsComplete.value = true;
+  coverageRatio.value = null;
+  gapCount.value = null;
+}
+
+function applyRouterSource(source: TrafficRouterSource): void {
+  selectedRouterId.value = source.router.id;
+  trafficInterfaces.value = source.wan_interfaces;
+  const matchingInterfaces = selectedWan.value
+    ? source.wan_interfaces.filter(candidate => candidate.name === selectedWan.value)
+    : [];
+  selectedInterfaceId.value = matchingInterfaces.length === 1 ? matchingInterfaces[0].id : null;
+}
+
+async function loadRouterDirectory(): Promise<void> {
+  directoryController?.abort();
+  const controller = new AbortController();
+  directoryController = controller;
+  directoryLoading.value = true;
+  directoryError.value = null;
+  cancelHistoryRequest();
+  cancelExportRequest();
+  try {
+    const response = await fetchTrafficRouters(controller.signal);
+    if (controller.signal.aborted || directoryController !== controller) return;
+    routerSources.value = response.routers;
+    const initialId = response.current_router_id
+      && response.routers.some(source => source.router.id === response.current_router_id)
+      ? response.current_router_id
+      : response.routers[0]?.router.id;
+    const source = response.routers.find(candidate => candidate.router.id === initialId);
+    if (source) {
+      applyRouterSource(source);
+      void loadHistory(selectedRange.value);
+    } else {
+      selectedRouterId.value = null;
+      trafficInterfaces.value = [];
+      selectedInterfaceId.value = null;
+      resetHistoryData();
     }
-    startMs = new Date(customStart.value).getTime();
-    endMs = new Date(customEnd.value).getTime();
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-      error.value = '结束时间必须大于开始时间';
-      return;
+  } catch (caught: unknown) {
+    if (controller.signal.aborted || isAbortError(caught)) return;
+    directoryError.value = '设备列表加载失败，请稍后重试';
+  } finally {
+    if (directoryController === controller) {
+      directoryLoading.value = false;
+      directoryController = null;
     }
-  } else {
-    endMs = Date.now();
-    startMs = endMs - timeRangeToMs(range);
   }
+}
 
+function selectRouter(event: Event): void {
+  const routerId = (event.target as HTMLSelectElement).value;
+  const source = routerSources.value.find(candidate => candidate.router.id === routerId);
+  if (!source || source.router.id === selectedRouterId.value) return;
+  cancelHistoryRequest();
+  cancelExportRequest();
+  exportError.value = null;
+  error.value = null;
+  resetHistoryData();
+  applyRouterSource(source);
+  void loadHistory(selectedRange.value);
+}
+
+function selectInterface(event: Event): void {
+  selectedInterfaceId.value = (event.target as HTMLSelectElement).value || null;
+  exportError.value = null;
+  void loadHistory(selectedRange.value);
+}
+
+async function loadHistory(range: TimeRange | 'custom'): Promise<void> {
+  cancelHistoryRequest();
+  const bounds = resolveTimeRange(range);
+  const selector = trafficSelector();
+  if (!bounds || !selector) {
+    if (selectedRouterId.value && !bounds) error.value = '结束时间必须大于开始时间';
+    return;
+  }
   const controller = new AbortController();
   requestController = controller;
   const generation = requestGeneration;
   loading.value = true;
   error.value = null;
-
   try {
-    const resp: TrafficHistoryResponse = await fetchTrafficHistory(
-      startMs,
-      endMs,
-      trafficSelector(),
-      controller.signal,
-    );
+    const response: TrafficHistoryResponse = await fetchTrafficHistory(bounds.startMs, bounds.endMs, selector, controller.signal);
     if (generation !== requestGeneration) return;
-
-    applyInterfaceMetadata(resp);
-    chartData.value = resp.points.map((p) => ({
-      timestamp: new Date(p.timestamp_ms).toISOString(),
-      download_bps: p.download_bps,
-      upload_bps: p.upload_bps,
-    }));
-    intervalSecs.value = resp.bucket_size_ms === undefined
-      ? resp.interval_secs ?? null
-      : resp.bucket_size_ms / 1_000;
-    const totals = resolveTrafficTotals(resp);
+    chartData.value = response.points.map(point => ({ timestamp: new Date(point.timestamp_ms).toISOString(), download_bps: point.download_bps, upload_bps: point.upload_bps }));
+    intervalSecs.value = response.bucket_size_ms === undefined ? response.interval_secs ?? null : response.bucket_size_ms / 1_000;
+    const totals = resolveTrafficTotals(response);
     totalDownload.value = totals.downloadBytes;
     totalUpload.value = totals.uploadBytes;
     exactDownload.value = totals.exactDownloadBytes;
@@ -196,87 +274,121 @@ async function loadHistory(range: TimeRange | 'custom') {
     totalsComplete.value = totals.complete;
     coverageRatio.value = totals.coverageRatio;
     gapCount.value = totals.gapCount;
-
     await nextTick();
     renderChart();
   } catch (caught: unknown) {
-    if (controller.signal.aborted || generation !== requestGeneration || isAbortError(caught)) {
-      return;
-    }
+    if (controller.signal.aborted || generation !== requestGeneration || isAbortError(caught)) return;
     error.value = trafficHistoryErrorMessage(caught);
   } finally {
-    if (generation === requestGeneration) loading.value = false;
+    if (generation === requestGeneration) {
+      loading.value = false;
+      requestController = null;
+    }
   }
 }
 
-function renderChart() {
+async function exportCsv(): Promise<void> {
+  const bounds = resolveTimeRange(selectedRange.value);
+  const selector = trafficSelector();
+  if (!bounds || !selector) {
+    exportError.value = 'CSV 导出失败，请稍后重试';
+    return;
+  }
+  cancelExportRequest();
+  const controller = new AbortController();
+  exportController = controller;
+  exporting.value = true;
+  exportError.value = null;
+  try {
+    const response = await fetchTrafficHistory(bounds.startMs, bounds.endMs, selector, controller.signal, 5_000);
+    if (controller.signal.aborted || exportController !== controller) return;
+    const csv = buildTrafficCsv(response, bounds.startMs, bounds.endMs);
+    const filename = trafficCsvFilename(response, bounds.startMs, bounds.endMs);
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.hidden = true;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (caught: unknown) {
+    if (controller.signal.aborted || isAbortError(caught)) return;
+    exportError.value = 'CSV 导出失败，请稍后重试';
+  } finally {
+    if (exportController === controller) {
+      exporting.value = false;
+      exportController = null;
+    }
+  }
+}
+
+function renderChart(): void {
   if (!chartRef.value || chartData.value.length === 0) return;
-  const option = buildTrafficChartOption(
-    chartData.value,
-    isDark.value,
-    selectedRange.value === 'custom' ? '7D' : selectedRange.value,
-    { dataZoom: true },
-  );
-  if (hasInstance()) {
-    updateOption(option, false);
-  } else {
-    initChart(option);
-  }
+  const option = buildTrafficChartOption(chartData.value, isDark.value, selectedRange.value === 'custom' ? '7D' : selectedRange.value, { dataZoom: true });
+  if (hasInstance()) updateOption(option, false);
+  else initChart(option);
 }
 
-function selectRange(range: TimeRange) {
+function selectRange(range: TimeRange): void {
   selectedRange.value = range;
-  loadHistory(range);
+  exportError.value = null;
+  void loadHistory(range);
 }
 
-function selectCustom() {
+function selectCustom(): void {
   selectedRange.value = 'custom';
-  // Default to last 24h
   const now = new Date();
   customEnd.value = toLocalDatetime(now);
-  const start = new Date(now.getTime() - 24 * 3600 * 1000);
-  customStart.value = toLocalDatetime(start);
+  customStart.value = toLocalDatetime(new Date(now.getTime() - 24 * 3_600 * 1_000));
 }
 
-function toLocalDatetime(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+function toLocalDatetime(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function applyCustom() {
-  if (!customStart.value || !customEnd.value) return;
-  loadHistory('custom');
+function applyCustom(): void {
+  exportError.value = null;
+  void loadHistory('custom');
 }
 
 watch([chartData, isDark], () => nextTick(renderChart), { deep: true });
-
-onMounted(() => {
-  loadHistory(selectedRange.value);
-});
-
+onMounted(() => void loadRouterDirectory());
 onUnmounted(() => {
-  requestGeneration++;
-  requestController?.abort();
+  directoryController?.abort();
+  cancelHistoryRequest();
+  cancelExportRequest();
 });
 </script>
-
 <template>
   <div class="traffic-view">
     <div class="card traffic-card">
-      <!-- Header -->
       <div class="traffic-header">
         <div class="traffic-title-row">
           <FeatherIcon name="bar-chart-2" :size="18" />
           <span class="traffic-title">流量历史</span>
         </div>
-        <!-- Time range presets -->
         <div class="range-controls">
           <div class="range-controls-top">
             <select
-              v-if="hasInterfaceSelector"
+              class="wan-select"
+              aria-label="选择流量设备"
+              :value="selectedRouterId ?? ''"
+              :disabled="directoryLoading || routerSources.length === 0"
+              @change="selectRouter"
+            >
+              <option value="" disabled>选择设备</option>
+              <option v-for="option in routerOptions" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+            <select
               class="wan-select"
               aria-label="选择 WAN 接口"
               :value="selectedInterfaceValue"
+              :disabled="directoryLoading || routerSources.length === 0"
               @change="selectInterface"
             >
               <option value="">全部 (合计)</option>
@@ -284,7 +396,15 @@ onUnmounted(() => {
                 {{ option.label }}
               </option>
             </select>
-
+            <button
+              class="apply-btn export-btn"
+              type="button"
+              :disabled="exportDisabled"
+              @click="exportCsv"
+            >
+              <FeatherIcon name="download" :size="14" />
+              <span>{{ exporting ? '导出中…' : '导出 CSV' }}</span>
+            </button>
             <div class="time-range-switcher">
               <button
                 v-for="opt in HISTORY_TIME_RANGE_OPTIONS"
@@ -310,24 +430,10 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-
-          <!-- Custom date range inputs -->
           <div v-if="selectedRange === 'custom'" class="custom-range">
-            <input
-              aria-label="开始时间"
-              type="datetime-local"
-              class="date-input"
-              v-model="customStart"
-              :max="customEnd"
-            />
+            <input aria-label="开始时间" type="datetime-local" class="date-input" v-model="customStart" :max="customEnd" />
             <span class="date-sep">—</span>
-            <input
-              aria-label="结束时间"
-              type="datetime-local"
-              class="date-input"
-              v-model="customEnd"
-              :min="customStart"
-            />
+            <input aria-label="结束时间" type="datetime-local" class="date-input" v-model="customEnd" :min="customStart" />
             <button class="apply-btn" type="button" :disabled="loading" @click="applyCustom">
               <FeatherIcon name="search" :size="14" />
               <span>查询</span>
@@ -335,84 +441,40 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-
-      <!-- Summary stats -->
+      <div v-if="directoryError" class="page-error" role="alert">
+        <span>{{ directoryError }}</span>
+        <button class="retry-btn" type="button" @click="loadRouterDirectory">重试</button>
+      </div>
+      <div v-else-if="!directoryLoading && routerSources.length === 0" class="page-error">
+        暂无可用的 RouterOS 流量设备
+      </div>
+      <div v-if="exportError" class="export-error" role="alert">{{ exportError }}</div>
       <div class="traffic-summary">
         <div class="summary-item download">
           <FeatherIcon name="download" :size="14" />
-          <div class="summary-text">
-            <span class="summary-label">总下载</span>
-            <span class="summary-value mono" :title="`${totalDownload.toString()} bytes`">
-              {{ totalsEstimated ? '≈' : '' }}{{ formatByteCount(totalDownload) }}
-            </span>
-          </div>
+          <div class="summary-text"><span class="summary-label">总下载</span><span class="summary-value mono" :title="`${totalDownload.toString()} bytes`">{{ totalsEstimated ? '≈' : '' }}{{ formatByteCount(totalDownload) }}</span></div>
         </div>
         <div class="summary-item upload">
           <FeatherIcon name="upload" :size="14" />
-          <div class="summary-text">
-            <span class="summary-label">总上传</span>
-            <span class="summary-value mono" :title="`${totalUpload.toString()} bytes`">
-              {{ totalsEstimated ? '≈' : '' }}{{ formatByteCount(totalUpload) }}
-            </span>
-          </div>
+          <div class="summary-text"><span class="summary-label">总上传</span><span class="summary-value mono" :title="`${totalUpload.toString()} bytes`">{{ totalsEstimated ? '≈' : '' }}{{ formatByteCount(totalUpload) }}</span></div>
         </div>
-        <div class="summary-item meta">
-          <span class="summary-label">数据间隔</span>
-          <span class="summary-value mono">{{ intervalLabel }}</span>
-        </div>
-        <div v-if="!totalsComplete" class="summary-item coverage" role="status">
-          <FeatherIcon name="alert-triangle" :size="13" />
-          <span>
-            数据不完整{{ coverageRatio !== null ? ` (${(coverageRatio * 100).toFixed(0)}%)` : '' }}{{ gapCount ? `，${gapCount} 个缺口` : '' }}
-          </span>
-        </div>
+        <div class="summary-item meta"><span class="summary-label">数据间隔</span><span class="summary-value mono">{{ intervalLabel }}</span></div>
+        <div v-if="!totalsComplete" class="summary-item coverage" role="status"><FeatherIcon name="alert-triangle" :size="13" /><span>数据不完整{{ coverageRatio !== null ? ` (${(coverageRatio * 100).toFixed(0)}%)` : '' }}{{ gapCount ? `，${gapCount} 个缺口` : '' }}</span></div>
         <div v-if="hasTotalsBreakdown" class="summary-breakdown" role="status">
-          <span v-if="exactDownload !== null || exactUpload !== null">
-            精确：下载 {{ formatOptionalByteCount(exactDownload) }} / 上传 {{ formatOptionalByteCount(exactUpload) }}
-          </span>
-          <span v-if="estimatedDownload !== null || estimatedUpload !== null">
-            估算：下载 {{ formatOptionalByteCount(estimatedDownload) }} / 上传 {{ formatOptionalByteCount(estimatedUpload) }}
-          </span>
+          <span v-if="exactDownload !== null || exactUpload !== null">精确：下载 {{ formatOptionalByteCount(exactDownload) }} / 上传 {{ formatOptionalByteCount(exactUpload) }}</span>
+          <span v-if="estimatedDownload !== null || estimatedUpload !== null">估算：下载 {{ formatOptionalByteCount(estimatedDownload) }} / 上传 {{ formatOptionalByteCount(estimatedUpload) }}</span>
         </div>
       </div>
-
-      <!-- Chart -->
       <div class="chart-body" :aria-busy="loading">
-        <div v-if="staleError" class="stale-warning" role="alert">
-          <FeatherIcon name="alert-triangle" :size="14" />
-          <span>更新失败，当前显示上次成功加载的数据：{{ error }}</span>
-          <button type="button" @click="loadHistory(selectedRange)">重试</button>
-        </div>
-        <!-- Loading -->
-        <div v-if="loading && chartData.length === 0" class="chart-state">
-          <span class="spinner" />
-          <span>加载中...</span>
-        </div>
-
-        <!-- Error -->
-        <div v-else-if="error && chartData.length === 0" class="chart-state error" role="alert">
-          <FeatherIcon name="alert-triangle" :size="24" />
-          <span>{{ error }}</span>
-          <button class="retry-btn" @click="loadHistory(selectedRange)">重试</button>
-        </div>
-
-        <!-- No data -->
-        <div v-else-if="chartData.length === 0" class="chart-state">
-          <FeatherIcon name="bar-chart-2" :size="48" :stroke-width="1" />
-          <span>所选范围内暂无流量数据</span>
-        </div>
-
-        <!-- Chart -->
-        <div
-          v-show="chartData.length > 0"
-          ref="chartRef"
-          class="chart-canvas"
-        />
+        <div v-if="staleError" class="stale-warning" role="alert"><FeatherIcon name="alert-triangle" :size="14" /><span>更新失败，当前显示上次成功加载的数据：{{ error }}</span><button type="button" @click="loadHistory(selectedRange)">重试</button></div>
+        <div v-if="loading && chartData.length === 0" class="chart-state"><span class="spinner" /><span>加载中...</span></div>
+        <div v-else-if="error && chartData.length === 0" class="chart-state error" role="alert"><FeatherIcon name="alert-triangle" :size="24" /><span>{{ error }}</span><button class="retry-btn" type="button" @click="loadHistory(selectedRange)">重试</button></div>
+        <div v-else-if="chartData.length === 0" class="chart-state"><FeatherIcon name="bar-chart-2" :size="48" :stroke-width="1" /><span>所选范围内暂无流量数据</span></div>
+        <div v-show="chartData.length > 0" ref="chartRef" class="chart-canvas" />
       </div>
     </div>
   </div>
 </template>
-
 <style scoped>
 .traffic-view {
   padding: var(--content-gap);
@@ -436,6 +498,26 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 12px;
   flex-shrink: 0;
+}
+
+.export-btn {
+  white-space: nowrap;
+}
+
+.page-error,
+.export-error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--color-danger);
+  font-size: 0.8rem;
+}
+
+.export-error {
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-danger) 35%, transparent);
+  border-radius: var(--border-radius-sm);
 }
 
 .traffic-title-row {

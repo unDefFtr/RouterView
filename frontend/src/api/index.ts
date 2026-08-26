@@ -455,6 +455,16 @@ export interface TrafficInterfaceMetadata {
   first_seen_at_ms: number;
   last_seen_at_ms: number;
 }
+export interface TrafficRouterSource {
+  router: TrafficRouterMetadata;
+  wan_interfaces: TrafficInterfaceMetadata[];
+}
+
+export interface TrafficRouterSourcesResponse {
+  current_router_id: string | null;
+  routers: TrafficRouterSource[];
+}
+
 
 export interface TrafficCoverage {
   requested_duration_ms: number;
@@ -514,8 +524,9 @@ export interface TrafficHistoryResponse {
 }
 
 export type TrafficHistorySelector =
-  | { interfaceId: string; wanName?: never }
-  | { wanName: string; interfaceId?: never };
+  | { routerId?: string; interfaceId: string; wanName?: never }
+  | { routerId?: string; wanName: string; interfaceId?: never }
+  | { routerId: string; interfaceId?: never; wanName?: never };
 
 function asDecimalString(value: unknown, path: string): string {
   const string = asString(value, path);
@@ -546,6 +557,30 @@ function parseTrafficInterface(value: unknown, path: string): TrafficInterfaceMe
     last_seen_at_ms: asInteger(record.last_seen_at_ms, `${path}.last_seen_at_ms`),
   };
 }
+function parseTrafficRouterSource(value: unknown, path: string): TrafficRouterSource {
+  const record = asRecord(value, path);
+  return {
+    router: parseTrafficRouter(record.router, `${path}.router`),
+    wan_interfaces: arrayOf(
+      record.wan_interfaces,
+      `${path}.wan_interfaces`,
+      parseTrafficInterface,
+    ),
+  };
+}
+
+function parseTrafficRouterSources(value: unknown): TrafficRouterSourcesResponse {
+  const record = asRecord(value);
+  return {
+    current_router_id: asNullableString(record.current_router_id, 'response.current_router_id'),
+    routers: arrayOf(record.routers, 'response.routers', parseTrafficRouterSource),
+  };
+}
+
+export async function fetchTrafficRouters(signal?: AbortSignal): Promise<TrafficRouterSourcesResponse> {
+  return apiRequest('/traffic/routers', parseTrafficRouterSources, { signal });
+}
+
 
 function parseTrafficCoverage(value: unknown, path: string): TrafficCoverage {
   const record = asRecord(value, path);
@@ -706,10 +741,13 @@ export async function fetchTrafficHistory(
   end: number,
   selector?: TrafficHistorySelector,
   signal?: AbortSignal,
+  maxPoints?: number,
 ): Promise<TrafficHistoryResponse> {
   const query = new URLSearchParams({ start: String(start), end: String(end) });
+  if (selector?.routerId) query.set('router_id', selector.routerId);
   if (selector?.interfaceId) query.set('interface_id', selector.interfaceId);
   if (selector?.wanName) query.set('wan_name', selector.wanName);
+  if (maxPoints !== undefined) query.set('max_points', String(maxPoints));
   return apiRequest(`/traffic?${query.toString()}`, parseTrafficHistory, { signal });
 }
 
