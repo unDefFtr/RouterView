@@ -37,6 +37,11 @@
   "pnpm": {
     "patchedDependencies": {
       "@vue/devtools-api@6.6.4": "patches/@vue__devtools-api@6.6.4.patch"
-    }
+    },
+    "onlyBuiltDependencies": [
+      "core-js",
+      "esbuild",
+      "vue-demi"
+    ]
   }
 }
