@@ -374,18 +374,6 @@ onUnmounted(() => {
           <div class="range-controls-top">
             <select
               class="wan-select"
-              aria-label="选择流量设备"
-              :value="selectedRouterId ?? ''"
-              :disabled="directoryLoading || routerSources.length === 0"
-              @change="selectRouter"
-            >
-              <option value="" disabled>选择设备</option>
-              <option v-for="option in routerOptions" :key="option.value" :value="option.value">
-                {{ option.label }}
-              </option>
-            </select>
-            <select
-              class="wan-select"
               aria-label="选择 WAN 接口"
               :value="selectedInterfaceValue"
               :disabled="directoryLoading || routerSources.length === 0"

@@ -122,6 +122,8 @@ describe('TrafficView interface selection', () => {
       },
     });
     await flushPromises();
+    expect(wrapper.find('select[aria-label="选择流量设备"]').exists()).toBe(false);
+    expect(wrapper.find('select[aria-label="选择 WAN 接口"]').exists()).toBe(true);
 
     const selector = wrapper.get('select[aria-label="选择 WAN 接口"]');
     expect(selector.findAll('option').map((option) => option.text())).toEqual([
