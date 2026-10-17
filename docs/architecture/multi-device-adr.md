@@ -1020,10 +1020,6 @@ or exactly one incomplete device, redirecting away from a completed one.
 
 ### Follow-up blockers
 
-- RV-008: `GET /api/traffic` still accepts an omitted `router_id` and falls
-  back to the imported owner, and `/api/devices` (MAC overrides) still has no
-  explicit `device_id` scope. Both need explicit scope before the legacy
-  publisher can be retired.
 - RV-009: `/ws` is still one unscoped stream with no `/ws/v2` subscription
   protocol and no per-subscription eviction; it reads the designated legacy
   publisher's cache entry only.
@@ -1071,6 +1067,106 @@ Node `24.4.0`/pnpm `10.24.0`; `pnpm --dir frontend typecheck`,
 (including the bundle-budget check) passed. No live RouterOS device, Compose
 deployment or real browser session was exercised; the HTTP contract is covered
 by the in-process router tests and the UI by component tests.
+
+## RV-008 implementation status
+
+**Traffic history scope.** `TrafficQueryParams.router_id` is a required
+`String`; a missing query parameter is rejected by the shared `ApiQuery`
+extractor with 400 `invalid_query`, and `query_traffic` rejects an empty or
+over-64-byte value with the same status and code. `TrafficHistoryRequest.router_id`
+became `&'a str`, so the request type can no longer express "no device".
+`TrafficDb::query_traffic_history_cancellable` resolves only
+`router_by_internal_uuid`, which does not filter `management_state`; deleted and
+`history_only` sources stay readable by explicit ID for the retention window.
+The implicit lookup (`imported_router_on_connection`) was deleted, so no request
+path can adopt the imported owner. `resolve_router` is untouched: its only
+production caller is `poller/worker.rs`, which already passes an explicit
+`ManagedRouterBinding` and a managed-generation fence. No
+`current_router_for_target_on_connection` symbol exists in this tree, so there
+was no second implicit selector to remove.
+
+**Interface disambiguation.** A `wan_name` selector resolves through
+`traffic_interface_by_unique_name_on_connection`, which treats a duplicated
+non-aggregate display name as `TrafficHistoryLookup::AmbiguousInterface` and maps
+to 409 `traffic_interface_ambiguous` with the message pointing at
+`interface_id`. There is no fallback to the newest duplicate or to the aggregate.
+`Aggregate` still resolves the typed aggregate interface and `InterfaceKey` keeps
+its exact per-router lookup.
+
+**History directory.** `TrafficRouterSources` no longer carries a default device
+and `TrafficRouterSourcesResponse.current_router_id` is always `null`. The
+directory is ordered by `last_seen_at_ms DESC, id DESC`, with no priority row, and
+each entry carries `lifecycle` (from `routers.management_state`) and
+`deleted_at_ms`. `RouterRecord` gained both fields, and every SELECT feeding
+`map_router` selects them, so a tombstone stays listed while it still owns
+interfaces.
+
+**Terminal scope.** `GET /api/devices` and `PUT /api/devices/{mac}` require
+`device_id` and validate it before any storage access: 400 `invalid_query` for
+missing/empty/over-64-byte values, 404 for unknown identities, 410 `gone` for
+deleted devices, 409 `not_managed` for `history_only` and other non-managed
+states. Overrides are read and written through the resolved device's integer
+binding, so the same MAC on two devices stays independent. The MAC path segment
+is validated as 1..=64 bytes and storage keeps the single
+`to_ascii_lowercase()` normalization.
+
+**Apply gate and publication.** `update_override` validates the scope, runs the
+`before_override_apply` test seam, acquires `lock_device_apply(device_id)`, and
+revalidates the scope after the gate, so a deletion committed while the request
+waited returns 410 instead of a database-owner-guard 500. The legacy
+`ServerMessage::Snapshot` is published only when the mutated device is the
+durable legacy publisher; a write on any other device updates that device's
+cached snapshot without touching the unscoped stream. Storage format, the
+capability model, Origin/CSRF checks and the viewer read-only rule are unchanged.
+
+**Frontend single-device bridge.** `utils/deviceScope.ts` maps the managed-device
+list to `ready`/`empty`/`multiple` with no ordering heuristic or first-device
+fallback. `TrafficView` loads the directory and the scope together, selects only
+the single managed device, and shows explicit notices for the zero-device,
+several-device and missing-history states; the interface selector stays disabled
+without a selected device. `TrafficChart` resolves the scope per backfill,
+includes the device ID in the loaded-history key, and requires both the request
+generation and the active device to still match before mutating visible state.
+`useDeviceOverrides` captures the scope synchronously before its PUT, refuses
+writes in non-ready states, and keeps the existing reconciliation-version rule;
+`DeviceDetail` disables the edit control and renders the same notice.
+
+### RV-008 acceptance
+
+| Scenario | Coverage |
+| --- | --- |
+| Missing/empty/oversized `router_id` is 400 `invalid_query` | `router::tests::traffic_history_requires_and_isolates_explicit_router_scope` |
+| Unknown `router_id` is 404 `traffic_history_not_found` | Same test; `db::traffic_v4::tests::explicit_history_queries_isolate_identical_interface_keys_and_names` |
+| A/B isolate identical interface keys, names and timestamps | `db::traffic_v4::tests::explicit_history_queries_isolate_identical_interface_keys_and_names`; `router::tests::traffic_history_requires_and_isolates_explicit_router_scope` |
+| Decimal byte precision and coverage semantics unchanged | `router::tests::traffic_history_requires_and_isolates_explicit_router_scope` (9007199254740993), `api::traffic::tests::v4_response_preserves_decimal_bytes_and_coverage_metadata`, `db::traffic_v4::tests::partial_range_is_proportioned_and_marked_estimated`, `db::traffic_v4::tests::downsampling_does_not_change_exact_totals_or_coverage` |
+| Duplicated `wan_name` is 409 without fallback; aggregate and key selectors stay distinct | `db::traffic_v4::tests::ambiguous_wan_name_is_rejected_without_fallback`, `router::tests::traffic_history_requires_and_isolates_explicit_router_scope`, `db::traffic_v4::tests::traffic_interface_selection_never_conflates_wan_and_aggregate` |
+| Directory exposes lifecycle, null `current_router_id` and retained tombstones | `router::tests::traffic_directory_exposes_lifecycle_and_no_default`, `db::traffic_v4::tests::polling_never_adopts_unidentified_history_and_tombstone_history_stays_readable` |
+| Deleted/history-only IDs stay read-only queryable | `router::tests::traffic_directory_exposes_lifecycle_and_no_default`, `db::traffic_v4::tests::tombstone_retires_live_state_and_keeps_history_readable` |
+| Cancellation, deadlines, row budget and `max_points` bounds unchanged | `db::traffic_v4::tests::cancelled_query_stops_waiting_for_the_database_lock`, `traffic_query_deadline_stops_waiting_for_the_memory_connection`, `source_row_budget_rejects_instead_of_truncating_exact_totals`, `sqlite_progress_handler_interrupts_and_is_removed_after_query`; 422 range/`max_points` cases in the HTTP test |
+| Terminal routes require scope and isolate the same MAC per device | `router::tests::terminal_overrides_require_scope_and_isolate_same_mac` |
+| Terminal statuses cover unknown/deleted/history-only | Same test |
+| Auth, Origin, CSRF and viewer read-only enforcement | `router::tests::terminal_routes_enforce_authentication_origin_csrf_and_roles` |
+| A deletion racing a queued override write is rejected after the gate | `router::tests::terminal_override_racing_deletion_is_rejected` |
+| Only the legacy publisher feeds the unscoped stream | `router::tests::terminal_override_broadcasts_only_for_the_legacy_publisher` |
+| Frontend uses the single managed device for history and CSV export | `TrafficView.test.ts` (single-device query, CSV `max_points: 5000`) |
+| Frontend zero/several-device and missing-history states issue no request | `TrafficView.test.ts` |
+| Late response for a previous device selection is discarded | `TrafficView.test.ts` |
+| Override write keeps its captured device across a scope reload; non-ready states refuse writes | `useDeviceOverrides.test.ts` |
+| Scope resolution maps 0/1/2+ devices without a default | `deviceScope.test.ts` |
+| Traffic and override URLs carry explicit scope and lifecycle parsing is strict | `api/index.test.ts` |
+
+RV-008 verification used Rust `1.91.1`: `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
+`cargo test --workspace --all-targets --all-features --locked` (319 passed) and
+`cargo build --workspace --all-targets --all-features --locked`. The frontend ran
+on the available Node `24.18.0` rather than the pinned Node `24.4.0`, with pnpm
+`10.24.0` as declared by `frontend/package.json`. All four frontend checks
+passed: `pnpm --dir frontend install --frozen-lockfile`,
+`pnpm --dir frontend typecheck`, `pnpm --dir frontend test --run` (150 passed)
+and `pnpm --dir frontend build` (including the bundle-budget check). No live
+RouterOS device, Compose deployment or real browser session was exercised; the
+HTTP contract is covered by the in-process router tests and the UI by component
+tests.
 
 ## Verification of the original RV-002 ADR
 

@@ -488,14 +488,58 @@ connection fields, device poll interval, `accept_invalid_certs` and onboarding
 state are rejected with 422. `server_port` and `allow_insecure_router_http` are
 deployment-owned and never accepted from the API.
 
+### Scoped traffic and terminal API
+
+Traffic history and MAC overrides are device-scoped. Both require an explicit
+identity parameter; no route below falls back to a current, first or legacy
+device.
+
+| Method | Route | Scope parameter |
+| --- | --- | --- |
+| GET | `/api/traffic` | `router_id` (required) |
+| GET | `/api/traffic/routers` | none |
+| GET | `/api/devices` | `device_id` (required) |
+| PUT | `/api/devices/{mac}` | `device_id` (required) |
+
+`GET /api/traffic?start=<unix_ms>&end=<unix_ms>&router_id=<id>` returns 400
+`invalid_query` when `router_id` is missing, empty or longer than 64 bytes, 404
+`traffic_history_not_found` when the identity has no traffic history, and 409
+`traffic_interface_ambiguous` when `wan_name` matches more than one interface of
+that device; use `interface_id` to disambiguate a duplicated display name. An
+omitted interface selector returns only that device's typed aggregate interface,
+never a named WAN. Retained tombstoned devices and `history_only` sources stay
+read-only queryable by their ID for the retention window. Schema version, byte
+precision, coverage and downsampling are unchanged.
+
+`GET /api/traffic/routers` lists every device that owns at least one interface,
+newest first, including deleted tombstones. Each entry carries `lifecycle`
+(`managed`, `deleted`, `history_only`) and `deleted_at_ms`; `current_router_id`
+is always `null` and is retained only for response compatibility.
+
+`GET /api/devices?device_id=<id>` and
+`PUT /api/devices/{mac}?device_id=<id>` return 400 `invalid_query` for a missing,
+empty or oversized `device_id`, 404 for an unknown identity, 410 `gone` for a
+deleted device and 409 `not_managed` for a `history_only` or otherwise
+non-managed source. The same MAC is independent per device; names and types never
+leak across devices. A deletion that commits while an override write is queued
+for the device apply gate makes that write return 410 instead of applying to a
+retired device.
+
 Every managed device with a configuration row runs its own worker. Only one
-device feeds the legacy unscoped `/ws` stream and `GET /api/devices`: the A1
-import owner, or the first device registered on an installation whose import
-completed with no device. This designation is durable and is never reassigned;
-deleting that device leaves the legacy stream with no unscoped publisher until
-scoped WebSocket subscriptions ship (RV-009). The bundled frontend is a
-zero/one-device compatibility bridge: with more than one managed device it shows
-an explicit unavailable state for connection settings and never selects a target.
+device feeds the legacy unscoped `/ws` stream: the A1 import owner, or the first
+device registered on an installation whose import completed with no device. This
+designation is durable and is never reassigned; deleting that device leaves the
+legacy stream with no unscoped publisher until scoped WebSocket subscriptions
+ship (RV-009). A terminal override write publishes a legacy snapshot only for
+that designated publisher; `/api/devices` itself is no longer read from it and is
+explicitly scoped like the traffic API.
+
+The bundled frontend is a zero/one-device compatibility bridge. Traffic history,
+historical chart backfill and terminal override edits resolve the managed-device
+list and act only when exactly one device exists: with no device they show an
+explicit unavailable notice, and with several they require an explicit selection
+instead of substituting `current_router_id`, the first directory entry or the
+legacy publisher. Connection settings show the same explicit unavailable state.
 
 ## Database backup and restore
 
