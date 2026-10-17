@@ -1051,6 +1051,7 @@ or exactly one incomplete device, redirecting away from a completed one.
 | A/B updates never cross config, secret or runtime | `router::tests::device_updates_never_cross_other_devices` |
 | Connection-test draft/credential contract | `router::tests::connection_tests_require_complete_drafts_and_saved_credentials`, `api::managed_devices::tests` |
 | Deletion statuses, tombstone detail and history-only guard | `router::tests::deletion_contract_is_terminal_and_idempotent` |
+| Delete during a parked connect drains through the API and leaves no state | `router::tests::delete_drains_a_parked_connect_and_leaves_no_runtime_state` |
 | Service config is device-free and revisions stay independent over HTTP | `router::tests::service_config_is_device_free_and_revisions_are_independent` |
 | `/api/ready` ignores inventory/offline devices and fails on supervisor exit | `router::tests::service_readiness_ignores_device_inventory_and_offline_state`, `api::system::tests::service_readiness_is_independent_of_device_inventory` |
 | Registration vs credential-clear ordering (RV-006 P1 regression) | `router::tests::first_device_registration_is_ordered_against_credential_clear` |
@@ -1062,7 +1063,7 @@ because it is the same fail-closed target validator used by polling.
 
 RV-007 verification used Rust `1.91.1`: `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
-`cargo test --workspace --all-targets --all-features --locked` (311 passed) and
+`cargo test --workspace --all-targets --all-features --locked` (312 passed) and
 `cargo build --workspace --all-targets --all-features --locked`. The frontend
 ran on the available Node `24.18.0` and pnpm `10.28.0` rather than the pinned
 Node `24.4.0`/pnpm `10.24.0`; `pnpm --dir frontend typecheck`,
