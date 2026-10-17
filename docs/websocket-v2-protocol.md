@@ -1,9 +1,10 @@
 # Device-scoped WebSocket v2 protocol
 
 `/ws/v2` is an additive, explicit-subscription stream. It carries state for one
-selected managed device or the one host-level service probe stream. The legacy
-unscoped `/ws` stream is unchanged and remains the bundled frontend's only
-stream until RV-014.
+selected managed device or the one host-level service probe stream. The bundled
+frontend now uses it through `frontend/src/stores/websocket.ts`. The legacy
+unscoped `/ws` stream is unchanged and remains available for existing clients;
+its removal is RV-014.
 
 ## Endpoint, authentication, and transport
 
@@ -225,12 +226,12 @@ deletion path use, using the same lifecycle distinction as the scoped APIs.
 
 ## Compatibility
 
-- `/ws` is unchanged and remains the bundled frontend's only stream. It is fed
-  only by the durable legacy publisher (`legacy_device_id`); a v2 publication
-  never reaches the unscoped broadcast.
+- `/ws` is unchanged for legacy clients but is no longer the bundled
+  frontend's stream, and it is still fed only by the durable legacy publisher
+  (`legacy_device_id`). A v2 publication never reaches the unscoped broadcast.
 - `/ws/v2` is additive for explicit subscribers. There is no wildcard
   subscription, no multi-device fan-out, and no v1/v2 translation.
-- `/ws` removal and the frontend migration are RV-014.
+- `/ws` removal is RV-014.
 
 ## Implementation map
 
@@ -246,3 +247,10 @@ deletion path use, using the same lifecycle distinction as the scoped APIs.
   results.
 - `backend/src/ws/handler.rs`, `backend/src/router.rs`, `backend/src/auth.rs` -
   shared connection permit, route, and exact `Origin`/session enforcement.
+- `frontend/src/stores/websocket.ts` - one transport socket, at most one device
+  plus one service subscription, a fresh token per selection or reconnect, and
+  the generation/sequence cursor rules above.
+- `frontend/src/stores/deviceRegistry.ts` - managed directory and the explicit
+  `DeviceId | null` selection.
+- `frontend/src/stores/dashboard.ts` - device-keyed dashboard records with
+  explicit `apply*` writes and read-only active selectors.

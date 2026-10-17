@@ -1233,11 +1233,11 @@ shortens the revalidation interval for the revocation test; production keeps the
 30-second interval.
 
 **Compatibility.** This supersedes the RV-007 follow-up blocker that scoped
-WebSocket subscriptions were still unshipped. `/ws` still exists, is still the
-bundled frontend's only stream, and is still fed only by the durable legacy
-publisher; v2 publications never reach `broadcast_tx`. No wildcard subscription,
-multi-device fan-out, or v1/v2 translation exists. `/ws` removal and the frontend
-migration remain RV-014; multi-device frontend state remains RV-010.
+WebSocket subscriptions were still unshipped. `/ws` still exists and is still fed
+only by the durable legacy publisher; v2 publications never reach
+`broadcast_tx`. No wildcard subscription, multi-device fan-out, or v1/v2
+translation exists. RV-010 performs the frontend migration to `/ws/v2` (see
+`## RV-010 implementation status`); `/ws` removal remains RV-014.
 
 ### RV-009 acceptance
 
@@ -1273,6 +1273,172 @@ is available in the build environment; `docker compose --env-file
 WebSocket matcher is covered only by static review of `deploy/Caddyfile`. No live
 RouterOS device was exercised; every device result in these tests is a fixture
 published through the real snapshot hub.
+
+## RV-010 implementation status
+
+RV-010 replaces the singleton frontend dashboard with device-keyed Pinia state
+and a single explicit `DeviceId | null` selection, and moves the one browser
+WebSocket to `/ws/v2`. It is frontend-only: no backend, schema, REST, or protocol
+change was required.
+
+**Registry and selection.** `frontend/src/stores/deviceRegistry.ts` is the only
+source of device scope. `load()` aborts a previous load, links the caller's
+signal, and guards results with a monotonic generation. Only
+`lifecycle === 'managed'` rows enter `devices`; deleted and history-only rows are
+filtered out. A refresh that loses any previously known ID, or `removeDevice`,
+sets `autoSelectSuppressed` for the rest of the selection lifetime. The sole
+remaining implicit rule is the bootstrap that selects a single managed device
+when nothing was removed; multiple devices never auto-select, and a sole device
+that remains after a deletion is not promoted. `selectDevice` accepts only a
+known managed ID, `selectDevice(null)` clears, and `clear()` aborts in-flight
+work and resets every field. The former `utils/deviceScope.ts` helper and its
+`resolveSingleManagedDeviceScope` call sites were deleted.
+
+**Device-keyed dashboard state.** `frontend/src/stores/dashboard.ts` keeps
+`byDevice: Record<DeviceId, DeviceDashboardState>` plus global probe, transport
+and freshness state. Writes name their device explicitly: `applySnapshot`,
+`applyUpdate`, `applyConnectionStatus`, `applyServiceSnapshot`,
+`applyServiceUpdate`, `markDeviceReset`, `setDeviceError`, `clearDevice`,
+`evictDeviceLive`, `retainDevices` and `clearAll`. Component-facing selectors
+(`system`, `gateway`, `wans`, `trafficPoints`, rates, `isLive`, ...) are read-only
+and derive the active record from the registry selection; without a selection
+they return defaults and `isLive === false`. `trafficTimeRange` stays a global
+UI preference. `evictDeviceLive` preserves only a device's `selectedWan` and
+`selectedInterfaceKey`, and it is a no-op for an absent record, so it cannot
+recreate a retained or deleted device. `markDeviceReset` and `setDeviceError`
+also never create a record. Device snapshots and updates no longer carry
+`latency_probes`/`stability`; those arrive only through `ServiceProbesPayload`.
+
+**WebSocket v2 client.** `frontend/src/stores/websocket.ts` keeps one transport
+socket and at most one device plus one service subscription. Every `subscribe`
+and `subscribe_service` uses `crypto.randomUUID()` (or a counter/timestamp
+fallback when unavailable); a token is never reused across a selection or a
+reconnect, so A -> B -> A uses three distinct tokens. `onopen` clears all
+subscription state, subscribes the service stream, and, only when a device is
+desired, marks that device non-live and subscribes it with a fresh token. The
+connect/backoff, offline/online, watchdog, stable-timer, `1008` session-expiry,
+`1006` auth-recheck and socket-generation guards are unchanged. Dispatch
+rejects malformed envelopes and any device frame whose `subscription_id` or
+`device_id` does not match the active subscription; this also blocks a late
+frame from a previous selection. `snapshot` is accepted for the current or a
+newer generation (dropping older same-generation snapshots after one was
+applied); `update` requires the same generation, an applied snapshot and
+`sequence > cursor`; `connection_status` accepts a baseline when no generation is
+known and otherwise requires the cursor rule and, for a newer generation, a
+pending reset; `reset` raises the generation and cursor and requires a new
+snapshot before updates apply. `device_deleted` and the fatal admission errors
+(`device_deleted`, `unknown_device`, `not_managed`) clear only that device's
+record, override acknowledgements and registry row, clear the selection when it
+matched, send one `unsubscribe`, and select nothing else.
+`subscription_unavailable`/`device_stream_closed` clear only the subscription and
+keep the stale, non-live payload.
+
+**History and CSV scoping.** `frontend/src/utils/trafficScope.ts` defines the
+canonical selector key (`['aggregate']`, `['interface', id]`, with a
+device-scoped `['wan', name]` fallback) and the full request key
+(`[deviceId, selectorKey, startMs, endMs, maxPoints]`). `TrafficChart` captures
+device, selector, bounds and generation before awaiting, drops success, error and
+`finally` updates whose device or selector no longer match, and applies the HTTP
+layer only when `historyDeviceId`/`historyScopeKey` equal the current
+device/selector; live points always come from the active record. A WAN name is
+resolved to a canonical interface key only when that device has exactly one
+interface with that name; duplicates stay on the WAN fallback. `TrafficView`
+issues its history and CSV request for the registry selection only, rejects a
+late success/error/download after a selection change, and derives its notices
+from `selectionState`.
+
+**Override acknowledgement bridge.** `frontend/src/composables/useDeviceOverrides.ts`
+keys entries by `${deviceId}\u0000${mac}` and keeps a per-device reconciliation
+version plus a module session epoch. `reconcileDeviceOverrides(deviceId)` and
+`clearDeviceOverrides` touch one device; `retainDeviceOverrides` bounds the map by
+the managed registry; `resetDeviceOverrides` bumps the epoch and aborts every
+controller. `loadOverrides(deviceId)` aborts loads for other devices and clears
+only that device's pending entries on success. `saveOverride` captures the epoch
+and version before the await, swallows abort errors, rethrows real failures for
+`DeviceDetail`, and never recreates an entry after a reconciliation, eviction or
+logout. Display helpers take `(deviceId, device)` and fall back to the
+server-provided values with a null ID; they never write.
+
+**App lifecycle.** `frontend/src/App.vue` connects `/ws/v2`, marks the
+application started, then awaits `registry.load()`. Watchers move the live
+subscription and override load on selection change, evict the previous device's
+live buffers, and retain dashboard records and overrides by the managed ID list.
+A route change while started re-loads the registry so a wizard-created sole
+device enters through the same watcher. `stopApplication` clears dashboard,
+override and registry state and disconnects; the session-expiry and redirect
+behavior is unchanged.
+
+**Unchanged boundaries.** Per-device config queues, revisions and drafts remain
+RV-011; browser URL/history device context and any device selector or navigation
+surface remain RV-012. `DashboardView`, `DevicesView` and `TrafficView` show
+explicit `暂无受管设备` / `检测到多台受管设备...` / `受管设备列表加载失败` states
+without adding a selector. `SettingsView` keeps its single-device config form and
+now words its multi-device notice as a remaining RV-012 navigation limitation.
+
+### RV-010 acceptance
+
+| Scenario | Coverage |
+| --- | --- |
+| Registry reports empty, sole-device, and selection-required states; only managed rows enter | `stores/deviceRegistry.test.ts`: `reports an explicit empty state with no devices`, `bootstraps the sole managed device and never another one`, `requires an explicit selection when several devices are managed`, `keeps only managed devices and rejects unknown selections` |
+| A deletion or a refresh that removes an ID clears selection and never promotes another device | `stores/deviceRegistry.test.ts`: `clears the selection on deletion and never promotes a remaining device`, `suppresses the sole-device bootstrap after a refresh removes an ID` |
+| Load failures keep prior state; stale/aborted loads cannot overwrite a newer one; `clear()` resets | `stores/deviceRegistry.test.ts`: `keeps the previous list and selection when a load fails`, `ignores a stale or aborted load result`, `drops a result whose caller signal was aborted`, `resets every field on clear` |
+| A/B snapshots with identical WAN names keep separate systems, rates, buffers and selections | `stores/dashboard.test.ts`: `keeps device snapshots, rates and selections separate` |
+| Updates, deletion, eviction and retention affect only the named device | `stores/dashboard.test.ts`: `applies updates only to their explicit device`, `deletes, evicts and retains only the intended device records` |
+| Readiness, freshness, `isLive` and reset semantics are per device | `stores/dashboard.test.ts`: `tracks readiness and freshness per device and drops reset payloads from live`, `stores the safe protocol error code for the device` |
+| Probe snapshots/updates are global and survive device changes | `stores/dashboard.test.ts`: `applies host-level probe state without any device`; `stores/websocket.test.ts`: `applies service frames with no device selected and never touches device state` |
+| Live selection writes only the active record | `stores/dashboard.test.ts`: `writes WAN and interface selections only to the active record`, `clears every device record and the global probe state` |
+| One service subscription on open; a device subscribe only for a desired device | `stores/websocket.test.ts`: `subscribes the service stream only when no device is desired`, `subscribes the desired device with a fresh token after opening` |
+| Every selection, including A -> B -> A, uses a fresh token; stale frames are ignored | `stores/websocket.test.ts`: `uses a fresh token for every selection, including A -> B -> A`, `ignores frames from a replaced subscription` |
+| Generation, sequence, reset-before-snapshot and recovery cursors hold | `stores/websocket.test.ts`: `applies cursor, generation and reset rules`, `applies an initial connection status baseline without a payload` |
+| A reconnect creates a new session with fresh tokens and drops the old session | `stores/websocket.test.ts`: `resubscribes a new socket session with fresh tokens and ignores the old session` |
+| Deletion clears the device record, overrides and selection and subscribes nothing | `stores/websocket.test.ts`: `clears a deleted device without selecting or subscribing another one` |
+| One transport socket regardless of subscription changes; offline and backoff behavior preserved | `stores/websocket.test.ts`: `keeps one transport socket across subscription changes`, `keeps reconnecting beyond the old ten-attempt limit`, `pauses while offline and reconnects immediately when the browser recovers`, `resets reconnect backoff only after a valid device snapshot`, `resets reconnect backoff after a connection remains stable`, `stops reconnecting and exposes session expiry after policy close`, `rechecks authentication after an abnormal handshake close and stops when revoked` |
+| History requests include the explicit device and canonical selector; live points merge only for the same scope | `components/dashboard/TrafficChart.test.ts`: `requests history for the selected device and its canonical selector`, `merges live points over history for overlapping timestamps` |
+| A late success or error from the previous device never appears under the new one | `components/dashboard/TrafficChart.test.ts`: `drops a late response from the previously selected device`, `drops a late error from the previously selected device` |
+| Duplicate interface names stay on the WAN fallback; unique names resolve canonically | `components/dashboard/TrafficChart.test.ts`: `resolves a WAN name to a unique interface key and keeps duplicates on the WAN fallback` |
+| No selection issues no history request and shows the empty notice | `components/dashboard/TrafficChart.test.ts`: `issues no request without a selected device` |
+| Traffic view uses the registry selection, drops late results, and scopes CSV | `views/TrafficView.test.ts`: `queries the explicitly selected managed device`, `shows an explicit notice and loads nothing when no device is managed`, `requires an explicit selection when several devices are managed`, `reports a managed device that has no traffic history`, `discards a late response for a previous device selection`, `exports CSV for the selected device with the exact-point ceiling`, `never downloads a CSV whose device was switched away`, `announces a localized empty-history error`, `disambiguates duplicate names and queries by canonical interface id` |
+| Override names/types stay independent per device for the same MAC | `composables/useDeviceOverrides.test.ts`: `keeps the same MAC independent per device`, `reconciles only the device whose authoritative state arrived`, `clears pending state when an authoritative REST list arrives` |
+| A save survives a selection change, dies on clear/session reset, and a load aborts another device's load | `composables/useDeviceOverrides.test.ts`: `keeps a save bound to its device across a selection change`, `never recreates an entry after the device was cleared`, `aborts a load for another device`, `discards pending writes and controllers on session reset`, `rejects writes without an explicit device` |
+| Terminal detail edits and notices follow the explicit selection | `composables/useDeviceOverrides.test.ts`: `updates the detail panel for the selected device after a successful edit`, `disables terminal edits without a selected device` |
+| Startup loads the registry, selects the sole device, connects `/ws/v2` and subscribes; multiple devices stay unselected | `App.test.ts`: `loads the registry, selects the sole device and subscribes over /ws/v2`, `does not select a device when several are managed` |
+| Logout clears registry/dashboard/overrides, disconnects, and a stale startup load is discarded | `App.test.ts`: `discards a startup load that finished after logout`, `retains device state and overrides for the managed registry` |
+| Dashboard view renders the selected device and the explicit scope notices without a selector | `views/DashboardView.test.ts`: `renders the selected device model and rates without a scope banner`, `announces an empty registry without a device selector`, `announces selection-required without a device selector` |
+| Override API calls forward abort signals | `api/index.test.ts`: `scopes override reads and writes to one device and forwards abort signals`, `propagates an override read abort to the underlying request` |
+| Settings connection status follows the selected device | `views/SettingsView.test.ts`: `shows the actual health contract and reacts to router connection changes` |
+
+RV-010 verification ran the frontend matrix with the available toolchain
+(`node v24.18.0`, `pnpm 10.24.0`; the repository pins Node `24.4.0`, so the Node
+version differs from the pinned one by patch/minor):
+
+- `pnpm --dir frontend install --frozen-lockfile` - pass, no lockfile change.
+- `pnpm --dir frontend typecheck` - pass (`vue-tsc --noEmit` and the node
+  project).
+- `pnpm --dir frontend test --run` - 25 files, 186 tests passed, including the
+  focused store, chart, view, override, App and API suites listed above.
+- `pnpm --dir frontend build` - pass, including the bundle-budget check
+  (869.65 kB JavaScript / 293.01 kB gzip, 343.56 kB CSS / 141.19 kB gzip).
+- `git diff --check` - pass.
+- Static sweep for the removed single-device helpers and singleton actions
+  (`resolveSingleManagedDeviceScope`, `SingleManagedDeviceScope`,
+  `handleSnapshot`, `handleUpdate`, `handleConnectionStatus`, `scopeDeviceId`,
+  `scopeState`) returns no matches; `new WebSocket` appears once
+  (`stores/websocket.ts`); the only WebSocket URL the frontend builds is
+  `/ws/v2`.
+
+No backend command was run because no backend file changed. No live RouterOS
+device, browser session, or Compose deployment was exercised: the observable
+protocol and view behaviors above are covered by the mocked transport and
+component tests, and the isolated Compose deployment test remains blocked by the
+absence of a Docker engine in the build environment.
+
+### Remaining work after RV-010
+
+- **RV-011:** per-device config queues, revisions, drafts and epochs.
+- **RV-012:** browser URL/history device context and the device selector and
+  navigation surfaces; selection remains in-memory and is lost on reload.
+- **RV-014:** remove `/ws`, and delete the remaining singleton compatibility
+  paths and helpers.
 
 ## Verification of the original RV-002 ADR
 
