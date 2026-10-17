@@ -1182,6 +1182,113 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_drains_a_parked_connect_and_leaves_no_runtime_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::sync::Semaphore;
+
+        let gate = Arc::new(Semaphore::new(0));
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connector: crate::poller::worker::BackendConnector = {
+            let gate = gate.clone();
+            let connects = connects.clone();
+            Arc::new(move |_config| {
+                let gate = gate.clone();
+                let connects = connects.clone();
+                Box::pin(async move {
+                    connects.fetch_add(1, AtomicOrdering::SeqCst);
+                    let _permit = gate.acquire().await;
+                    Err(crate::error::AppError::RouterUnreachable)
+                })
+            })
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(connector).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.73").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        wait_for_async(|| {
+            let connects = connects.clone();
+            async move { connects.load(AtomicOrdering::SeqCst) > 0 }
+        })
+        .await;
+
+        let deletion = tokio::spawn({
+            let client = client.clone();
+            let server_base = server.base_url.clone();
+            let cookie = admin.cookie.clone();
+            let csrf = admin.csrf.clone();
+            let url = format!("{server_base}/api/managed-devices/{device_id}");
+            async move {
+                client
+                    .delete(url)
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, PUBLIC_ORIGIN)
+                    .header("x-csrf-token", csrf)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+        // Draining cancels the awaiting connector. DELETE must not wait for a
+        // router that never answers.
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), deletion)
+                .await
+                .expect("DELETE must not wait for the parked connector")
+                .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        gate.add_permits(1);
+
+        let (status, deleted) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["lifecycle"], "deleted");
+        assert!(deleted["readiness"].is_null());
+        let (status, _config) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE);
+        let (_, list) = get_json(&client, &server, &admin, "/api/managed-devices").await;
+        assert!(list.as_array().unwrap().is_empty());
+
+        let router = server
+            .state
+            .traffic_db
+            .find_managed_device(&device_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(router.management_state, "deleted");
+        let samples: i64 = server
+            .state
+            .traffic_db
+            .test_connection()
+            .query_row(
+                "SELECT count(*) FROM traffic_samples WHERE router_id=?1",
+                [router.router_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(samples, 0);
+        assert!(server
+            .state
+            .device_coordinator
+            .readiness_for(&device_id)
+            .is_none());
+        assert!(server.state.last_snapshot.read_legacy().await.is_none());
+    }
+
     #[derive(Default)]
     struct ReconcileGate {
         open: std::sync::Mutex<bool>,
