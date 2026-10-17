@@ -10,7 +10,7 @@ import type {
   DashboardUpdate,
   ServiceProbesPayload,
 } from '@/types/dashboard';
-import { fetchAuthStatus } from '@/api';
+import { fetchAuthStatus, invalidateManagedDeviceConfig } from '@/api';
 import { clearDeviceOverrides } from '@/composables/useDeviceOverrides';
 import { asJsonRecord } from '@/utils/jsonRecord';
 import { useDashboardStore } from './dashboard';
@@ -557,6 +557,7 @@ export const useWebSocketStore = defineStore('websocket', () => {
     if (desiredDeviceId.value === base.device_id) desiredDeviceId.value = null;
     dashboardStore.clearDevice(base.device_id);
     clearDeviceOverrides(base.device_id);
+    invalidateManagedDeviceConfig(base.device_id);
     useDeviceRegistryStore().removeDevice(base.device_id);
     return 'message';
   }
@@ -642,6 +643,7 @@ export const useWebSocketStore = defineStore('websocket', () => {
       deviceSubscription.value = null;
       dashboardStore.clearDevice(deviceId);
       clearDeviceOverrides(deviceId);
+      invalidateManagedDeviceConfig(deviceId);
       useDeviceRegistryStore().removeDevice(deviceId);
       if (desiredDeviceId.value === deviceId) desiredDeviceId.value = null;
       sendCommand({ type: 'unsubscribe' });

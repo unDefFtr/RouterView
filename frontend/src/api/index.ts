@@ -1058,33 +1058,100 @@ function parseManagedDeviceConfig(value: unknown): ManagedDeviceConfigView {
   };
 }
 
+interface ManagedDeviceConfigState {
+  revision: number | null;
+  mutationEpoch: number;
+  queue: Promise<void>;
+}
+
 let latestServiceRevision: number | null = null;
 let serviceMutationQueue: Promise<void> = Promise.resolve();
 let serviceMutationEpoch = 0;
 
-const managedDeviceRevisions = new Map<string, number>();
-const managedDeviceQueues = new Map<string, Promise<void>>();
+// Configuration state is bounded by the managed registry and by the
+// authenticated session. A tombstone prevents a late response from recreating
+// state for a device that was deleted while a request was in flight.
+const managedDeviceConfigStates = new Map<string, ManagedDeviceConfigState>();
+const invalidatedManagedDeviceConfigIds = new Set<string>();
+let configSessionEpoch = 0;
 
-export async function fetchServiceConfig(): Promise<ServiceConfig> {
-  const config = await apiRequest('/config', parseServiceConfig);
-  latestServiceRevision = config.revision;
+function staleMutationError(): ApiError {
+  return new ApiError(409, {
+    code: 'stale_config_mutation',
+    message: 'Configuration changed before this update could be sent',
+    fields: {},
+    request_id: '',
+  });
+}
+
+function invalidatedDeviceConfigError(): ApiError {
+  return new ApiError(409, {
+    code: 'device_config_invalidated',
+    message: 'Managed device configuration is no longer available',
+    fields: {},
+    request_id: '',
+  });
+}
+
+function requireManagedDeviceConfigState(deviceId: string): ManagedDeviceConfigState {
+  if (invalidatedManagedDeviceConfigIds.has(deviceId)) throw invalidatedDeviceConfigError();
+  const existing = managedDeviceConfigStates.get(deviceId);
+  if (existing) return existing;
+  const created: ManagedDeviceConfigState = {
+    revision: null,
+    mutationEpoch: 0,
+    queue: Promise.resolve(),
+  };
+  managedDeviceConfigStates.set(deviceId, created);
+  return created;
+}
+
+function isCurrentManagedDeviceConfigState(
+  deviceId: string,
+  state: ManagedDeviceConfigState,
+  sessionEpoch: number,
+): boolean {
+  return sessionEpoch === configSessionEpoch
+    && !invalidatedManagedDeviceConfigIds.has(deviceId)
+    && managedDeviceConfigStates.get(deviceId) === state;
+}
+
+/** Reads may repeat a revision but never lower a known one. */
+function advanceRevision(state: ManagedDeviceConfigState, revision: number): void {
+  if (state.revision === null || revision > state.revision) state.revision = revision;
+}
+
+function advanceServiceRevision(revision: number): void {
+  if (latestServiceRevision === null || revision > latestServiceRevision) {
+    latestServiceRevision = revision;
+  }
+}
+
+export async function fetchServiceConfig(signal?: AbortSignal): Promise<ServiceConfig> {
+  const sessionEpoch = configSessionEpoch;
+  const config = await apiRequest('/config', parseServiceConfig, { signal });
+  if (sessionEpoch === configSessionEpoch && !signal?.aborted) {
+    advanceServiceRevision(config.revision);
+  }
   return config;
 }
 
 export async function updateServiceConfig(
   patch: Record<string, unknown>,
 ): Promise<ConfigUpdateResult> {
+  const sessionEpoch = configSessionEpoch;
   const operationEpoch = serviceMutationEpoch;
-  const operation = serviceMutationQueue.then(async () => {
-    if (operationEpoch !== serviceMutationEpoch) {
-      throw new ApiError(409, {
-        code: 'stale_config_mutation',
-        message: 'Configuration changed before this update could be sent',
-        fields: {},
-        request_id: '',
-      });
+  const requireCurrent = () => {
+    if (sessionEpoch !== configSessionEpoch || operationEpoch !== serviceMutationEpoch) {
+      throw staleMutationError();
     }
-    if (latestServiceRevision === null) await fetchServiceConfig();
+  };
+  const operation = serviceMutationQueue.then(async () => {
+    requireCurrent();
+    if (latestServiceRevision === null) {
+      await fetchServiceConfig();
+      requireCurrent();
+    }
     const expectedRevision = latestServiceRevision;
     if (expectedRevision === null) throw new ApiSchemaError('Configuration revision is unavailable');
 
@@ -1093,10 +1160,14 @@ export async function updateServiceConfig(
         method: 'PUT',
         body: { ...patch, expected_revision: expectedRevision },
       });
-      latestServiceRevision = result.revision;
+      if (sessionEpoch === configSessionEpoch) advanceServiceRevision(result.revision);
       return result;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409) {
+      if (
+        error instanceof ApiError
+        && error.status === 409
+        && sessionEpoch === configSessionEpoch
+      ) {
         serviceMutationEpoch++;
         await fetchServiceConfig().catch(() => undefined);
       }
@@ -1117,22 +1188,41 @@ export async function fetchManagedDeviceConfig(
   deviceId: string,
   signal?: AbortSignal,
 ): Promise<ManagedDeviceConfigView> {
+  const sessionEpoch = configSessionEpoch;
+  const state = requireManagedDeviceConfigState(deviceId);
   const config = await apiRequest(
     `/managed-devices/${encodeURIComponent(deviceId)}/config`,
     parseManagedDeviceConfig,
     { signal },
   );
-  managedDeviceRevisions.set(deviceId, config.revision);
+  if (!signal?.aborted && isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)) {
+    advanceRevision(state, config.revision);
+  }
   return config;
 }
 
 export async function registerManagedDevice(
   payload: RegisterManagedDeviceRequest,
 ): Promise<ManagedDeviceSummary> {
+  const sessionEpoch = configSessionEpoch;
   const summary = await apiRequest('/managed-devices', (value) => {
     return parseManagedDeviceSummary(value);
   }, { method: 'POST', body: payload });
-  managedDeviceRevisions.set(summary.device_id, summary.config_revision ?? 0);
+  if (
+    sessionEpoch === configSessionEpoch
+    && !invalidatedManagedDeviceConfigIds.has(summary.device_id)
+  ) {
+    const revision = summary.config_revision ?? 0;
+    const state = managedDeviceConfigStates.get(summary.device_id);
+    if (state) advanceRevision(state, revision);
+    else {
+      managedDeviceConfigStates.set(summary.device_id, {
+        revision,
+        mutationEpoch: 0,
+        queue: Promise.resolve(),
+      });
+    }
+  }
   return summary;
 }
 
@@ -1140,11 +1230,25 @@ export async function updateManagedDeviceConfig(
   deviceId: string,
   patch: ManagedDeviceConfigPatch,
 ): Promise<ConfigUpdateResult> {
-  const previous = managedDeviceQueues.get(deviceId) ?? Promise.resolve();
-  const operation = previous.then(async () => {
-    if (!managedDeviceRevisions.has(deviceId)) await fetchManagedDeviceConfig(deviceId);
-    const expectedRevision = managedDeviceRevisions.get(deviceId);
-    if (expectedRevision === undefined) {
+  const state = requireManagedDeviceConfigState(deviceId);
+  const sessionEpoch = configSessionEpoch;
+  const operationEpoch = state.mutationEpoch;
+  const requireCurrent = () => {
+    if (
+      !isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)
+      || state.mutationEpoch !== operationEpoch
+    ) {
+      throw staleMutationError();
+    }
+  };
+  const operation = state.queue.then(async () => {
+    requireCurrent();
+    if (state.revision === null) {
+      await fetchManagedDeviceConfig(deviceId);
+      requireCurrent();
+    }
+    const expectedRevision = state.revision;
+    if (expectedRevision === null) {
       throw new ApiSchemaError(`Managed device ${deviceId} revision is unavailable`);
     }
     try {
@@ -1153,17 +1257,68 @@ export async function updateManagedDeviceConfig(
         parseConfigUpdate,
         { method: 'PUT', body: { ...patch, expected_revision: expectedRevision } },
       );
-      managedDeviceRevisions.set(deviceId, result.revision);
+      if (isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)) {
+        advanceRevision(state, result.revision);
+      }
       return result;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409) {
+      if (
+        error instanceof ApiError
+        && error.status === 409
+        && isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)
+      ) {
+        state.mutationEpoch++;
         await fetchManagedDeviceConfig(deviceId).catch(() => undefined);
       }
       throw error;
     }
   });
-  managedDeviceQueues.set(deviceId, operation.then(() => undefined, () => undefined));
+  const settled = operation.then(() => undefined, () => undefined);
+  // A deleted or reset device must not receive a resurrected queue.
+  if (managedDeviceConfigStates.get(deviceId) === state) state.queue = settled;
   return operation;
+}
+
+/**
+ * Ends an editing session without discarding the device's revision: already
+ * sent work may finish, unsent queued work is rejected.
+ */
+export function invalidateQueuedManagedDeviceConfig(deviceId: string): void {
+  const state = managedDeviceConfigStates.get(deviceId);
+  if (state) state.mutationEpoch++;
+}
+
+/**
+ * Deletes a device's configuration state. New reads and mutations reject
+ * without a request, and late responses cannot recreate the entry.
+ */
+export function invalidateManagedDeviceConfig(deviceId: string): void {
+  const state = managedDeviceConfigStates.get(deviceId);
+  if (state) state.mutationEpoch++;
+  managedDeviceConfigStates.delete(deviceId);
+  invalidatedManagedDeviceConfigIds.add(deviceId);
+}
+
+/** Bounds configuration state by the current managed registry. */
+export function retainManagedDeviceConfig(deviceIds: readonly string[]): void {
+  const allowed = new Set(deviceIds);
+  for (const deviceId of allowed) invalidatedManagedDeviceConfigIds.delete(deviceId);
+  for (const [deviceId, state] of managedDeviceConfigStates) {
+    if (allowed.has(deviceId)) continue;
+    state.mutationEpoch++;
+    managedDeviceConfigStates.delete(deviceId);
+  }
+}
+
+/** Logout and session expiry boundary for every configuration revision. */
+export function resetConfigState(): void {
+  configSessionEpoch++;
+  latestServiceRevision = null;
+  serviceMutationEpoch = 0;
+  serviceMutationQueue = Promise.resolve();
+  for (const state of managedDeviceConfigStates.values()) state.mutationEpoch++;
+  managedDeviceConfigStates.clear();
+  invalidatedManagedDeviceConfigIds.clear();
 }
 
 export async function testManagedDeviceDraft(
@@ -1234,9 +1389,5 @@ export async function resetProbeTargets(): Promise<ProbeTargetsResponse> {
 }
 
 export function __resetApiStateForTests(): void {
-  latestServiceRevision = null;
-  serviceMutationQueue = Promise.resolve();
-  serviceMutationEpoch = 0;
-  managedDeviceRevisions.clear();
-  managedDeviceQueues.clear();
+  resetConfigState();
 }

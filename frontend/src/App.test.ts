@@ -24,6 +24,8 @@ const appMocks = vi.hoisted(() => ({
   fetchAuthStatus: vi.fn(),
   fetchMe: vi.fn(),
   listManagedDevices: vi.fn(),
+  resetConfigState: vi.fn(),
+  retainManagedDeviceConfig: vi.fn(),
   websocketStore: null as null | {
     sessionExpired: boolean;
     connect: ReturnType<typeof vi.fn>;
@@ -53,6 +55,8 @@ vi.mock('@/api', () => ({
   fetchAuthStatus: appMocks.fetchAuthStatus,
   fetchMe: appMocks.fetchMe,
   listManagedDevices: appMocks.listManagedDevices,
+  resetConfigState: appMocks.resetConfigState,
+  retainManagedDeviceConfig: appMocks.retainManagedDeviceConfig,
   login: vi.fn(),
   logout: vi.fn(),
   pair: vi.fn(),
@@ -112,6 +116,8 @@ describe('App authenticated lifecycle', () => {
     appMocks.fetchAuthStatus.mockReset();
     appMocks.fetchMe.mockReset();
     appMocks.listManagedDevices.mockReset();
+    appMocks.resetConfigState.mockReset();
+    appMocks.retainManagedDeviceConfig.mockReset();
     appMocks.fetchAuthStatus.mockResolvedValue({
       setup_required: false, authenticated: false, oidc: null,
     });
@@ -184,6 +190,7 @@ describe('App authenticated lifecycle', () => {
     await nextTick();
     expect(appMocks.websocketStore?.disconnect).toHaveBeenCalledOnce();
     expect(appMocks.resetDeviceOverrides).toHaveBeenCalledOnce();
+    expect(appMocks.resetConfigState).toHaveBeenCalledOnce();
     expect(appMocks.cancelOverrideLoads).not.toHaveBeenCalled();
 
     resolve([managedDevice('device-a')]);
@@ -206,7 +213,24 @@ describe('App authenticated lifecycle', () => {
     await flushPromises();
 
     expect(appMocks.retainDeviceOverrides).toHaveBeenLastCalledWith(['device-a']);
+    expect(appMocks.retainManagedDeviceConfig).toHaveBeenLastCalledWith(['device-a']);
     expect(useDashboardStore().deviceState('device-a')).toBeNull();
+  });
+
+  it('resets every configuration revision when the session expires over the websocket', async () => {
+    appMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    authenticate();
+
+    mountApp(pinia);
+    await flushPromises();
+    expect(appMocks.resetConfigState).not.toHaveBeenCalled();
+
+    if (appMocks.websocketStore) appMocks.websocketStore.sessionExpired = true;
+    await flushPromises();
+
+    expect(appMocks.resetConfigState).toHaveBeenCalledOnce();
   });
 
   it('leaves OIDC completion initialization to the dedicated completion view', async () => {

@@ -6,6 +6,7 @@ import { useWebSocketStore } from '@/stores/websocket';
 import { useAuthStore } from '@/stores/auth';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { resetConfigState, retainManagedDeviceConfig } from '@/api';
 import {
   cancelOverrideLoads,
   resetDeviceOverrides,
@@ -53,6 +54,9 @@ async function startApplication(): Promise<void> {
 
 function stopApplication(): void {
   applicationGeneration++;
+  // Configuration revisions belong to the ended session even when startup
+  // never completed, so the reset precedes the started guard.
+  resetConfigState();
   if (!applicationStarted) return;
   applicationStarted = false;
   wsStore.disconnect();
@@ -118,6 +122,7 @@ watch(
     if (!applicationStarted) return;
     dashboard.retainDevices(deviceIds);
     retainDeviceOverrides(deviceIds);
+    retainManagedDeviceConfig(deviceIds);
   },
 );
 

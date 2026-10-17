@@ -15,8 +15,11 @@ import {
   fetchSessions,
   fetchTrafficHistory,
   fetchTrafficRouters,
+  invalidateManagedDeviceConfig,
+  invalidateQueuedManagedDeviceConfig,
   listManagedDevices,
   registerManagedDevice,
+  resetConfigState,
   setupAdmin,
   testManagedDeviceDraft,
   testManagedDeviceSaved,
@@ -730,5 +733,276 @@ describe('traffic v4 schema', () => {
 
     await expect(fetchTrafficHistory(100, 200, { routerId: 'router-uuid' }))
       .rejects.toBeInstanceOf(ApiSchemaError);
+  });
+});
+
+describe('device configuration isolation', () => {
+  async function settleMicrotasks(depth = 6): Promise<void> {
+    for (let step = 0; step < depth; step++) await Promise.resolve();
+  }
+
+  const putCalls = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.filter(([, init]) => (init as RequestInit).method === 'PUT');
+
+  it('serializes queued device mutations and advances only their own revision', async () => {
+    const firstPut = deferred<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockImplementationOnce(() => firstPut.promise)
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 3 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+
+    const first = updateManagedDeviceConfig('device-a', { display_name: 'A1' });
+    const second = updateManagedDeviceConfig('device-a', { display_name: 'A2' });
+    await settleMicrotasks();
+    expect(putCalls(fetchMock)).toHaveLength(1);
+
+    firstPut.resolve(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 3 }));
+    await expect(first).resolves.toMatchObject({ revision: 3 });
+    await expect(second).resolves.toMatchObject({ revision: 3 });
+
+    const puts = putCalls(fetchMock);
+    expect(puts).toHaveLength(2);
+    expect(JSON.parse(String((puts[1][1] as RequestInit).body))).toEqual({
+      display_name: 'A2',
+      expected_revision: 3,
+    });
+  });
+
+  it('runs a blocked device mutation without blocking another device', async () => {
+    const blockedPut = deferred<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-b', 4)))
+      .mockImplementationOnce(() => blockedPut.promise)
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 5 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+    await fetchManagedDeviceConfig('device-b');
+
+    const blocked = updateManagedDeviceConfig('device-a', { display_name: 'A' });
+    await settleMicrotasks();
+    const independent = updateManagedDeviceConfig('device-b', { display_name: 'B' });
+    await expect(independent).resolves.toMatchObject({ revision: 5 });
+
+    const puts = putCalls(fetchMock);
+    expect(puts.map(([url]) => url)).toEqual([
+      '/api/managed-devices/device-a/config',
+      '/api/managed-devices/device-b/config',
+    ]);
+    expect(JSON.parse(String((puts[1][1] as RequestInit).body)).expected_revision).toBe(4);
+
+    blockedPut.resolve(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 2 }));
+    await expect(blocked).resolves.toMatchObject({ revision: 2 });
+  });
+
+  it('rejects device mutations queued before a device conflict', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockResolvedValueOnce(errorResponse(409, 'conflict'))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 2)));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+
+    const first = updateManagedDeviceConfig('device-a', { display_name: 'A1' });
+    const queuedBeforeConflict = updateManagedDeviceConfig('device-a', { display_name: 'A2' });
+
+    await expect(first).rejects.toMatchObject({ status: 409 });
+    await expect(queuedBeforeConflict).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'stale_config_mutation' },
+    });
+
+    expect(putCalls(fetchMock)).toHaveLength(1);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/managed-devices/device-a/config',
+      '/api/managed-devices/device-a/config',
+      '/api/managed-devices/device-a/config',
+    ]);
+  });
+
+  it('never regresses a device revision when an older read finishes after a newer write', async () => {
+    const staleRead = deferred<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockImplementationOnce(() => staleRead.promise)
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 2 }))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 3 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+
+    const stale = fetchManagedDeviceConfig('device-a');
+    await settleMicrotasks();
+    await expect(
+      updateManagedDeviceConfig('device-a', { display_name: 'A' }),
+    ).resolves.toMatchObject({ revision: 2 });
+
+    staleRead.resolve(jsonResponse(deviceConfigFixture('device-a', 1)));
+    await expect(stale).resolves.toMatchObject({ revision: 1 });
+
+    await updateManagedDeviceConfig('device-a', { display_name: 'B' });
+    const puts = putCalls(fetchMock);
+    expect(puts).toHaveLength(2);
+    expect(JSON.parse(String((puts[1][1] as RequestInit).body)).expected_revision).toBe(2);
+  });
+
+  it('keeps a late in-flight write bound to its captured device after queued-edit invalidation', async () => {
+    const blockedPut = deferred<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-b', 4)))
+      .mockImplementationOnce(() => blockedPut.promise);
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+    await fetchManagedDeviceConfig('device-b');
+
+    const inFlight = updateManagedDeviceConfig('device-a', { display_name: 'A1' });
+    await settleMicrotasks();
+    const queued = updateManagedDeviceConfig('device-a', { display_name: 'A2' });
+    invalidateQueuedManagedDeviceConfig('device-a');
+
+    blockedPut.resolve(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 2 }));
+    await expect(inFlight).resolves.toMatchObject({ revision: 2 });
+    await expect(queued).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'stale_config_mutation' },
+    });
+
+    expect(putCalls(fetchMock)).toHaveLength(1);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/managed-devices/device-a/config',
+      '/api/managed-devices/device-b/config',
+      '/api/managed-devices/device-a/config',
+    ]);
+  });
+
+  it('invalidates queued and future mutations when a device is deleted', async () => {
+    const blockedPut = deferred<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockImplementationOnce(() => blockedPut.promise);
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+
+    const inFlight = updateManagedDeviceConfig('device-a', { display_name: 'A1' });
+    await settleMicrotasks();
+    const queued = updateManagedDeviceConfig('device-a', { display_name: 'A2' });
+    invalidateManagedDeviceConfig('device-a');
+
+    blockedPut.resolve(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 2 }));
+    await expect(inFlight).resolves.toMatchObject({ revision: 2 });
+    await expect(queued).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'stale_config_mutation' },
+    });
+
+    const callsBefore = fetchMock.mock.calls.length;
+    await expect(
+      updateManagedDeviceConfig('device-a', { display_name: 'A3' }),
+    ).rejects.toMatchObject({ status: 409, detail: { code: 'device_config_invalidated' } });
+    await expect(fetchManagedDeviceConfig('device-a')).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'device_config_invalidated' },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore);
+  });
+
+  it('does not recreate evicted device state from a late read after deletion', async () => {
+    const lateRead = deferred<Response>();
+    const fetchMock = vi.fn().mockImplementationOnce(() => lateRead.promise);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = fetchManagedDeviceConfig('device-a');
+    await settleMicrotasks();
+    invalidateManagedDeviceConfig('device-a');
+    lateRead.resolve(jsonResponse(deviceConfigFixture('device-a', 5)));
+    await expect(pending).resolves.toMatchObject({ revision: 5 });
+
+    const callsBefore = fetchMock.mock.calls.length;
+    await expect(
+      updateManagedDeviceConfig('device-a', { display_name: 'A' }),
+    ).rejects.toMatchObject({ detail: { code: 'device_config_invalidated' } });
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore);
+  });
+
+  it('resetConfigState clears every configuration session without regressing a later fetch', async () => {
+    const blockedPut = deferred<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(configFixture(8)))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockImplementationOnce(() => blockedPut.promise)
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 6)))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 7 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchServiceConfig();
+    await fetchManagedDeviceConfig('device-a');
+
+    const inFlight = updateManagedDeviceConfig('device-a', { display_name: 'A1' });
+    await settleMicrotasks();
+    const queued = updateManagedDeviceConfig('device-a', { display_name: 'A2' });
+    resetConfigState();
+
+    blockedPut.resolve(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 2 }));
+    await expect(inFlight).resolves.toMatchObject({ revision: 2 });
+    await expect(queued).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'stale_config_mutation' },
+    });
+
+    await expect(fetchManagedDeviceConfig('device-a')).resolves.toMatchObject({ revision: 6 });
+    await updateManagedDeviceConfig('device-a', { display_name: 'B' });
+    const puts = putCalls(fetchMock);
+    expect(puts).toHaveLength(2);
+    expect(JSON.parse(String((puts[1][1] as RequestInit).body)).expected_revision).toBe(6);
+  });
+
+  it('keeps service configuration revisions independent of device invalidation', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(configFixture(8)))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['theme'], requires_restart: [], revision: 9 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchServiceConfig();
+    await fetchManagedDeviceConfig('device-a');
+
+    invalidateManagedDeviceConfig('device-a');
+    const callsBefore = fetchMock.mock.calls.length;
+    await expect(updateServiceConfig({ theme: 'dark' })).resolves.toMatchObject({ revision: 9 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore + 1);
+    const [url, init] = fetchMock.mock.calls[callsBefore] as [string, RequestInit];
+    expect(url).toBe('/api/config');
+    expect(JSON.parse(String(init.body)).expected_revision).toBe(8);
+  });
+
+  it('sends each queued mutation to its explicit device endpoint', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-b', 4)))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 2 }))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 5 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+    await fetchManagedDeviceConfig('device-b');
+
+    await Promise.all([
+      updateManagedDeviceConfig('device-a', { display_name: 'A' }),
+      updateManagedDeviceConfig('device-b', { display_name: 'B' }),
+    ]);
+
+    const puts = putCalls(fetchMock);
+    expect(puts.map(([url]) => url)).toEqual([
+      '/api/managed-devices/device-a/config',
+      '/api/managed-devices/device-b/config',
+    ]);
+    expect(JSON.parse(String((puts[0][1] as RequestInit).body))).toEqual({
+      display_name: 'A',
+      expected_revision: 1,
+    });
+    expect(JSON.parse(String((puts[1][1] as RequestInit).body))).toEqual({
+      display_name: 'B',
+      expected_revision: 4,
+    });
   });
 });

@@ -14,6 +14,7 @@ const apiMocks = vi.hoisted(() => ({
   listManagedDevices: vi.fn(),
   fetchDeviceOverrides: vi.fn(),
   updateDeviceOverride: vi.fn(),
+  invalidateManagedDeviceConfig: vi.fn(),
 }));
 
 vi.mock('@/api', () => apiMocks);
@@ -399,6 +400,7 @@ describe('websocket v2 store', () => {
 
     expect(dashboard.deviceState('device-a')).toBeNull();
     expect(overrides.displayName('device-a', device)).toBe(device.hostname);
+    expect(apiMocks.invalidateManagedDeviceConfig).toHaveBeenCalledWith('device-a');
     expect(store.deviceSubscription).toBeNull();
     expect(store.desiredDeviceId).toBeNull();
     const later = sentCommands(socket).slice(sentBefore);
