@@ -1168,6 +1168,112 @@ RouterOS device, Compose deployment or real browser session was exercised; the
 HTTP contract is covered by the in-process router tests and the UI by component
 tests.
 
+## RV-009 implementation status
+
+**Endpoint and transport.** `GET /ws/v2` is an additive route beside `/ws`. Both
+handlers share one upgrade path in `ws/handler.rs` (`WsProtocol::Legacy` or
+`WsProtocol::V2`), so the connection permit, session tracker, 4 KiB
+`max_frame_size`/`max_message_size` bounds, and shutdown close behaviour are
+identical. `auth::require_auth` now treats `matches!(path, "/ws" | "/ws/v2")` as a
+WebSocket upgrade, giving v2 the same exact `Origin` validation and active
+session check. `deploy/Caddyfile` proxies a named `@websocket path /ws /ws/v2`
+matcher to the backend with the same `X-Real-IP` overwrite. `ws/transport.rs`
+holds the send/close/shutdown helpers both sessions use; the legacy session keeps
+its `read_legacy` + `broadcast_tx` behaviour unchanged.
+
+**Protocol types.** `ws/protocol_v2.rs` defines `V2ClientMessage` (subscribe,
+unsubscribe, subscribe_service, unsubscribe_service), `V2ServerMessage` (snapshot,
+update, connection_status, device_deleted, reset, service_snapshot,
+service_update, unsubscribed, error), the scope/service/reason enums, token and
+device bounds, `validate_subscription_id`, and owned
+`ServiceRealtimeSnapshot`. Server frames borrow from the shared
+`Arc<DashboardSnapshot>` / `Arc<DashboardUpdate>` / `Arc<ServiceRealtimeSnapshot>`
+through `DeviceSnapshotView`, `DeviceUpdateView`, and `ServiceSnapshotView`, so a
+fan-out clones no payload. The device views deliberately omit
+`latency_probes` and `stability`.
+
+**Device realtime hub.** `SnapshotCache` is now `RwLock<CacheState>` over
+`entries` plus `tombstones`. One lock covers baseline capture with receiver
+registration, publication, replacement resets, and tombstone eviction. Each
+`CachedDeviceSnapshot` keeps the global legacy `sequence`, the per-device
+per-generation `stream_sequence`, an optional `snapshot`, the `legacy` flag, and
+a bounded (64) `broadcast::Sender<Arc<DeviceEvent>>`. `subscribe`, `recover`,
+`publish`, `publish_connection_status`, `begin_replacement`, `mark_deleted`, and
+`update_device` implement the protocol rules; `clear_device` was removed.
+`publish` forces a full snapshot when the generation advanced or no snapshot was
+cached, so a client never receives an update it cannot apply. Deletion inserts a
+tombstone that rejects every later publication for the identity.
+
+**Worker and lifecycle publication.** Every worker publishes connection status and
+poll results into its own device stream; the legacy `ServerMessage` broadcasts
+stay gated by `spec.legacy_publish`, unchanged. One diff computed before
+publication feeds both the scoped frame and the legacy update. `reconcile_locked`
+calls `begin_replacement` under the apply gate after `require_current_binding`
+and before stopping the old worker; `delete_device` calls `mark_deleted` with the
+tombstone's `runtime_generation` inside the gate, before the stop signal. Neither
+path calls `clear_device` any more, and no cache lock or apply gate is held across
+a socket write or a worker join.
+
+**Service stream.** `poller/services.rs` adds `ServiceRealtime` (one
+`std::sync::Mutex` over sequence, snapshot, and a bounded broadcast sender).
+`ProbeService::new` takes it and `record_probe_results` publishes outside the
+probe state write lock. `CoordinatorInner` owns the single instance;
+`CoordinatorControl::service_realtime()` exposes it, and no `AppState` field was
+added. Service results are never injected into a device payload.
+
+**v2 session.** `ws/session_v2.rs` parses commands sequentially in the same
+`tokio::select!` shape as the legacy session (shutdown, 30-second auth tick,
+client frame, active device receiver or `pending`, active service receiver or
+`pending`). Admission re-resolves `find_managed_device` and
+`managed_device_runtime` under `lock_device_apply`, closing the
+delete-while-subscribing race, and maps unknown/deleted/not-managed to 404/410/409.
+Cursor rules, lag recovery, deletion eviction, and reconnect semantics follow the
+`docs/websocket-v2-protocol.md` contract. A `#[cfg(test)]`-only atomic override
+shortens the revalidation interval for the revocation test; production keeps the
+30-second interval.
+
+**Compatibility.** This supersedes the RV-007 follow-up blocker that scoped
+WebSocket subscriptions were still unshipped. `/ws` still exists, is still the
+bundled frontend's only stream, and is still fed only by the durable legacy
+publisher; v2 publications never reach `broadcast_tx`. No wildcard subscription,
+multi-device fan-out, or v1/v2 translation exists. `/ws` removal and the frontend
+migration remain RV-014; multi-device frontend state remains RV-010.
+
+### RV-009 acceptance
+
+| Scenario | Coverage |
+| --- | --- |
+| Subscription requires an explicit `device_id` and a valid token | `router::tests::v2_subscription_rejects_missing_unknown_deleted_and_history_only`, `ws::protocol_v2::tests::subscription_id_validation_is_bounded`, `client_messages_distinguish_missing_fields` |
+| A live token cannot be reused; every selection uses a fresh token | `router::tests::v2_subscribe_replace_and_reconnect_require_fresh_tokens` |
+| Baseline snapshot or connection status is captured atomically with registration | `poller::snapshot_cache::tests::baseline_is_consistent_while_a_publication_is_in_flight`, `queued_delta_before_a_recovery_snapshot_does_not_regress_the_cursor`, `router::tests::v2_sends_no_device_state_before_subscription` |
+| Generation replacement emits a reset for the old generation and restarts the new series | `poller::snapshot_cache::tests::generation_replacement_emits_reset_and_restarts_sequence`, `equal_generation_replacement_keeps_the_sequence_monotonic`, `stale_generation_publication_cannot_recreate_a_replaced_snapshot`, `poller::coordinator::tests::replacement_resets_only_the_replaced_devices_stream` |
+| Duplicate and older sequences are dropped; updates require the current generation and an applied snapshot | `ws::session_v2::tests::duplicate_and_older_sequences_are_dropped`, `snapshot_replaces_state_and_resets_the_cursor`, `new_generation_requires_snapshot_or_reset`, `reset_requires_a_fresh_snapshot_before_updates` |
+| Connection status is generation- and cursor-gated | `poller::snapshot_cache::tests::connection_status_never_changes_the_cached_snapshot`, `ws::session_v2::tests::duplicate_and_older_sequences_are_dropped`, `connection_status_without_a_snapshot_keeps_the_baseline_sequence` |
+| Lag recovery reads only the subscribed device | `poller::snapshot_cache::tests::bounded_device_stream_reports_lag_and_recovers_the_current_snapshot`, `ws::session_v2::tests::device_lag_recovery_uses_the_subscribed_device_only`, `device_lag_recovery_after_replacement_emits_reset_then_snapshot`, `older_recovery_generation_is_dropped` |
+| Deletion evicts only that device and leaves other devices live | `poller::snapshot_cache::tests::deletion_after_queued_updates_emits_deleted_and_blocks_late_publish`, `deleting_one_device_does_not_affect_another_subscription`, `deleted_device_subscribe_is_rejected`, `poller::coordinator::tests::deletion_evicts_only_the_deleted_devices_stream`, `router::tests::v2_deletion_evicts_the_subscription_and_preserves_b` |
+| A reconnect starts a new session that must subscribe again | `router::tests::v2_subscribe_replace_and_reconnect_require_fresh_tokens` |
+| The service probe stream is independent, device-free, and recovers from its own baseline | `poller::services::tests::probe_results_publish_a_service_stream_snapshot`, `service_stream_lag_recovers_from_its_own_baseline`, `service_publication_does_not_touch_device_snapshots`, `ws::session_v2::tests::service_stream_updates_without_a_device_subscription`, `service_lag_recovery_uses_the_service_baseline`, `router::tests::v2_device_and_service_streams_are_independent` |
+| Admission distinguishes invalid, unknown, deleted, and non-managed identities | `router::tests::v2_subscription_rejects_missing_unknown_deleted_and_history_only` |
+| Auth, exact Origin, session revocation, and shutdown close semantics are preserved | `router::tests::v2_requires_authentication_and_exact_origin`, `v2_revoked_session_closes_the_socket` (plus the unchanged legacy session tests) |
+| Connection, frame, and binary-message limits are preserved | `router::tests::v2_connection_and_frame_limits_are_preserved`, `v2_oversized_and_invalid_client_messages_are_bounded`, `ws::transport::tests::text_and_binary_client_messages_are_policy_violations` |
+| `/ws` stays unchanged and never receives v2 state frames | `router::tests::v2_messages_never_reach_the_legacy_broadcast`, `terminal_override_broadcasts_only_for_the_legacy_publisher`, `poller::coordinator::tests::only_the_designated_worker_contributes_to_the_legacy_view` |
+
+RV-009 verification used Rust `1.91.1`: `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
+`cargo test --workspace --all-targets --all-features --locked` (364 passed),
+`cargo build --workspace --all-targets --all-features --locked` and
+`git diff --check`. Targeted suites: `ws::protocol_v2` 6 passed,
+`poller::snapshot_cache` 15 passed, `ws::session_v2` 13 passed,
+`poller::services` 5 passed, `poller::coordinator` 23 passed,
+`router::tests::v2_` 10 passed (real in-process `/ws/v2` sockets via
+`tokio-tungstenite`). No frontend file changed, so the frontend matrix was not
+run. The isolated Compose deployment test could not run because no Docker engine
+is available in the build environment; `docker compose --env-file
+.env.compose.example config --quiet` is therefore also unrun, and the Caddy
+WebSocket matcher is covered only by static review of `deploy/Caddyfile`. No live
+RouterOS device was exercised; every device result in these tests is a fixture
+published through the real snapshot hub.
+
 ## Verification of the original RV-002 ADR
 
 The RV-002 delivery was documentation-only. Source paths/symbols and behavior

@@ -8,7 +8,7 @@ consumes the REST and WebSocket APIs.
 
 The supported production topology is Caddy on ports 80/443 and an unexposed
 backend on a private Docker network. Caddy issues a certificate from its local
-CA, serves the frontend, and proxies `/api/*` and `/ws` to the backend.
+CA, serves the frontend, and proxies `/api/*`, `/ws`, and `/ws/v2` to the backend.
 
 Prerequisites: Docker Engine with Compose v2, a local DNS record for the chosen
 name, and a host that can reach the router management network.

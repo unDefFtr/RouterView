@@ -529,8 +529,14 @@ Every managed device with a configuration row runs its own worker. Only one
 device feeds the legacy unscoped `/ws` stream: the A1 import owner, or the first
 device registered on an installation whose import completed with no device. This
 designation is durable and is never reassigned; deleting that device leaves the
-legacy stream with no unscoped publisher until scoped WebSocket subscriptions
-ship (RV-009). A terminal override write publishes a legacy snapshot only for
+legacy stream with no unscoped publisher. `/ws/v2` now provides explicit
+device-scoped subscriptions, generation/sequence recovery, and a separate
+host-level probe stream, documented in `docs/websocket-v2-protocol.md`. `/ws`
+remains a single-device compatibility stream during this development phase and is
+still fed only by that designated publisher; `/ws/v2` never writes to it. RV-014
+performs the cutover and removes `/ws`.
+
+A terminal override write publishes a legacy snapshot only for
 that designated publisher; `/api/devices` itself is no longer read from it and is
 explicitly scoped like the traffic API.
 
