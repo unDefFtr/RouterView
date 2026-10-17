@@ -144,10 +144,6 @@ impl Config {
                 }
             }
         }
-        let legacy_connection_intent = connection_aliases
-            .iter()
-            .any(|(a, b)| env::var_os(a).is_some() || env::var_os(b).is_some());
-
         let scheme = env_host("ROUTER_SCHEME", "ROUTEROS_SCHEME")
             .map(|s| s.to_lowercase())
             .unwrap_or_else(|| "https".to_string());
@@ -178,19 +174,32 @@ impl Config {
         )?;
         let trusted_proxy_cidrs = parse_optional_cidrs_env("TRUSTED_PROXY_CIDRS")?;
         let oidc = load_oidc_config(&public_origin)?;
+        let router_host =
+            env_host("ROUTER_HOST", "ROUTEROS_HOST").unwrap_or_else(|| "192.168.88.1".to_string());
+        let router_port = parse_env_host("ROUTER_PORT", "ROUTEROS_PORT", default_port)?;
+        let router_username =
+            env_host("ROUTER_USERNAME", "ROUTEROS_USERNAME").unwrap_or_else(|| "admin".to_string());
+        let router_password = env_host("ROUTER_PASSWORD", "ROUTEROS_PASSWORD").unwrap_or_default();
+        let accept_invalid_certs = env_host("ROUTER_INSECURE_TLS", "ROUTEROS_INSECURE_TLS")
+            .map(|v| v.to_lowercase() == "true" || v == "1")
+            .unwrap_or(false);
+        // Compose supplies every connection variable, including built-in defaults.
+        // Only a real credential or a non-default value represents legacy intent.
+        let legacy_connection_intent = !router_password.is_empty()
+            || router_host != "192.168.88.1"
+            || router_port != default_port
+            || router_username != "admin"
+            || scheme != "https"
+            || accept_invalid_certs;
         Ok(Config {
             router_type,
             legacy_connection_intent,
-            router_host: env_host("ROUTER_HOST", "ROUTEROS_HOST")
-                .unwrap_or_else(|| "192.168.88.1".to_string()),
-            router_port: parse_env_host("ROUTER_PORT", "ROUTEROS_PORT", default_port)?,
+            router_host,
+            router_port,
             router_scheme: scheme,
-            router_username: env_host("ROUTER_USERNAME", "ROUTEROS_USERNAME")
-                .unwrap_or_else(|| "admin".to_string()),
-            router_password: env_host("ROUTER_PASSWORD", "ROUTEROS_PASSWORD").unwrap_or_default(),
-            accept_invalid_certs: env_host("ROUTER_INSECURE_TLS", "ROUTEROS_INSECURE_TLS")
-                .map(|v| v.to_lowercase() == "true" || v == "1")
-                .unwrap_or(false),
+            router_username,
+            router_password,
+            accept_invalid_certs,
             poll_interval_secs: parse_env::<u64>("POLL_INTERVAL_SECS", 3)?,
             server_port: parse_env::<u16>("SERVER_PORT", 3001)?,
             setup_port: parse_env::<u16>("SETUP_PORT", 3002)?,

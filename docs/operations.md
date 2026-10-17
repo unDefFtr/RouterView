@@ -555,11 +555,15 @@ still contains a plaintext password therefore requires
 missing or wrong, restore aborts before replacing the target.
 
 Connection environment variables participate only in this one-time import using
-the existing DB override > environment > built-in precedence. After completion,
-the singleton reads its configuration and password only from the managed device
-row and scoped encrypted slot; it never falls back to environment connection
-values. The imported device keeps the legacy `config_revision` as its initial
-device revision. Only that device receives legacy defaults and MAC overrides.
+the existing DB override > environment > built-in precedence. The Compose file
+sets built-in connection defaults for every deployment; those default values
+alone do not create a device, so a fresh installation records an empty import
+and starts with no managed device. A real configured password or a non-default
+connection value does create the one imported device. After completion, the
+singleton reads its configuration and password only from the managed device row
+and scoped encrypted slot; it never falls back to environment connection values.
+The imported device keeps the legacy `config_revision` as its initial device
+revision. Only that device receives legacy defaults and MAC overrides.
 
 For a GHCR rollback, set both image variables to the previous exact version or
 recorded digests and run `docker compose pull` before restoring and starting the
