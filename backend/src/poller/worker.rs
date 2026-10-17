@@ -15,7 +15,7 @@ use tracing::{debug, error, info, warn};
 use super::coordinator::DeviceRuntimeSpec;
 use super::lifecycle::{BlockingJobTracker, DeviceLifecycle};
 use super::services::ProbeServiceHandle;
-use super::snapshot_cache::SnapshotCache;
+use super::snapshot_cache::{PublishedChange, SnapshotCache};
 use crate::backends::{
     InterfaceEntry, RouterBackend, RouterConnectionConfig, RouterData, RouterType,
 };
@@ -326,6 +326,16 @@ impl DeviceWorker {
         if *self.stop_rx.borrow() {
             return false;
         }
+        // Every managed device has its own scoped stream; the unscoped stream
+        // stays owned by the durable legacy publisher.
+        self.snapshot_cache
+            .publish_connection_status(
+                &self.spec.device_id,
+                self.spec.binding.runtime_generation,
+                false,
+                last_poll.clone(),
+            )
+            .await;
         if self.spec.legacy_publish {
             let _ = self
                 .broadcast_tx
@@ -564,12 +574,28 @@ impl DeviceWorker {
             &self.traffic_db,
             self.spec.binding.router_id,
         );
+        // One diff decides both the scoped v2 frame and the legacy broadcast.
+        let update = if self.first_poll {
+            None
+        } else {
+            self.prev_snapshot
+                .as_ref()
+                .map(|prev| diff_snapshots(prev, &snapshot))
+                .filter(has_changes)
+                .map(Arc::new)
+        };
+        let change = if self.first_poll {
+            Some(PublishedChange::Snapshot)
+        } else {
+            update.clone().map(PublishedChange::Update)
+        };
         self.snapshot_cache
             .publish(
                 &self.spec.device_id,
                 self.spec.binding.runtime_generation,
                 Arc::new(snapshot.clone()),
                 self.spec.legacy_publish,
+                change,
             )
             .await;
 
@@ -590,17 +616,13 @@ impl DeviceWorker {
                 let _ = self.broadcast_tx.send(msg);
             }
             self.first_poll = false;
-            self.prev_snapshot = Some(snapshot);
-        } else {
-            if let Some(prev) = &self.prev_snapshot {
-                let update = diff_snapshots(prev, &snapshot);
-                if has_changes(&update) && self.spec.legacy_publish {
-                    let msg = Arc::new(ServerMessage::Update { data: update });
-                    let _ = self.broadcast_tx.send(msg);
-                }
-            }
-            self.prev_snapshot = Some(snapshot);
+        } else if let Some(update) = update.filter(|_| self.spec.legacy_publish) {
+            let msg = Arc::new(ServerMessage::Update {
+                data: (*update).clone(),
+            });
+            let _ = self.broadcast_tx.send(msg);
         }
+        self.prev_snapshot = Some(snapshot);
 
         let readiness = if observed.storage_errors.is_empty() {
             self.ready()

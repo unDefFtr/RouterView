@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 use super::lifecycle::{BlockingJobTracker, DeviceLifecycle};
 use super::services::{
     default_probe_runner, MaintenanceService, MaintenanceServiceHandle, ProbeRunner, ProbeService,
-    ProbeServiceHandle, MAINTENANCE_INTERVAL,
+    ProbeServiceHandle, ServiceRealtime, MAINTENANCE_INTERVAL,
 };
 use super::snapshot_cache::SnapshotCache;
 #[cfg(test)]
@@ -190,6 +190,7 @@ struct CoordinatorInner {
     traffic_db: Arc<TrafficDb>,
     probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
     probe_state: ProbeServiceHandle,
+    service_realtime: Arc<ServiceRealtime>,
     maintenance_state: MaintenanceServiceHandle,
     connector: BackendConnector,
     options: CoordinatorOptions,
@@ -352,6 +353,10 @@ impl CoordinatorInner {
             return Err("device coordinator is shutting down".into());
         }
         self.require_current_binding(spec.binding)?;
+        // Fence the replaced generation before the old worker stops publishing.
+        self.snapshot_cache
+            .begin_replacement(&spec.device_id, spec.binding.runtime_generation)
+            .await;
         let _ = current.stop_tx.send_replace(true);
         drop(_gate);
         let entry = slot
@@ -365,7 +370,6 @@ impl CoordinatorInner {
                 return Err(error);
             }
         }
-        self.snapshot_cache.clear_device(&spec.device_id).await;
         if self.is_shutting_down() {
             return Err("device coordinator is shutting down".into());
         }
@@ -431,6 +435,7 @@ impl CoordinatorInner {
                 self.config.clone(),
                 self.probe_targets.clone(),
                 self.probe_state.clone(),
+                self.service_realtime.clone(),
                 self.options.probe_runner.clone(),
                 self.options.probe_interval,
                 self.shutdown_tx.subscribe(),
@@ -596,6 +601,7 @@ impl DeviceCoordinator {
                 traffic_db,
                 probe_targets,
                 probe_state,
+                service_realtime: ServiceRealtime::new(),
                 maintenance_state,
                 connector,
                 options,
@@ -701,6 +707,12 @@ impl CoordinatorControl {
 
     pub(crate) fn readiness_for(&self, device_id: &str) -> Option<PollReadiness> {
         self.inner.readiness_for(device_id)
+    }
+
+    /// The single host-level service stream baseline. It is never multiplied per
+    /// device and never carries device identity.
+    pub(crate) fn service_realtime(&self) -> Arc<ServiceRealtime> {
+        self.inner.service_realtime.clone()
     }
 
     /// Service-level readiness. Device inventory, connectivity, and per-device
@@ -856,8 +868,24 @@ impl CoordinatorControl {
                 .tombstone_managed_device(device_id, chrono::Utc::now().timestamp_millis())
                 .map_err(|error| DeviceDeleteError::Database(error.to_string()))?;
             let deletion = match outcome {
-                TombstoneOutcome::Tombstoned { .. } => DeviceDeletion::Deleted,
-                TombstoneOutcome::AlreadyDeleted { .. } => DeviceDeletion::AlreadyDeleted,
+                TombstoneOutcome::Tombstoned {
+                    runtime_generation, ..
+                } => {
+                    self.inner
+                        .snapshot_cache
+                        .mark_deleted(device_id, runtime_generation)
+                        .await;
+                    DeviceDeletion::Deleted
+                }
+                TombstoneOutcome::AlreadyDeleted {
+                    runtime_generation, ..
+                } => {
+                    self.inner
+                        .snapshot_cache
+                        .mark_deleted(device_id, runtime_generation)
+                        .await;
+                    DeviceDeletion::AlreadyDeleted
+                }
                 TombstoneOutcome::NotManaged { .. } => return Err(DeviceDeleteError::NotManaged),
                 TombstoneOutcome::NotFound => return Err(DeviceDeleteError::NotFound),
             };
@@ -898,7 +926,6 @@ impl CoordinatorControl {
             self.inner.set_device_stopped(device_id, &error);
             return Err(DeviceDeleteError::DrainFailed(error));
         }
-        self.inner.snapshot_cache.clear_device(device_id).await;
         self.inner.remove_readiness(device_id);
         {
             let mut slots = self
@@ -1329,6 +1356,59 @@ mod tests {
             legacy_publish: true,
         };
         (router.id, router.internal_uuid, spec)
+    }
+
+    fn cached_snapshot(model: &str) -> Arc<crate::ws::protocol::DashboardSnapshot> {
+        let value = serde_json::json!({
+            "system": {
+                "model": model, "version": "", "uptime": "", "uptime_seconds": 0,
+                "cpu_load": 0.0, "free_memory": 0, "total_memory": 0, "total_hdd": 0,
+                "free_hdd": 0, "architecture": "", "board_name": ""
+            },
+            "gateway": {
+                "wan_interface": "", "wan_ip": "", "gateway_ip": "", "wan_online": false,
+                "ip_allocations": 0
+            },
+            "interfaces": {
+                "ethernet_count": 0, "wifi_count": 0, "connected_devices": 0,
+                "wifi_online": false
+            },
+            "isp": {
+                "name": "", "online": false, "monthly_usage_gb": 0.0,
+                "download_bps": 0.0, "upload_bps": 0.0
+            },
+            "traffic": { "points": [] },
+            "latency_probes": [],
+            "wifi": {
+                "interface_count": 0, "client_count": 0, "packet_loss_pct": 0.0,
+                "retransmit_pct": 0.0, "devices": []
+            },
+            "stability": { "online_rate": 0.0, "segments": [] },
+            "interface_statuses": [],
+            "timestamp": ""
+        });
+        Arc::new(serde_json::from_value(value).unwrap())
+    }
+
+    async fn subscribed(
+        harness: &Harness,
+        spec: &DeviceRuntimeSpec,
+    ) -> (
+        snapshot_cache::DeviceBaseline,
+        tokio::sync::broadcast::Receiver<Arc<snapshot_cache::DeviceEvent>>,
+    ) {
+        match harness
+            .snapshots
+            .subscribe(&spec.device_id, spec.binding.runtime_generation)
+            .await
+        {
+            snapshot_cache::DeviceSubscriptionStart::Active { baseline, receiver } => {
+                (baseline, receiver)
+            }
+            snapshot_cache::DeviceSubscriptionStart::Deleted { .. } => {
+                panic!("device under test must not be tombstoned")
+            }
+        }
     }
 
     fn start_harness(
@@ -2077,6 +2157,27 @@ mod tests {
             matches!(failure, Err(DeviceDeleteError::DrainFailed(_))),
             "an undrainable job must not report success: {failure:?}"
         );
+        // The realtime eviction is committed with the tombstone, even though the
+        // drain failed, so no subscriber keeps a live view of a deleted device.
+        assert!(matches!(
+            harness.snapshots.recover(&spec.device_id).await,
+            snapshot_cache::DeviceRecovery::Deleted {
+                runtime_generation: 1
+            }
+        ));
+        assert!(
+            !harness
+                .snapshots
+                .publish(
+                    &spec.device_id,
+                    1,
+                    cached_snapshot("late"),
+                    false,
+                    Some(snapshot_cache::PublishedChange::Snapshot),
+                )
+                .await,
+            "a late publication cannot recreate a tombstoned device"
+        );
         assert_eq!(
             db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
                 .unwrap(),
@@ -2323,7 +2424,10 @@ mod tests {
         wait_fetches(&device, 1).await;
         // Persistence, readiness, and its own cache entry still work.
         let entries = snapshot_cache.write_guard().await;
-        let entry = entries.get(&spec.device_id).expect("own snapshot cached");
+        let entry = entries
+            .entries
+            .get(&spec.device_id)
+            .expect("own snapshot cached");
         assert!(!entry.legacy);
         drop(entries);
         assert!(snapshot_cache.read_legacy().await.is_none());
@@ -2382,9 +2486,15 @@ mod tests {
         // The legacy view is exactly the designated device's cache entry while
         // both devices keep polling and only the designated device emits.
         let entries = snapshot_cache.write_guard().await;
-        assert!(entries.get(&spec_a.device_id).unwrap().legacy);
-        assert!(!entries.get(&spec_b.device_id).unwrap().legacy);
-        let legacy_snapshot = entries.get(&spec_a.device_id).unwrap().snapshot.clone();
+        assert!(entries.entries.get(&spec_a.device_id).unwrap().legacy);
+        assert!(!entries.entries.get(&spec_b.device_id).unwrap().legacy);
+        let legacy_snapshot = entries
+            .entries
+            .get(&spec_a.device_id)
+            .unwrap()
+            .snapshot
+            .clone()
+            .expect("designated device has a cached snapshot");
         drop(entries);
         assert!(Arc::ptr_eq(
             &snapshot_cache.read_legacy().await.unwrap(),
@@ -2405,6 +2515,7 @@ mod tests {
         assert!(snapshot_cache
             .write_guard()
             .await
+            .entries
             .contains_key(&spec_b.device_id));
 
         control.request_shutdown();
@@ -2493,6 +2604,190 @@ mod tests {
             .unwrap();
         assert_eq!(claimed_row, ("managed".into(), Some("SERIAL-X".into())));
         assert!(harness.snapshots.read_legacy().await.is_none());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_resets_only_the_replaced_devices_stream() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_a, _, spec_a) = test_router(&db, "fake-a", "serial-a");
+        let (_, _, mut spec_b) = test_router(&db, "fake-b", "serial-b");
+        spec_b.legacy_publish = false;
+        let device_a = FakeDevice::new("fake-a", "serial-a");
+        let device_b = FakeDevice::new("fake-b", "serial-b");
+        let devices = Arc::new(Mutex::new(HashMap::from([
+            ("fake-a".to_string(), device_a.clone()),
+            ("fake-b".to_string(), device_b.clone()),
+        ])));
+        let (options, _batches) = fast_options();
+        let harness = start_harness(
+            db.clone(),
+            devices,
+            vec![spec_a.clone(), spec_b.clone()],
+            options,
+        );
+        wait_ready(&harness.control, &spec_a.device_id).await;
+        wait_ready(&harness.control, &spec_b.device_id).await;
+        wait_fetches(&device_a, 1).await;
+        wait_fetches(&device_b, 1).await;
+
+        let (a_baseline, mut a_events) = subscribed(&harness, &spec_a).await;
+        let (b_baseline, mut b_events) = subscribed(&harness, &spec_b).await;
+        assert!(a_baseline.snapshot.is_some());
+        assert!(b_baseline.snapshot.is_some());
+
+        // Advance A's durable generation, then replace only A's runtime.
+        let new_generation = spec_a.binding.runtime_generation + 1;
+        db.test_connection()
+            .execute(
+                "UPDATE routers SET runtime_generation=?1 WHERE id=?2",
+                rusqlite::params![new_generation, router_a],
+            )
+            .unwrap();
+        let mut replaced = spec_a.clone();
+        replaced.binding.runtime_generation = new_generation;
+        replaced.connection.username = "changed".into();
+        harness.control.upsert_device(replaced).await.unwrap();
+
+        let reset = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = a_events.recv().await.expect("A stream stays open");
+                if matches!(
+                    &event.payload,
+                    snapshot_cache::DeviceEventPayload::Reset { .. }
+                ) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the replaced generation ends with a reset");
+        assert_eq!(reset.runtime_generation, spec_a.binding.runtime_generation);
+        assert!(reset.sequence > a_baseline.sequence);
+
+        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = a_events.recv().await.expect("A stream stays open");
+                // Every frame after the reset belongs to the new generation's
+                // series; the old generation is fenced.
+                assert_eq!(event.runtime_generation, new_generation);
+                if matches!(
+                    &event.payload,
+                    snapshot_cache::DeviceEventPayload::Snapshot(_)
+                ) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the replacement publishes a fresh snapshot");
+        assert_eq!(snapshot.runtime_generation, new_generation);
+        assert!(snapshot.sequence >= 1);
+
+        // B keeps its generation, its cursor series, and its cached snapshot.
+        match harness.snapshots.recover(&spec_b.device_id).await {
+            snapshot_cache::DeviceRecovery::Active(baseline) => {
+                assert_eq!(baseline.generation, spec_b.binding.runtime_generation);
+                assert!(baseline.snapshot.is_some());
+            }
+            other => panic!("B must stay active, got {other:?}"),
+        }
+        while let Ok(event) = b_events.try_recv() {
+            assert_eq!(event.runtime_generation, spec_b.binding.runtime_generation);
+            assert!(
+                !matches!(
+                    &event.payload,
+                    snapshot_cache::DeviceEventPayload::Reset { .. }
+                ),
+                "replacing A must never reset B"
+            );
+            assert!(event.sequence > b_baseline.sequence);
+        }
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deletion_evicts_only_the_deleted_devices_stream() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (_, _, spec_a) = test_router(&db, "fake-a", "serial-a");
+        let (_, _, mut spec_b) = test_router(&db, "fake-b", "serial-b");
+        spec_b.legacy_publish = false;
+        let device_a = FakeDevice::new("fake-a", "serial-a");
+        let device_b = FakeDevice::new("fake-b", "serial-b");
+        let devices = Arc::new(Mutex::new(HashMap::from([
+            ("fake-a".to_string(), device_a.clone()),
+            ("fake-b".to_string(), device_b.clone()),
+        ])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(
+            db.clone(),
+            devices,
+            vec![spec_a.clone(), spec_b.clone()],
+            options,
+        );
+        wait_ready(&harness.control, &spec_a.device_id).await;
+        wait_ready(&harness.control, &spec_b.device_id).await;
+        wait_fetches(&device_a, 1).await;
+        wait_fetches(&device_b, 1).await;
+
+        let (a_baseline, mut a_events) = subscribed(&harness, &spec_a).await;
+        let (b_baseline, mut b_events) = subscribed(&harness, &spec_b).await;
+        assert!(a_baseline.snapshot.is_some());
+        assert!(b_baseline.snapshot.is_some());
+
+        assert_eq!(
+            harness.control.delete_device(&spec_a.device_id).await,
+            Ok(DeviceDeletion::Deleted)
+        );
+        let deleted = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = a_events
+                    .recv()
+                    .await
+                    .expect("A stream drains its last frame");
+                if matches!(&event.payload, snapshot_cache::DeviceEventPayload::Deleted) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the deleted device ends its stream");
+        assert!(deleted.runtime_generation > a_baseline.generation);
+        assert!(matches!(
+            harness.snapshots.recover(&spec_a.device_id).await,
+            snapshot_cache::DeviceRecovery::Deleted { .. }
+        ));
+        assert!(
+            !harness
+                .snapshots
+                .publish(
+                    &spec_a.device_id,
+                    deleted.runtime_generation,
+                    cached_snapshot("late"),
+                    false,
+                    None,
+                )
+                .await
+        );
+        assert!(harness.snapshots.read_legacy().await.is_none());
+
+        // B keeps streaming on its own generation and cursor series.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = b_events.recv().await.expect("B stream stays open");
+                if event.runtime_generation == b_baseline.generation
+                    && event.sequence > b_baseline.sequence
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("deleting A must not stop B");
+        assert!(matches!(
+            harness.snapshots.recover(&spec_b.device_id).await,
+            snapshot_cache::DeviceRecovery::Active(_)
+        ));
         harness.shutdown().await;
     }
 }

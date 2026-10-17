@@ -70,6 +70,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/sessions/{id}", delete(auth::revoke_session))
         .route("/api/auth/pairings", post(auth::create_pairing))
         .route("/ws", get(crate::ws::handler::ws_upgrade))
+        .route("/ws/v2", get(crate::ws::handler::ws_v2_upgrade))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -111,8 +112,15 @@ pub fn create_setup_router(state: Arc<AppState>) -> Router {
 #[cfg(test)]
 mod tests {
     use axum::http::{header, StatusCode};
+    use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
-    use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
+    use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest, http::header as ws_header, http::HeaderValue,
+        Message as WsMessage,
+    };
+    use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
     use crate::{
         auth::{self, AuthSecurity, CSRF_COOKIE, SESSION_COOKIE},
@@ -2171,16 +2179,44 @@ mod tests {
         );
 
         // Both devices have cached snapshots, so the publication decision is the
-        // legacy designation alone rather than a cache miss.
+        // legacy designation alone rather than a cache miss. The worker has
+        // already created a stream-only entry at the current runtime generation,
+        // so the fixture must publish at that same generation.
+        let legacy_generation = server
+            .state
+            .traffic_db
+            .managed_device_runtime(&legacy_id)
+            .unwrap()
+            .expect("legacy device is managed")
+            .runtime_generation;
+        let other_generation = server
+            .state
+            .traffic_db
+            .managed_device_runtime(&other_id)
+            .unwrap()
+            .expect("other device is managed")
+            .runtime_generation;
         server
             .state
             .last_snapshot
-            .publish(&legacy_id, 0, test_snapshot(), true)
+            .publish(
+                &legacy_id,
+                legacy_generation,
+                test_snapshot(),
+                true,
+                Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
+            )
             .await;
         server
             .state
             .last_snapshot
-            .publish(&other_id, 0, test_snapshot(), false)
+            .publish(
+                &other_id,
+                other_generation,
+                test_snapshot(),
+                false,
+                Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
+            )
             .await;
 
         let mut rx = server.state.broadcast_tx.subscribe();
@@ -2222,5 +2258,659 @@ mod tests {
             }
         }
         assert_eq!(snapshots, 1);
+    }
+
+    // ── Device-scoped WebSocket v2 ───────────────────────────────────
+
+    type V2Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    fn v2_request(
+        base_url: &str,
+        session: Option<&TestSession>,
+        origin: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        let url = format!("{}/ws/v2", base_url.replacen("http://", "ws://", 1));
+        let mut request = url.into_client_request().unwrap();
+        if let Some(session) = session {
+            request.headers_mut().insert(
+                ws_header::COOKIE,
+                HeaderValue::from_str(&session.cookie).unwrap(),
+            );
+        }
+        request
+            .headers_mut()
+            .insert(ws_header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+        // The test server is reached over loopback, which is a trusted proxy
+        // source, so the upgrade requires the proxy-overwritten client address.
+        request.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::HeaderName::from_static("x-real-ip"),
+            HeaderValue::from_static("192.0.2.200"),
+        );
+        request
+    }
+
+    fn ws_error_status<T>(result: Result<T, tokio_tungstenite::tungstenite::Error>) -> Option<u16> {
+        match result.err() {
+            Some(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                Some(response.status().as_u16())
+            }
+            _ => None,
+        }
+    }
+
+    async fn v2_connect(server: &TestSetupServer, session: &TestSession) -> V2Socket {
+        connect_async(v2_request(&server.base_url, Some(session), PUBLIC_ORIGIN))
+            .await
+            .expect("v2 upgrade")
+            .0
+    }
+
+    async fn next_ws_frame(socket: &mut V2Socket) -> WsMessage {
+        tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("timed out waiting for a v2 frame")
+            .expect("v2 socket closed without a frame")
+            .expect("v2 frame error")
+    }
+
+    async fn next_json(socket: &mut V2Socket) -> serde_json::Value {
+        loop {
+            match next_ws_frame(socket).await {
+                WsMessage::Text(text) => {
+                    return serde_json::from_str(text.as_str()).expect("v2 json frame")
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                other => panic!("unexpected v2 frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn assert_quiet(socket: &mut V2Socket) {
+        match tokio::time::timeout(Duration::from_millis(200), socket.next()).await {
+            Err(_) => {}
+            Ok(Some(Ok(WsMessage::Ping(_)))) | Ok(Some(Ok(WsMessage::Pong(_)))) => {}
+            other => panic!("unexpected v2 frame: {other:?}"),
+        }
+    }
+
+    async fn send_json(socket: &mut V2Socket, value: serde_json::Value) {
+        socket
+            .send(WsMessage::Text(value.to_string().into()))
+            .await
+            .expect("send v2 command");
+    }
+
+    fn v2_snapshot(model: &str) -> Arc<crate::ws::protocol::DashboardSnapshot> {
+        let mut snapshot = (*test_snapshot()).clone();
+        snapshot.system.model = model.to_string();
+        Arc::new(snapshot)
+    }
+
+    fn v2_update() -> Arc<crate::ws::protocol::DashboardUpdate> {
+        Arc::new(crate::ws::protocol::DashboardUpdate {
+            system: None,
+            gateway: None,
+            interfaces: None,
+            isp: None,
+            traffic: None,
+            latency_probes: None,
+            wifi: None,
+            stability: None,
+            interface_statuses: None,
+            timestamp: "2026-10-17T00:00:05Z".into(),
+            wans: None,
+            wans_isp: None,
+            wan_traffic_points: None,
+        })
+    }
+
+    fn live_generation(server: &TestSetupServer, device_id: &str) -> i64 {
+        server
+            .state
+            .traffic_db
+            .managed_device_runtime(device_id)
+            .unwrap()
+            .expect("device is managed")
+            .runtime_generation
+    }
+
+    async fn publish_snapshot(server: &TestSetupServer, device_id: &str, model: &str) {
+        let generation = live_generation(server, device_id);
+        assert!(
+            server
+                .state
+                .last_snapshot
+                .publish(
+                    device_id,
+                    generation,
+                    v2_snapshot(model),
+                    false,
+                    Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
+                )
+                .await
+        );
+    }
+
+    async fn publish_update(server: &TestSetupServer, device_id: &str, model: &str) {
+        let generation = live_generation(server, device_id);
+        assert!(
+            server
+                .state
+                .last_snapshot
+                .publish(
+                    device_id,
+                    generation,
+                    v2_snapshot(model),
+                    false,
+                    Some(crate::poller::snapshot_cache::PublishedChange::Update(
+                        v2_update()
+                    )),
+                )
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_requires_authentication_and_exact_origin() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let anonymous = connect_async(v2_request(&server.base_url, None, PUBLIC_ORIGIN)).await;
+        assert_eq!(ws_error_status(anonymous), Some(401));
+
+        let wrong_origin = connect_async(v2_request(
+            &server.base_url,
+            Some(&admin),
+            "https://routerview.test/",
+        ))
+        .await;
+        assert_eq!(ws_error_status(wrong_origin), Some(403));
+
+        let mut socket = v2_connect(&server, &admin).await;
+        assert_quiet(&mut socket).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_sends_no_device_state_before_subscription() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let device = register(&client, &server, &admin, "192.0.2.100").await;
+        let device_id = device["device_id"].as_str().unwrap().to_string();
+        publish_snapshot(&server, &device_id, "available").await;
+
+        let mut socket = v2_connect(&server, &admin).await;
+        assert_quiet(&mut socket).await;
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe_service", "subscription_id": "svc-1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "service_snapshot");
+        assert_eq!(frame["service"], "probes");
+        assert_eq!(frame["subscription_id"], "svc-1");
+        assert_eq!(frame["sequence"], 0);
+        assert!(frame.get("device_id").is_none());
+
+        // The cached device snapshot is still not sent until it is selected.
+        assert_quiet(&mut socket).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_subscription_rejects_missing_unknown_deleted_and_history_only() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let deleted = register(&client, &server, &admin, "192.0.2.101").await;
+        let deleted_id = deleted["device_id"].as_str().unwrap().to_string();
+        let response = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{deleted_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let history_only = server
+            .state
+            .traffic_db
+            .create_test_router(None, "192.0.2.102", 1_000)
+            .unwrap();
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "UPDATE routers SET management_state='history_only' WHERE id=?1",
+                [history_only.id],
+            )
+            .unwrap();
+
+        let mut socket = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "subscription_id": "tok-1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["scope"], "device");
+        assert_eq!(frame["code"], "invalid_device_id");
+        assert_eq!(frame["status"], 400);
+        assert!(frame.get("device_id").is_none());
+
+        send_json(
+            &mut socket,
+            json!({
+                "type": "subscribe",
+                "device_id": uuid::Uuid::new_v4().to_string(),
+                "subscription_id": "tok-2"
+            }),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["code"], "unknown_device");
+        assert_eq!(frame["status"], 404);
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": deleted_id, "subscription_id": "tok-3"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["code"], "device_deleted");
+        assert_eq!(frame["status"], 410);
+
+        send_json(
+            &mut socket,
+            json!({
+                "type": "subscribe",
+                "device_id": history_only.internal_uuid,
+                "subscription_id": "tok-4"
+            }),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["code"], "not_managed");
+        assert_eq!(frame["status"], 409);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_subscribe_replace_and_reconnect_require_fresh_tokens() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let a = register(&client, &server, &admin, "192.0.2.110").await;
+        let b = register(&client, &server, &admin, "192.0.2.111").await;
+        let a_id = a["device_id"].as_str().unwrap().to_string();
+        let b_id = b["device_id"].as_str().unwrap().to_string();
+        publish_snapshot(&server, &a_id, "a-state").await;
+        publish_snapshot(&server, &b_id, "b-state").await;
+
+        let mut socket = v2_connect(&server, &admin).await;
+        assert_quiet(&mut socket).await;
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": a_id, "subscription_id": "a1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "snapshot");
+        assert_eq!(frame["device_id"], a_id.as_str());
+        assert_eq!(frame["subscription_id"], "a1");
+        assert_eq!(frame["data"]["system"]["model"], "a-state");
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": b_id, "subscription_id": "b1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["device_id"], b_id.as_str());
+        assert_eq!(frame["subscription_id"], "b1");
+        assert_eq!(frame["data"]["system"]["model"], "b-state");
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": a_id, "subscription_id": "a2"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["device_id"], a_id.as_str());
+        assert_eq!(frame["subscription_id"], "a2");
+        assert_eq!(frame["data"]["system"]["model"], "a-state");
+
+        // A live token cannot be reused, and the rejection keeps the subscription.
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": a_id, "subscription_id": "a2"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["code"], "subscription_id_reused");
+        assert_eq!(frame["status"], 409);
+
+        // A reconnect starts a new session with no subscriptions.
+        socket.close(None).await.unwrap();
+        let mut socket = v2_connect(&server, &admin).await;
+        assert_quiet(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": a_id, "subscription_id": "a3"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["subscription_id"], "a3");
+        assert_eq!(frame["type"], "snapshot");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_device_and_service_streams_are_independent() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        // A router without a runtime keeps both sequence series deterministic.
+        let raw = server
+            .state
+            .traffic_db
+            .create_test_router(None, "192.0.2.120", 1_000)
+            .unwrap();
+        let device_id = raw.internal_uuid.clone();
+        publish_snapshot(&server, &device_id, "a-state").await;
+
+        let mut socket = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe_service", "subscription_id": "svc-1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "service_snapshot");
+        assert_eq!(frame["sequence"], 0);
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": device_id, "subscription_id": "a1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "snapshot");
+        assert_eq!(frame["sequence"], 1);
+
+        server
+            .state
+            .device_coordinator
+            .service_realtime()
+            .publish(crate::ws::protocol_v2::ServiceRealtimeSnapshot::empty());
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "service_update");
+        assert_eq!(frame["service"], "probes");
+        assert_eq!(frame["sequence"], 1);
+        assert!(frame.get("device_id").is_none());
+
+        publish_update(&server, &device_id, "a-2").await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "update");
+        assert_eq!(frame["device_id"], device_id.as_str());
+        assert_eq!(frame["subscription_id"], "a1");
+        assert_eq!(frame["sequence"], 2);
+
+        // The two cursors advance independently.
+        server
+            .state
+            .device_coordinator
+            .service_realtime()
+            .publish(crate::ws::protocol_v2::ServiceRealtimeSnapshot::empty());
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "service_update");
+        assert_eq!(frame["sequence"], 2);
+        assert!(frame.get("device_id").is_none());
+
+        publish_update(&server, &device_id, "a-3").await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "update");
+        assert_eq!(frame["sequence"], 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_deletion_evicts_the_subscription_and_preserves_b() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let a = register(&client, &server, &admin, "192.0.2.130").await;
+        let b = register(&client, &server, &admin, "192.0.2.131").await;
+        let a_id = a["device_id"].as_str().unwrap().to_string();
+        let b_id = b["device_id"].as_str().unwrap().to_string();
+        publish_snapshot(&server, &a_id, "a-state").await;
+        publish_snapshot(&server, &b_id, "b-state").await;
+
+        let mut socket_a = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket_a,
+            json!({"type": "subscribe", "device_id": a_id, "subscription_id": "a1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut socket_a).await["type"], "snapshot");
+
+        let mut socket_b = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket_b,
+            json!({"type": "subscribe", "device_id": b_id, "subscription_id": "b1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut socket_b).await["type"], "snapshot");
+
+        let response = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{a_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let deleted = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = next_json(&mut socket_a).await;
+                if frame["type"] == "device_deleted" {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("A must be told it was deleted");
+        assert_eq!(deleted["device_id"], a_id.as_str());
+        assert_eq!(deleted["subscription_id"], "a1");
+        assert_quiet(&mut socket_a).await;
+
+        publish_update(&server, &b_id, "b-2").await;
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = next_json(&mut socket_b).await;
+                if frame["type"] == "update" {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("B keeps receiving its own frames");
+        assert_eq!(frame["device_id"], b_id.as_str());
+        assert_eq!(frame["subscription_id"], "b1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_revoked_session_closes_the_socket() {
+        let _override = crate::ws::session_v2::revalidate_override::Guard::set(20);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let mut socket = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe_service", "subscription_id": "svc-1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut socket).await["type"], "service_snapshot");
+
+        let session_id = server
+            .state
+            .traffic_db
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|session| session.revoked_at.is_none())
+            .expect("active session")
+            .id;
+        assert!(server
+            .state
+            .traffic_db
+            .revoke_session(&session_id, chrono::Utc::now().timestamp())
+            .unwrap());
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), next_ws_frame(&mut socket))
+            .await
+            .expect("revoked session must close the socket");
+        match frame {
+            WsMessage::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1008),
+            other => panic!("expected close 1008, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_connection_and_frame_limits_are_preserved() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let mut sockets = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_SESSION {
+            sockets.push(v2_connect(&server, &admin).await);
+        }
+        let rejected =
+            connect_async(v2_request(&server.base_url, Some(&admin), PUBLIC_ORIGIN)).await;
+        assert_eq!(ws_error_status(rejected), Some(429));
+
+        sockets.pop();
+        let mut admitted = None;
+        for _ in 0..100 {
+            if let Ok((socket, _)) =
+                connect_async(v2_request(&server.base_url, Some(&admin), PUBLIC_ORIGIN)).await
+            {
+                admitted = Some(socket);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut admitted = admitted.expect("a released permit admits a new connection");
+
+        // A frame over the 4 KiB bound closes only that connection.
+        let mut oversized = sockets.pop().expect("an open socket");
+        oversized
+            .send(WsMessage::Text("a".repeat(5 * 1024).into()))
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), oversized.next())
+            .await
+            .expect("an oversized frame must end the connection, not hang");
+        match outcome {
+            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {}
+            Some(Ok(other)) => {
+                panic!("oversized frame must not be delivered as a message: {other:?}")
+            }
+        }
+
+        send_json(
+            &mut admitted,
+            json!({"type": "subscribe_service", "subscription_id": "svc-1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut admitted).await["type"], "service_snapshot");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_messages_never_reach_the_legacy_broadcast() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let raw = server
+            .state
+            .traffic_db
+            .create_test_router(None, "192.0.2.140", 1_000)
+            .unwrap();
+        let device_id = raw.internal_uuid.clone();
+
+        let mut legacy = server.state.broadcast_tx.subscribe();
+        while legacy.try_recv().is_ok() {}
+
+        let mut socket = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": device_id, "subscription_id": "r1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut socket).await["type"], "connection_status");
+
+        publish_snapshot(&server, &device_id, "raw-state").await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "snapshot");
+        assert_eq!(frame["data"]["system"]["model"], "raw-state");
+        assert!(
+            legacy.try_recv().is_err(),
+            "a v2 publication must never reach the legacy broadcast"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_oversized_and_invalid_client_messages_are_bounded() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let mut socket = v2_connect(&server, &admin).await;
+        socket
+            .send(WsMessage::Text("not-json".into()))
+            .await
+            .unwrap();
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["scope"], "protocol");
+        assert_eq!(frame["code"], "invalid_command");
+        assert_eq!(frame["status"], 400);
+        assert!(frame.get("device_id").is_none());
+
+        send_json(&mut socket, json!({"type": "unknown_command"})).await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["code"], "invalid_command");
+        assert_eq!(frame["status"], 400);
+
+        // The socket stays usable after a malformed command.
+        send_json(&mut socket, json!({"type": "unsubscribe"})).await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "unsubscribed");
+        assert_eq!(frame["scope"], "device");
+        assert!(frame.get("subscription_id").is_none());
+
+        socket
+            .send(WsMessage::Binary(vec![1, 2, 3].into()))
+            .await
+            .unwrap();
+        match next_ws_frame(&mut socket).await {
+            WsMessage::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1008),
+            other => panic!("binary client messages must close the socket: {other:?}"),
+        }
     }
 }

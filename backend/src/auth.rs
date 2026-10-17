@@ -409,7 +409,7 @@ pub async fn require_auth(
     let session = authenticate_headers(&state, request.headers())?.ok_or(AppError::Unauthorized)?;
 
     let path = request.uri().path();
-    let is_websocket = path == "/ws";
+    let is_websocket = matches!(path, "/ws" | "/ws/v2");
     let is_mutation = !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS

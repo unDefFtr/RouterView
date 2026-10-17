@@ -48,6 +48,14 @@ pub struct ManagedDeviceRow {
     pub password_set: bool,
 }
 
+/// Admission result for a device-scoped realtime subscription: the integer
+/// binding and the durable runtime generation are resolved together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManagedDeviceRuntime {
+    pub router_id: i64,
+    pub runtime_generation: i64,
+}
+
 /// One managed device with a configuration row, ready for a worker runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedRuntimeDevice {
@@ -208,6 +216,31 @@ impl TrafficDb {
             "SELECT id FROM routers WHERE internal_uuid=?1 AND management_state='managed' AND deleted_at_ms IS NULL",
             [device_id],
             |r| r.get(0),
+        )
+        .optional()
+    }
+
+    /// Runtime generation of one live managed device. The lifecycle distinction
+    /// (unknown, deleted, not managed) comes from `find_managed_device`; this
+    /// lookup only admits rows that are managed right now.
+    pub(crate) fn managed_device_runtime(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<ManagedDeviceRuntime>, rusqlite::Error> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.query_row(
+            "SELECT id, runtime_generation FROM routers
+             WHERE internal_uuid=?1 AND management_state='managed' AND deleted_at_ms IS NULL",
+            [device_id],
+            |r| {
+                Ok(ManagedDeviceRuntime {
+                    router_id: r.get(0)?,
+                    runtime_generation: r.get(1)?,
+                })
+            },
         )
         .optional()
     }

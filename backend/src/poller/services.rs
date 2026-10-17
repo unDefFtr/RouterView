@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::config_store::ServiceConfig;
 use crate::db::TrafficDb;
 use crate::ws::protocol::{IspStability, LatencyProbe, StabilitySegment};
+use crate::ws::protocol_v2::ServiceRealtimeSnapshot;
 
 /// Parameters for multi-ping probing.
 const PING_COUNT: usize = 3;
@@ -22,6 +23,83 @@ const MAX_CONCURRENT_PROBES: usize = 4;
 pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(180);
 
 pub(crate) type ProbeTarget = (String, String, String);
+
+/// Bounded fan-out buffer for the one host-level service stream.
+pub(crate) const SERVICE_EVENT_BUFFER: usize = 64;
+
+/// One service stream frame. The sequence is per service stream, never shared
+/// with any device stream.
+#[derive(Debug, Clone)]
+pub(crate) struct ServiceEvent {
+    pub(crate) sequence: u64,
+    pub(crate) data: Arc<ServiceRealtimeSnapshot>,
+}
+
+pub(crate) struct ServiceBaseline {
+    pub(crate) sequence: u64,
+    pub(crate) snapshot: Option<Arc<ServiceRealtimeSnapshot>>,
+}
+
+struct ServiceRealtimeState {
+    sequence: u64,
+    snapshot: Option<Arc<ServiceRealtimeSnapshot>>,
+    sender: broadcast::Sender<Arc<ServiceEvent>>,
+}
+
+/// The single global realtime baseline for host-level service results. It is
+/// deliberately independent of the per-device snapshot hub, so probe data is
+/// never injected into a device payload.
+pub(crate) struct ServiceRealtime {
+    state: std::sync::Mutex<ServiceRealtimeState>,
+}
+
+impl ServiceRealtime {
+    pub(crate) fn new() -> Arc<Self> {
+        let (sender, _) = broadcast::channel(SERVICE_EVENT_BUFFER);
+        Arc::new(Self {
+            state: std::sync::Mutex::new(ServiceRealtimeState {
+                sequence: 0,
+                snapshot: None,
+                sender,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ServiceRealtimeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Register a receiver and capture the baseline under the same lock, so a
+    /// subscriber can never miss or duplicate a publication boundary.
+    pub(crate) fn subscribe(&self) -> (ServiceBaseline, broadcast::Receiver<Arc<ServiceEvent>>) {
+        let state = self.lock();
+        let baseline = ServiceBaseline {
+            sequence: state.sequence,
+            snapshot: state.snapshot.clone(),
+        };
+        (baseline, state.sender.subscribe())
+    }
+
+    pub(crate) fn baseline(&self) -> ServiceBaseline {
+        let state = self.lock();
+        ServiceBaseline {
+            sequence: state.sequence,
+            snapshot: state.snapshot.clone(),
+        }
+    }
+
+    pub(crate) fn publish(&self, snapshot: ServiceRealtimeSnapshot) -> u64 {
+        let mut state = self.lock();
+        state.sequence = state.sequence.saturating_add(1);
+        let sequence = state.sequence;
+        let data = Arc::new(snapshot);
+        state.snapshot = Some(data.clone());
+        let _ = state.sender.send(Arc::new(ServiceEvent { sequence, data }));
+        sequence
+    }
+}
 
 /// Per-cycle network quality assessment derived from all probe results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +185,7 @@ pub(crate) struct ProbeService {
     config: Arc<RwLock<ServiceConfig>>,
     targets: Arc<RwLock<Vec<ProbeTarget>>>,
     state: ProbeServiceHandle,
+    realtime: Arc<ServiceRealtime>,
     runner: ProbeRunner,
     interval_override: Option<Duration>,
     shutdown_rx: watch::Receiver<bool>,
@@ -117,6 +196,7 @@ impl ProbeService {
         config: Arc<RwLock<ServiceConfig>>,
         targets: Arc<RwLock<Vec<ProbeTarget>>>,
         state: ProbeServiceHandle,
+        realtime: Arc<ServiceRealtime>,
         runner: ProbeRunner,
         interval_override: Option<Duration>,
         shutdown_rx: watch::Receiver<bool>,
@@ -125,6 +205,7 @@ impl ProbeService {
             config,
             targets,
             state,
+            realtime,
             runner,
             interval_override,
             shutdown_rx,
@@ -210,23 +291,33 @@ impl ProbeService {
 
     async fn record_probe_results(&self, results: Vec<LatencyProbe>) {
         let quality = classify_probe_quality(&results);
-        let mut state = self.state.state.write().await;
-        state.stability_history.push(quality);
-        let interval = state.probe_interval_secs.max(1);
-        let max_entries = (30 * 60 / interval as usize).clamp(10, 120);
-        while state.stability_history.len() > max_entries {
-            state.stability_history.remove(0);
-        }
+        let realtime = {
+            let mut state = self.state.state.write().await;
+            state.stability_history.push(quality);
+            let interval = state.probe_interval_secs.max(1);
+            let max_entries = (30 * 60 / interval as usize).clamp(10, 120);
+            while state.stability_history.len() > max_entries {
+                state.stability_history.remove(0);
+            }
 
-        let ok = results.iter().filter(|r| r.latency_ms.is_some()).count();
-        let total = results.len();
-        debug!(
-            "Probe complete: {}/{} reachable, quality={:?}",
-            ok, total, quality
-        );
+            let ok = results.iter().filter(|r| r.latency_ms.is_some()).count();
+            let total = results.len();
+            debug!(
+                "Probe complete: {}/{} reachable, quality={:?}",
+                ok, total, quality
+            );
 
-        state.results = results;
-        state.stability = build_stability(&state.stability_history, interval);
+            state.results = results;
+            state.stability = build_stability(&state.stability_history, interval);
+            ServiceRealtimeSnapshot {
+                latency_probes: state.results.clone(),
+                stability: state.stability.clone(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            }
+        };
+        // Published outside the probe state lock: subscribers never wait for the
+        // scheduler and the scheduler never waits for a subscriber.
+        self.realtime.publish(realtime);
     }
 }
 
@@ -702,5 +793,152 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(tasks.is_empty());
+    }
+
+    fn test_service_config() -> ServiceConfig {
+        ServiceConfig {
+            revision: 0,
+            probe_interval_secs: 60,
+            server_port: 3001,
+            db_raw_retention_days: 7,
+            db_total_retention_days: 90,
+            theme: "system".into(),
+            latency_good_ms: 30,
+            latency_poor_ms: 100,
+            allow_insecure_router_http: false,
+        }
+    }
+
+    fn probe(target: &str, latency_ms: f64) -> LatencyProbe {
+        LatencyProbe {
+            target: target.into(),
+            host: "192.0.2.1".into(),
+            latency_ms: Some(latency_ms),
+            status: "good".into(),
+            category: "test".into(),
+        }
+    }
+
+    fn device_snapshot() -> Arc<crate::ws::protocol::DashboardSnapshot> {
+        let value = serde_json::json!({
+            "system": {
+                "model": "dev", "version": "", "uptime": "", "uptime_seconds": 0,
+                "cpu_load": 0.0, "free_memory": 0, "total_memory": 0, "total_hdd": 0,
+                "free_hdd": 0, "architecture": "", "board_name": ""
+            },
+            "gateway": {
+                "wan_interface": "", "wan_ip": "", "gateway_ip": "", "wan_online": false,
+                "ip_allocations": 0
+            },
+            "interfaces": {
+                "ethernet_count": 0, "wifi_count": 0, "connected_devices": 0,
+                "wifi_online": false
+            },
+            "isp": {
+                "name": "", "online": false, "monthly_usage_gb": 0.0,
+                "download_bps": 0.0, "upload_bps": 0.0
+            },
+            "traffic": { "points": [] },
+            "latency_probes": [],
+            "wifi": {
+                "interface_count": 0, "client_count": 0, "packet_loss_pct": 0.0,
+                "retransmit_pct": 0.0, "devices": []
+            },
+            "stability": { "online_rate": 0.0, "segments": [] },
+            "interface_statuses": [],
+            "timestamp": ""
+        });
+        Arc::new(serde_json::from_value(value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn probe_results_publish_a_service_stream_snapshot() {
+        let realtime = ServiceRealtime::new();
+        let state = ProbeServiceHandle::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let service = ProbeService::new(
+            Arc::new(RwLock::new(test_service_config())),
+            Arc::new(RwLock::new(Vec::new())),
+            state,
+            realtime.clone(),
+            default_probe_runner(),
+            None,
+            shutdown_rx,
+        );
+
+        let (baseline, mut receiver) = realtime.subscribe();
+        assert_eq!(baseline.sequence, 0);
+        assert!(baseline.snapshot.is_none());
+
+        service.record_probe_results(vec![probe("dns", 5.0)]).await;
+        let event = receiver.recv().await.unwrap();
+        assert_eq!(event.sequence, 1);
+        assert_eq!(event.data.latency_probes.len(), 1);
+        assert_eq!(event.data.latency_probes[0].target, "dns");
+        assert_eq!(event.data.stability.online_rate, 100.0);
+        assert!(!event.data.timestamp.is_empty());
+
+        service
+            .record_probe_results(vec![probe("dns", 5.0), probe("cdn", 40.0)])
+            .await;
+        let event = receiver.recv().await.unwrap();
+        assert_eq!(event.sequence, 2);
+        assert_eq!(event.data.latency_probes.len(), 2);
+        drop(shutdown_tx);
+    }
+
+    #[tokio::test]
+    async fn service_stream_lag_recovers_from_its_own_baseline() {
+        let realtime = ServiceRealtime::new();
+        let (baseline, mut receiver) = realtime.subscribe();
+        assert_eq!(baseline.sequence, 0);
+
+        for _ in 0..SERVICE_EVENT_BUFFER + 4 {
+            realtime.publish(ServiceRealtimeSnapshot::empty());
+        }
+
+        match receiver.recv().await {
+            Err(broadcast::error::RecvError::Lagged(count)) => assert!(count > 0),
+            other => panic!("expected a lag report, got {other:?}"),
+        }
+
+        let baseline = realtime.baseline();
+        assert_eq!(baseline.sequence, (SERVICE_EVENT_BUFFER + 4) as u64);
+        assert!(baseline.snapshot.is_some());
+        // A fresh subscriber registers after the lag and sees the same cursor.
+        let (fresh, _) = realtime.subscribe();
+        assert_eq!(fresh.sequence, baseline.sequence);
+    }
+
+    #[tokio::test]
+    async fn service_publication_does_not_touch_device_snapshots() {
+        let cache = crate::poller::snapshot_cache::SnapshotCache::new();
+        let realtime = ServiceRealtime::new();
+
+        realtime.publish(ServiceRealtimeSnapshot::empty());
+        assert!(cache.read_legacy().await.is_none());
+        assert!(matches!(
+            cache.recover("dev-a").await,
+            crate::poller::snapshot_cache::DeviceRecovery::Unknown
+        ));
+
+        let (_, mut service_receiver) = realtime.subscribe();
+        assert!(
+            cache
+                .publish(
+                    "dev-a",
+                    0,
+                    device_snapshot(),
+                    true,
+                    Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
+                )
+                .await
+        );
+        assert!(
+            service_receiver.try_recv().is_err(),
+            "a device publication never enters the service stream"
+        );
+        assert_eq!(realtime.baseline().sequence, 1);
+        assert!(cache.read_legacy().await.is_some());
     }
 }
