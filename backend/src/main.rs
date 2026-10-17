@@ -98,9 +98,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create broadcast channel for WebSocket fan-out
     let (broadcast_tx, _) = broadcast::channel::<Arc<ws::protocol::ServerMessage>>(128);
 
-    // Shared snapshot cache — poll engine writes, new WS clients read
-    let snapshot_cache: Arc<tokio::sync::RwLock<Option<Arc<ws::protocol::DashboardSnapshot>>>> =
-        Arc::new(tokio::sync::RwLock::new(None));
+    // Shared per-device snapshot cache — poll engine writes, new WS clients read
+    let snapshot_cache = poller::snapshot_cache::SnapshotCache::new();
 
     // Start one worker for the durable singleton owner. A fresh installation
     // with no managed device still starts the global service tasks.

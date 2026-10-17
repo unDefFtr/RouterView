@@ -11,13 +11,14 @@ use super::services::{
     default_probe_runner, MaintenanceService, MaintenanceServiceHandle, ProbeRunner, ProbeService,
     ProbeServiceHandle, MAINTENANCE_INTERVAL,
 };
+use super::snapshot_cache::SnapshotCache;
 use super::worker::{
     BackendConnector, DeviceWorker, PollReadiness, PollReadinessState, WorkerCommand,
 };
 use crate::backends::RouterConnectionConfig;
 use crate::config_store::MergedConfig;
 use crate::db::{ManagedRouterBinding, TrafficDb};
-use crate::ws::protocol::{DashboardSnapshot, ServerMessage};
+use crate::ws::protocol::ServerMessage;
 
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -131,7 +132,7 @@ impl ServiceHandles {
 struct CoordinatorInner {
     config: Arc<RwLock<MergedConfig>>,
     broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
-    snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+    snapshot_cache: Arc<SnapshotCache>,
     traffic_db: Arc<TrafficDb>,
     probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
     probe_state: ProbeServiceHandle,
@@ -441,7 +442,7 @@ impl DeviceCoordinator {
     pub(crate) fn new(
         config: Arc<RwLock<MergedConfig>>,
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
-        snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+        snapshot_cache: Arc<SnapshotCache>,
         traffic_db: Arc<TrafficDb>,
         probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
         options: CoordinatorOptions,
@@ -461,7 +462,7 @@ impl DeviceCoordinator {
     pub(crate) fn new_with_connector(
         config: Arc<RwLock<MergedConfig>>,
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
-        snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+        snapshot_cache: Arc<SnapshotCache>,
         traffic_db: Arc<TrafficDb>,
         probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
         connector: BackendConnector,
@@ -844,7 +845,7 @@ mod tests {
     ) -> Harness {
         let config = Arc::new(RwLock::new(test_config()));
         let (broadcast_tx, _) = broadcast::channel(32);
-        let snapshot_cache = Arc::new(RwLock::new(None));
+        let snapshot_cache = SnapshotCache::new();
         let probe_targets = Arc::new(RwLock::new(Vec::new()));
         let coordinator = DeviceCoordinator::new_with_connector(
             config,

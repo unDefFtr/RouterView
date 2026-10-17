@@ -364,7 +364,7 @@ pub async fn update_config(
         })?;
     next.revision = revision;
     if delete_password {
-        *state.last_snapshot.write().await = None;
+        state.last_snapshot.clear_device(&device_id).await;
     }
     let runtime_spec = match state.traffic_db.singleton_runtime_binding(false)? {
         Some(binding) => {

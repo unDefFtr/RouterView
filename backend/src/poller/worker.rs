@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Timelike};
 use futures_util::FutureExt;
 use serde::Serialize;
-use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use super::coordinator::DeviceRuntimeSpec;
 use super::services::ProbeServiceHandle;
+use super::snapshot_cache::SnapshotCache;
 use crate::backends::{
     InterfaceEntry, RouterBackend, RouterConnectionConfig, RouterData, RouterType,
 };
@@ -126,7 +127,7 @@ pub(crate) struct DeviceWorker {
     connector: BackendConnector,
     traffic_db: Arc<TrafficDb>,
     broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
-    snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+    snapshot_cache: Arc<SnapshotCache>,
     probe_state: ProbeServiceHandle,
     client: Option<Box<dyn RouterBackend>>,
     /// Previous poll's interface byte counters, keyed by interface name.
@@ -164,7 +165,7 @@ impl DeviceWorker {
         connector: BackendConnector,
         traffic_db: Arc<TrafficDb>,
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
-        snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+        snapshot_cache: Arc<SnapshotCache>,
         probe_state: ProbeServiceHandle,
         readiness_tx: watch::Sender<PollReadiness>,
         command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
@@ -405,17 +406,21 @@ impl DeviceWorker {
                     }
                 }
 
-                // Apply the authoritative overrides under the same publication
-                // lock used by override mutations, so an older poll cannot undo them.
-                let cache = self.snapshot_cache.clone();
-                let mut cached_snapshot = cache.write().await;
+                // Apply the authoritative overrides before caching, so an older poll
+                // cannot undo a committed override. The per-device entry is replaced
+                // only for this device and only for a newer durable generation.
                 crate::db::apply_device_overrides(
                     &mut snapshot.wifi,
                     &self.traffic_db,
                     self.spec.binding.router_id,
                 );
-                *cached_snapshot = Some(Arc::new(snapshot.clone()));
-                drop(cached_snapshot);
+                self.snapshot_cache
+                    .publish(
+                        &self.spec.device_id,
+                        self.spec.binding.runtime_generation,
+                        Arc::new(snapshot.clone()),
+                    )
+                    .await;
 
                 if self.first_poll {
                     info!(

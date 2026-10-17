@@ -2,6 +2,7 @@ use crate::auth::AuthSecurity;
 use crate::config_store::MergedConfig;
 use crate::db::TrafficDb;
 use crate::oidc::OidcManager;
+use crate::poller::snapshot_cache::SnapshotCache;
 use crate::poller::CoordinatorControl;
 use crate::secrets::SecretCipher;
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch, RwLock, Semaphore};
 
 use crate::ws::limits::WsConnectionLimiter;
-use crate::ws::protocol::{DashboardSnapshot, ServerMessage};
+use crate::ws::protocol::ServerMessage;
 use crate::ws::tracker::WsSessionTracker;
 
 /// Shared application state accessible by all handlers.
@@ -22,8 +23,9 @@ pub struct AppState {
     pub ws_connections: Arc<WsConnectionLimiter>,
     /// Tracks upgraded WebSocket tasks so process shutdown can await them.
     pub ws_sessions: Arc<WsSessionTracker>,
-    /// Latest dashboard snapshot, updated on every successful poll.
-    pub last_snapshot: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+    /// Latest published snapshot per managed device, updated on every
+    /// successful poll and cleared when that device is deleted.
+    pub last_snapshot: Arc<SnapshotCache>,
     /// SQLite traffic history database.
     pub traffic_db: Arc<TrafficDb>,
     /// Shared probe target list — hot-reloaded on API changes, read by the probe service.

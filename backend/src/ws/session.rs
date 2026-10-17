@@ -1,9 +1,10 @@
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use std::{future::Future, sync::Arc, time::Duration};
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
+use crate::poller::snapshot_cache::SnapshotCache;
 use crate::state::AppState;
 use crate::ws::protocol::{DashboardSnapshot, ServerMessage};
 use crate::{auth, auth::SessionContext};
@@ -224,7 +225,7 @@ pub async fn run_session(socket: WebSocket, state: Arc<AppState>, auth_session: 
 }
 
 async fn read_snapshot_or_shutdown(
-    snapshots: &RwLock<Option<Arc<DashboardSnapshot>>>,
+    snapshots: &SnapshotCache,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> SnapshotRead {
     if *shutdown_rx.borrow() {
@@ -234,7 +235,7 @@ async fn read_snapshot_or_shutdown(
     tokio::select! {
         biased;
         _ = wait_for_session_shutdown(shutdown_rx) => SnapshotRead::Shutdown,
-        snapshot = snapshots.read() => SnapshotRead::Ready(snapshot.clone()),
+        snapshot = snapshots.read() => SnapshotRead::Ready(snapshot),
     }
 }
 
@@ -374,8 +375,8 @@ mod tests {
 
     #[tokio::test]
     async fn initial_snapshot_lock_wait_is_cancelled_by_shutdown() {
-        let snapshots = Arc::new(RwLock::new(None));
-        let write_guard = snapshots.write().await;
+        let snapshots = SnapshotCache::new();
+        let write_guard = snapshots.write_guard().await;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let waiter = tokio::spawn({
             let snapshots = snapshots.clone();

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppError};
 use crate::state::AppState;
-use crate::ws::protocol::{DashboardSnapshot, ServerMessage};
+use crate::ws::protocol::ServerMessage;
 
 /// Request body for PUT /api/devices/:mac
 #[derive(Deserialize)]
@@ -62,31 +62,28 @@ pub async fn update_override(
         .traffic_db
         .singleton_managed_device_id()?
         .ok_or_else(|| AppError::Conflict("No managed router is selected".into()))?;
-    // Serialize committed override mutations with snapshot application/publication.
-    let mut cache = state.last_snapshot.write().await;
+    let device_id = state.traffic_db.managed_device_id(router_id)?;
+    // Serialize committed override mutations with this device's snapshot
+    // application and publication.
     state.traffic_db.upsert_device_override(
         router_id,
         &mac,
         body.custom_name.as_deref(),
         body.custom_type.as_deref(),
     )?;
-
-    let updated_snapshot = {
-        match &*cache {
-            Some(snapshot_arc) => {
-                let mut snapshot: DashboardSnapshot = (**snapshot_arc).clone();
-                db::apply_device_overrides(&mut snapshot.wifi, &state.traffic_db, router_id);
-                Some(Arc::new(snapshot))
-            }
-            None => None,
+    let updated = state
+        .last_snapshot
+        .update_device(&device_id, |snapshot| {
+            db::apply_device_overrides(&mut snapshot.wifi, &state.traffic_db, router_id);
+        })
+        .await;
+    if updated {
+        if let Some(snapshot) = state.last_snapshot.read().await {
+            let msg = Arc::new(ServerMessage::Snapshot {
+                data: (*snapshot).clone(),
+            });
+            let _ = state.broadcast_tx.send(msg);
         }
-    };
-    if let Some(new_snapshot_arc) = updated_snapshot {
-        *cache = Some(new_snapshot_arc.clone());
-        let msg = Arc::new(ServerMessage::Snapshot {
-            data: (*new_snapshot_arc).clone(),
-        });
-        let _ = state.broadcast_tx.send(msg);
     }
 
     Ok(Json(
