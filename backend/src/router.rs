@@ -1461,4 +1461,766 @@ mod tests {
             .unwrap();
         assert_eq!(generation, 2);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_traffic_interface(
+        server: &TestSetupServer,
+        device_id: &str,
+        interface_key: &str,
+        name: &str,
+        kind: &str,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+        download_bytes: i64,
+        upload_bytes: i64,
+    ) -> (i64, i64) {
+        let conn = server.state.traffic_db.test_connection();
+        let router_id: i64 = conn
+            .query_row(
+                "SELECT id FROM routers WHERE internal_uuid=?1",
+                [device_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO router_interfaces(router_id, interface_key, name, kind, hardware_id,
+                 first_seen_at_ms, last_seen_at_ms)
+             VALUES(?1,?2,?3,?4,NULL,?5,?6)",
+            rusqlite::params![
+                router_id,
+                interface_key,
+                name,
+                kind,
+                started_at_ms,
+                ended_at_ms
+            ],
+        )
+        .unwrap();
+        let interface_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO traffic_samples(router_id, interface_id, started_at_ms, ended_at_ms,
+                 duration_ms, download_bytes, upload_bytes, download_bps, upload_bps, quality,
+                 source, created_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,'exact','fixture',?4)",
+            rusqlite::params![
+                router_id,
+                interface_id,
+                started_at_ms,
+                ended_at_ms,
+                ended_at_ms - started_at_ms,
+                download_bytes,
+                upload_bytes
+            ],
+        )
+        .unwrap();
+        (router_id, interface_id)
+    }
+
+    async fn put_override(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = mutation(client, server, session, reqwest::Method::PUT, path)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        (status, body)
+    }
+
+    fn test_snapshot() -> Arc<crate::ws::protocol::DashboardSnapshot> {
+        let value = json!({
+            "system": {
+                "model": "", "version": "", "uptime": "", "uptime_seconds": 0,
+                "cpu_load": 0.0, "free_memory": 0, "total_memory": 0, "total_hdd": 0,
+                "free_hdd": 0, "architecture": "", "board_name": ""
+            },
+            "gateway": {
+                "wan_interface": "", "wan_ip": "", "gateway_ip": "", "wan_online": false,
+                "ip_allocations": 0
+            },
+            "interfaces": {
+                "ethernet_count": 0, "wifi_count": 0, "connected_devices": 0,
+                "wifi_online": false
+            },
+            "isp": {
+                "name": "", "online": false, "monthly_usage_gb": 0.0,
+                "download_bps": 0.0, "upload_bps": 0.0
+            },
+            "traffic": { "points": [] },
+            "latency_probes": [],
+            "wifi": {
+                "interface_count": 0, "client_count": 0, "packet_loss_pct": 0.0,
+                "retransmit_pct": 0.0, "devices": []
+            },
+            "stability": { "online_rate": 0.0, "segments": [] },
+            "interface_statuses": [],
+            "timestamp": ""
+        });
+        Arc::new(serde_json::from_value(value).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn traffic_history_requires_and_isolates_explicit_router_scope() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let first = register(&client, &server, &admin, "192.0.2.80").await;
+        let second = register(&client, &server, &admin, "192.0.2.81").await;
+        let first_id = first["device_id"].as_str().unwrap().to_string();
+        let second_id = second["device_id"].as_str().unwrap().to_string();
+
+        let (first_router_id, first_interface_id) = seed_traffic_interface(
+            &server,
+            &first_id,
+            "ether1",
+            "WAN",
+            "wan",
+            0,
+            5_000,
+            9_007_199_254_740_993,
+            4,
+        );
+        let (second_router_id, second_interface_id) = seed_traffic_interface(
+            &server, &second_id, "ether1", "WAN", "wan", 0, 5_000, 7_000, 2_500,
+        );
+        // The poller always materializes one typed aggregate per device.
+        seed_traffic_interface(
+            &server,
+            &first_id,
+            "__aggregate__",
+            "Aggregate",
+            "aggregate",
+            0,
+            5_000,
+            9_007_199_254_740_993,
+            4,
+        );
+        seed_traffic_interface(
+            &server,
+            &second_id,
+            "__aggregate__",
+            "Aggregate",
+            "aggregate",
+            0,
+            5_000,
+            7_000,
+            2_500,
+        );
+
+        let (status, body) =
+            get_json(&client, &server, &admin, "/api/traffic?start=0&end=5000").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_query");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            "/api/traffic?start=0&end=5000&router_id=",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_query");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            "/api/traffic?start=0&end=5000&router_id=missing",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "traffic_history_not_found");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={first_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["router"]["id"], first_id);
+        assert_eq!(body["router"]["lifecycle"], "managed");
+        assert!(body["router"]["deleted_at_ms"].is_null());
+        assert_eq!(body["interface"]["id"], "__aggregate__");
+        assert_eq!(body["totals"]["exact_download_bytes"], "9007199254740993");
+        assert_eq!(body["totals"]["exact_upload_bytes"], "4");
+        assert_eq!(
+            body["points"][0]["started_at_ms"],
+            json!(0),
+            "identical fixture timestamps must not leak across routers"
+        );
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={second_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["router"]["id"], second_id);
+        assert_eq!(body["totals"]["exact_download_bytes"], "7000");
+        assert_eq!(body["totals"]["exact_upload_bytes"], "2500");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={first_id}&interface_id=ether1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["interface"]["id"], "ether1");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={first_id}&wan_name=WAN"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["interface"]["id"], "ether1");
+        assert_eq!(body["totals"]["exact_download_bytes"], "9007199254740993");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=5000&end=5000&router_id={first_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={first_id}&max_points=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        seed_traffic_interface(&server, &first_id, "*2", "WAN", "wan", 0, 5_000, 1, 1);
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={first_id}&wan_name=WAN"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "traffic_interface_ambiguous");
+
+        // The unique selectors still work through their stable identities.
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={first_id}&interface_id=*2"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        assert_ne!(first_router_id, second_router_id);
+        assert_ne!(first_interface_id, second_interface_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn traffic_directory_exposes_lifecycle_and_no_default() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let managed = register(&client, &server, &admin, "192.0.2.82").await;
+        let deleted = register(&client, &server, &admin, "192.0.2.83").await;
+        let history_only = register(&client, &server, &admin, "192.0.2.84").await;
+        let managed_id = managed["device_id"].as_str().unwrap().to_string();
+        let deleted_id = deleted["device_id"].as_str().unwrap().to_string();
+        let history_only_id = history_only["device_id"].as_str().unwrap().to_string();
+
+        for (device_id, key) in [
+            (&managed_id, "eth-managed"),
+            (&deleted_id, "eth-deleted"),
+            (&history_only_id, "eth-history"),
+        ] {
+            seed_traffic_interface(&server, device_id, key, "WAN", "wan", 0, 5_000, 1_000, 500);
+            seed_traffic_interface(
+                &server,
+                device_id,
+                "__aggregate__",
+                "Aggregate",
+                "aggregate",
+                0,
+                5_000,
+                1_000,
+                500,
+            );
+        }
+        let deleted_at = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{deleted_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(deleted_at.status(), StatusCode::NO_CONTENT);
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "UPDATE routers SET management_state='history_only' WHERE internal_uuid=?1",
+                [&history_only_id],
+            )
+            .unwrap();
+
+        let (status, body) = get_json(&client, &server, &admin, "/api/traffic/routers").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["current_router_id"].is_null());
+        let routers = body["routers"].as_array().unwrap();
+        assert_eq!(routers.len(), 3);
+        let entry = |device_id: &str| {
+            routers
+                .iter()
+                .find(|router| router["router"]["id"] == json!(device_id))
+                .unwrap_or_else(|| panic!("missing directory entry for {device_id}"))
+        };
+        assert_eq!(entry(&managed_id)["router"]["lifecycle"], "managed");
+        assert!(entry(&managed_id)["router"]["deleted_at_ms"].is_null());
+        assert_eq!(entry(&deleted_id)["router"]["lifecycle"], "deleted");
+        assert!(entry(&deleted_id)["router"]["deleted_at_ms"].is_number());
+        assert_eq!(
+            entry(&history_only_id)["router"]["lifecycle"],
+            "history_only"
+        );
+        assert!(entry(&history_only_id)["router"]["deleted_at_ms"].is_null());
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={deleted_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["router"]["lifecycle"], "deleted");
+        assert_eq!(body["totals"]["exact_download_bytes"], "1000");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/traffic?start=0&end=5000&router_id={history_only_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["router"]["lifecycle"], "history_only");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_overrides_require_scope_and_isolate_same_mac() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let first = register(&client, &server, &admin, "192.0.2.85").await;
+        let second = register(&client, &server, &admin, "192.0.2.86").await;
+        let first_id = first["device_id"].as_str().unwrap().to_string();
+        let second_id = second["device_id"].as_str().unwrap().to_string();
+
+        let (status, body) = get_json(&client, &server, &admin, "/api/devices").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_query");
+
+        let (status, body) = get_json(&client, &server, &admin, "/api/devices?device_id=").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_query");
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/AA:BB:CC:DD:EE:FF?device_id={first_id}"),
+            json!({"custom_name": "Office", "custom_type": "phone"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["mac"], "aa:bb:cc:dd:ee:ff");
+        assert_eq!(body[0]["custom_name"], "Office");
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={second_id}"),
+            json!({"custom_name": "Lab", "custom_type": "laptop"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["custom_name"], "Lab");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices?device_id={first_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["custom_name"], "Office");
+        assert_eq!(body[0]["custom_type"], "phone");
+        assert_eq!(body[0]["mac"], "aa:bb:cc:dd:ee:ff");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices?device_id={second_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["custom_name"], "Lab");
+        assert_eq!(body[0]["custom_type"], "laptop");
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={first_id}"),
+            json!({"custom_name": null, "custom_type": null}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.as_array().unwrap().is_empty());
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices?device_id={first_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.as_array().unwrap().is_empty());
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices?device_id={second_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["custom_name"], "Lab");
+
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            "/api/devices?device_id=unknown-device",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            "/api/devices/aa:bb:cc:dd:ee:ff?device_id=unknown-device",
+            json!({"custom_name": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let deleted = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{second_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices?device_id={second_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{body}");
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={second_id}"),
+            json!({"custom_name": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{body}");
+
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "INSERT INTO routers(internal_uuid,fallback_target,identity_source,
+                     first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation)
+                 VALUES('device-history','192.0.2.87','fallback',1,1,'history_only',0)",
+                [],
+            )
+            .unwrap();
+        let (status, body) = get_json(
+            &client,
+            &server,
+            &admin,
+            "/api/devices?device_id=device-history",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "not_managed");
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            "/api/devices/aa:bb:cc:dd:ee:ff?device_id=device-history",
+            json!({"custom_name": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "not_managed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_routes_enforce_authentication_origin_csrf_and_roles() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+
+        let anonymous = client
+            .get(format!(
+                "{}/api/devices?device_id=whatever",
+                server.base_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.88").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        let scope = format!("/api/devices?device_id={device_id}");
+        let target = format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={device_id}");
+
+        let viewer = viewer_session(&client, &server, &admin).await;
+        let (status, body) = get_json(&client, &server, &viewer, &scope).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let viewer_put = mutation(&client, &server, &viewer, reqwest::Method::PUT, &target)
+            .json(&json!({"custom_name": "viewer"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(viewer_put.status(), StatusCode::FORBIDDEN);
+
+        let missing_csrf = authed(&client, &server, &admin, reqwest::Method::PUT, &target)
+            .json(&json!({"custom_name": "no-csrf"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        let foreign_origin = client
+            .put(format!("{}{target}", server.base_url))
+            .header(header::COOKIE, &admin.cookie)
+            .header("x-csrf-token", &admin.csrf)
+            .header(header::ORIGIN, "https://evil.example")
+            .json(&json!({"custom_name": "evil"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+
+        let (_, body) = get_json(&client, &server, &admin, &scope).await;
+        assert!(body.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_override_racing_deletion_is_rejected() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.89").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+
+        let gate = Arc::new(ReconcileGate::default());
+        let hook_gate = gate.clone();
+        server
+            .state
+            .traffic_db
+            .hooks
+            .set_before_override_apply(Some(Arc::new(move || hook_gate.signal_and_wait())));
+
+        let request = tokio::spawn({
+            let client = client.clone();
+            let server_base = server.base_url.clone();
+            let cookie = admin.cookie.clone();
+            let csrf = admin.csrf.clone();
+            let target =
+                format!("{server_base}/api/devices/aa:bb:cc:dd:ee:ff?device_id={device_id}");
+            async move {
+                client
+                    .put(target)
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, PUBLIC_ORIGIN)
+                    .header("x-csrf-token", csrf)
+                    .json(&json!({"custom_name": "racing"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+
+        let reached = tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !gate.reached() {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                true
+            }
+        })
+        .await
+        .unwrap();
+        if !reached {
+            gate.open();
+            panic!("the override request never reached the apply hook");
+        }
+
+        let outcome = server
+            .state
+            .traffic_db
+            .tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::db::TombstoneOutcome::Tombstoned { .. }
+        ));
+        gate.open();
+
+        assert_eq!(request.await.unwrap(), StatusCode::GONE);
+        let rows: i64 = server
+            .state
+            .traffic_db
+            .test_connection()
+            .query_row("SELECT COUNT(*) FROM device_overrides", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_override_broadcasts_only_for_the_legacy_publisher() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)",
+                [],
+            )
+            .unwrap();
+        let admin = setup_admin(&client, &server, &token).await;
+        let legacy = register(&client, &server, &admin, "192.0.2.90").await;
+        let other = register(&client, &server, &admin, "192.0.2.91").await;
+        let legacy_id = legacy["device_id"].as_str().unwrap().to_string();
+        let other_id = other["device_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .legacy_device_id()
+                .unwrap()
+                .as_deref(),
+            Some(legacy_id.as_str())
+        );
+
+        // Both devices have cached snapshots, so the publication decision is the
+        // legacy designation alone rather than a cache miss.
+        server
+            .state
+            .last_snapshot
+            .publish(&legacy_id, 0, test_snapshot(), true)
+            .await;
+        server
+            .state
+            .last_snapshot
+            .publish(&other_id, 0, test_snapshot(), false)
+            .await;
+
+        let mut rx = server.state.broadcast_tx.subscribe();
+        while rx.try_recv().is_ok() {}
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={other_id}"),
+            json!({"custom_name": "Other"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut snapshots = 0;
+        while let Ok(message) = rx.try_recv() {
+            if matches!(message.as_ref(), ServerMessage::Snapshot { .. }) {
+                snapshots += 1;
+            }
+        }
+        assert_eq!(
+            snapshots, 0,
+            "a non-legacy device must not publish through the legacy stream"
+        );
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={legacy_id}"),
+            json!({"custom_name": "Legacy"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut snapshots = 0;
+        while let Ok(message) = rx.try_recv() {
+            if matches!(message.as_ref(), ServerMessage::Snapshot { .. }) {
+                snapshots += 1;
+            }
+        }
+        assert_eq!(snapshots, 1);
+    }
 }

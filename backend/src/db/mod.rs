@@ -119,6 +119,7 @@ pub(crate) struct TestHooks {
     pub(crate) before_sample_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) before_sample_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) before_runtime_reconcile: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) before_override_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(test)]
@@ -154,6 +155,17 @@ impl TestHooks {
 
     pub(crate) fn run_before_runtime_reconcile(&self) {
         run_hook(&self.before_runtime_reconcile);
+    }
+
+    pub(crate) fn set_before_override_apply(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_override_apply
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn run_before_override_apply(&self) {
+        run_hook(&self.before_override_apply);
     }
 }
 
