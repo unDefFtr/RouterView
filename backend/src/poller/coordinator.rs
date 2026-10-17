@@ -961,6 +961,15 @@ impl CoordinatorControl {
     }
 
     #[cfg(test)]
+    pub(crate) fn device_slot_count(&self) -> usize {
+        self.inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn tracked_jobs(&self, device_id: &str) -> usize {
         let slots = self
             .inner

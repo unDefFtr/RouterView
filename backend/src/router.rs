@@ -2544,6 +2544,88 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_rejected_subscriptions_do_not_allocate_coordinator_slots() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let deleted = register(&client, &server, &admin, "192.0.2.103").await;
+        let deleted_id = deleted["device_id"].as_str().unwrap().to_string();
+        let response = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{deleted_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let history_only = server
+            .state
+            .traffic_db
+            .create_test_router(None, "192.0.2.104", 1_000)
+            .unwrap();
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "UPDATE routers SET management_state='history_only' WHERE id=?1",
+                [history_only.id],
+            )
+            .unwrap();
+
+        let slots_before = server.state.device_coordinator.device_slot_count();
+        let mut socket = v2_connect(&server, &admin).await;
+
+        for index in 0..100 {
+            send_json(
+                &mut socket,
+                json!({
+                    "type": "subscribe",
+                    "device_id": uuid::Uuid::new_v4().to_string(),
+                    "subscription_id": format!("unknown-{index}")
+                }),
+            )
+            .await;
+            let frame = next_json(&mut socket).await;
+            assert_eq!(frame["code"], "unknown_device");
+            assert_eq!(frame["status"], 404);
+        }
+
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe", "device_id": deleted_id, "subscription_id": "deleted-1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["code"], "device_deleted");
+        assert_eq!(frame["status"], 410);
+
+        send_json(
+            &mut socket,
+            json!({
+                "type": "subscribe",
+                "device_id": history_only.internal_uuid,
+                "subscription_id": "history-1"
+            }),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["code"], "not_managed");
+        assert_eq!(frame["status"], 409);
+
+        assert_eq!(
+            server.state.device_coordinator.device_slot_count(),
+            slots_before,
+            "rejected subscriptions must not retain coordinator lifecycle slots"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v2_subscribe_replace_and_reconnect_require_fresh_tokens() {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let (server, token) = start_setup_server_with_connector(offline_connector()).await;

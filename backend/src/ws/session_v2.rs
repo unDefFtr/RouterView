@@ -419,8 +419,9 @@ fn error_json(
     .unwrap_or_default()
 }
 
-/// Resolve lifecycle admission under the caller's apply gate. The lifecycle
-/// distinction matches the REST API: unknown, deleted, and not managed differ.
+/// Resolve lifecycle admission. The caller must recheck under the device
+/// apply gate before installing a subscription. The lifecycle distinction
+/// matches the REST API: unknown, deleted, and not managed differ.
 fn admit_device(
     state: &AppState,
     device_id: &str,
@@ -511,7 +512,24 @@ async fn subscribe_device(
         );
     }
 
-    // Resolve admission under the same apply gate the deletion path takes, so a
+    // Reject an unusable identity before touching the coordinator: acquiring the
+    // per-device apply gate allocates a lifecycle slot, and a rejected
+    // subscription must never leave one behind.
+    if let Err((code, status)) = admit_device(state, requested_device_id) {
+        return (
+            None,
+            vec![error_json(
+                ErrorScope::Device,
+                Some(requested_device_id),
+                Some(token),
+                None,
+                code,
+                status,
+            )],
+        );
+    }
+
+    // Recheck admission under the same apply gate the deletion path takes, so a
     // delete can never commit between admission and receiver registration.
     let gate = match state
         .device_coordinator
