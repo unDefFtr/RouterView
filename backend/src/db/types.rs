@@ -31,6 +31,13 @@ pub enum DatabaseError {
     InvalidCommand(String),
     #[error("traffic query exceeds the {max_source_rows} source-row limit")]
     TrafficQueryTooLarge { max_source_rows: usize },
+    #[error(
+        "device fence rejected: router {router_id} is not managed at runtime generation {expected_generation}"
+    )]
+    FenceRejected {
+        router_id: i64,
+        expected_generation: i64,
+    },
     #[error("traffic query was cancelled")]
     TrafficQueryCancelled,
     #[error("traffic query exceeded its processing deadline")]

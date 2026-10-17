@@ -309,6 +309,25 @@ impl TrafficDb {
             .ok_or_else(|| DatabaseError::Verification("test router missing".into()))
     }
 
+    /// Recheck a captured binding immediately before a worker publishes a
+    /// result. Publication is only meaningful while the row is still managed at
+    /// the same runtime generation.
+    #[cfg_attr(not(test), allow(dead_code))] // RV-006 wires the publication recheck.
+    pub(crate) fn managed_binding_is_current(
+        &self,
+        binding: ManagedRouterBinding,
+    ) -> DatabaseResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        match require_managed_binding(&conn, binding) {
+            Ok(()) => Ok(true),
+            Err(DatabaseError::FenceRejected { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn resolve_router(
         &self,
         binding: ManagedRouterBinding,
@@ -331,17 +350,7 @@ impl TrafficDb {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let admitted: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM routers
-             WHERE id = ?1 AND management_state = 'managed' AND runtime_generation = ?2)",
-            params![binding.router_id, binding.runtime_generation],
-            |row| row.get(0),
-        )?;
-        if !admitted {
-            return Err(DatabaseError::InvalidCommand(
-                "router binding is unknown, inactive, or stale".into(),
-            ));
-        }
+        require_managed_binding(&tx, binding)?;
         let router = router_by_id(&tx, binding.router_id)?
             .ok_or_else(|| DatabaseError::Verification("bound router disappeared".into()))?;
         if let Some(identity) = hardware_identity {
@@ -388,7 +397,7 @@ impl TrafficDb {
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_router_interface(
         &self,
-        router_id: i64,
+        binding: ManagedRouterBinding,
         interface_key: &str,
         name: &str,
         kind: &str,
@@ -400,11 +409,14 @@ impl TrafficDb {
                 "interface key, name, and kind must not be empty".into(),
             ));
         }
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_managed_binding(&tx, binding)?;
+        let router_id = binding.router_id;
+        tx.execute(
             "INSERT INTO router_interfaces(
                  router_id, interface_key, name, kind, hardware_id,
                  first_seen_at_ms, last_seen_at_ms
@@ -423,19 +435,23 @@ impl TrafficDb {
                 observed_at_ms
             ],
         )?;
-        interface_by_key(&conn, router_id, interface_key)?.ok_or_else(|| {
+        let record = interface_by_key(&tx, router_id, interface_key)?.ok_or_else(|| {
             DatabaseError::Verification("upserted interface could not be reloaded".into())
-        })
+        })?;
+        tx.commit()?;
+        Ok(record)
     }
 
     pub fn commit_sample_and_checkpoint(
         &self,
+        binding: ManagedRouterBinding,
         sample: &TrafficSampleInput<'_>,
         checkpoint: &CounterCheckpointInput<'_>,
     ) -> DatabaseResult<bool> {
         validate_sample(sample)?;
         validate_checkpoint(checkpoint)?;
         if sample.router_id != checkpoint.router_id
+            || sample.router_id != binding.router_id
             || sample.interface_id != checkpoint.interface_id
             || sample.ended_at_ms != checkpoint.observed_at_ms
         {
@@ -449,6 +465,7 @@ impl TrafficDb {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_managed_binding(&tx, binding)?;
         let owns_interface: bool = tx.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM router_interfaces WHERE id = ?1 AND router_id = ?2
@@ -593,15 +610,23 @@ impl TrafficDb {
     /// a sampling discontinuity instead of deriving traffic across a process restart.
     pub fn initialize_checkpoint_if_absent(
         &self,
+        binding: ManagedRouterBinding,
         checkpoint: &CounterCheckpointInput<'_>,
     ) -> DatabaseResult<bool> {
         validate_checkpoint(checkpoint)?;
-        let conn = self
+        if checkpoint.router_id != binding.router_id {
+            return Err(DatabaseError::InvalidCommand(
+                "checkpoint does not belong to the bound router".into(),
+            ));
+        }
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        ensure_interface_owner(&conn, checkpoint.router_id, Some(checkpoint.interface_id))?;
-        let inserted = conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_managed_binding(&tx, binding)?;
+        ensure_interface_owner(&tx, checkpoint.router_id, Some(checkpoint.interface_id))?;
+        let inserted = tx.execute(
             "INSERT INTO counter_checkpoints(
                  router_id, interface_id, rx_counter, tx_counter, observed_at_ms, reboot_marker
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -615,11 +640,13 @@ impl TrafficDb {
                 checkpoint.reboot_marker,
             ],
         )?;
+        tx.commit()?;
         Ok(inserted == 1)
     }
 
     pub fn commit_gap_and_checkpoint(
         &self,
+        binding: ManagedRouterBinding,
         gap: &TrafficGapInput<'_>,
         checkpoint: &CounterCheckpointInput<'_>,
     ) -> DatabaseResult<bool> {
@@ -627,6 +654,7 @@ impl TrafficDb {
         validate_checkpoint(checkpoint)?;
         if gap.interface_id != Some(checkpoint.interface_id)
             || gap.router_id != checkpoint.router_id
+            || gap.router_id != binding.router_id
             || gap.ended_at_ms != checkpoint.observed_at_ms
         {
             return Err(DatabaseError::InvalidCommand(
@@ -638,6 +666,7 @@ impl TrafficDb {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_managed_binding(&tx, binding)?;
         ensure_interface_owner(&tx, gap.router_id, gap.interface_id)?;
 
         let existing_gap = gap_details_for_connection(&tx, gap)?;
@@ -1921,6 +1950,30 @@ fn validate_gap(gap: &TrafficGapInput<'_>) -> DatabaseResult<()> {
     Ok(())
 }
 
+/// Lifecycle fence shared by every managed observation write. A write may only
+/// land while its captured binding still names a live managed row at the same
+/// runtime generation; tombstones and generation advances invalidate it.
+fn require_managed_binding(
+    conn: &rusqlite::Connection,
+    binding: ManagedRouterBinding,
+) -> DatabaseResult<()> {
+    let current: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM routers
+         WHERE id = ?1 AND management_state = 'managed' AND deleted_at_ms IS NULL
+           AND runtime_generation = ?2)",
+        params![binding.router_id, binding.runtime_generation],
+        |row| row.get(0),
+    )?;
+    if current {
+        Ok(())
+    } else {
+        Err(DatabaseError::FenceRejected {
+            router_id: binding.router_id,
+            expected_generation: binding.runtime_generation,
+        })
+    }
+}
+
 fn ensure_interface_owner(
     conn: &rusqlite::Connection,
     router_id: i64,
@@ -2158,16 +2211,25 @@ mod tests {
         TrafficDb::open(&PathBuf::from(":memory:")).unwrap()
     }
 
+    fn binding(router_id: i64) -> ManagedRouterBinding {
+        ManagedRouterBinding {
+            router_id,
+            runtime_generation: 0,
+        }
+    }
+
     fn insert_sample(
         db: &TrafficDb,
-        router_id: i64,
+        binding: ManagedRouterBinding,
         interface_id: i64,
         started_at_ms: i64,
         quality: TrafficQuality,
     ) {
+        let router_id = binding.router_id;
         let ended_at_ms = started_at_ms + 5_000;
         assert!(db
             .commit_sample_and_checkpoint(
+                binding,
                 &TrafficSampleInput {
                     router_id,
                     interface_id,
@@ -2304,9 +2366,9 @@ mod tests {
             .create_test_router(None, "legacy://unidentified", 100)
             .unwrap();
         let interface = db
-            .upsert_router_interface(legacy.id, "ether1", "WAN", "wan", None, 100)
+            .upsert_router_interface(binding(legacy.id), "ether1", "WAN", "wan", None, 100)
             .unwrap();
-        insert_sample(&db, legacy.id, interface.id, 0, TrafficQuality::Exact);
+        insert_sample(&db, binding(legacy.id), interface.id, 0, TrafficQuality::Exact);
         db.conn
             .lock()
             .expect("database lock")
@@ -2365,9 +2427,9 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 0, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 0, TrafficQuality::Exact);
 
         let lookup = db
             .query_traffic_history_cancellable(
@@ -2411,9 +2473,9 @@ mod tests {
         let db = Arc::new(TrafficDb::open(&path).unwrap());
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 0, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 0, TrafficQuality::Exact);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2439,11 +2501,11 @@ mod tests {
         let writer_db = db.clone();
         let writer = std::thread::spawn(move || {
             writer_db
-                .upsert_router_interface(router.id, "ether1", "WAN updated", "wan", None, 10_000)
+                .upsert_router_interface(binding(router.id), "ether1", "WAN updated", "wan", None, 10_000)
                 .unwrap();
             insert_sample(
                 &writer_db,
-                router.id,
+                binding(router.id),
                 interface.id,
                 5_000,
                 TrafficQuality::Exact,
@@ -2480,7 +2542,7 @@ mod tests {
     fn seed_retention_history(db: &TrafficDb, ended_at_values: &[i64]) -> (i64, i64) {
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         let conn = db.conn.lock().unwrap();
         for &ended_at_ms in ended_at_values {
@@ -2549,12 +2611,12 @@ mod tests {
         assert_ne!(router.id, replacement.id);
 
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", Some("*1"), 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", Some("*1"), 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
         insert_sample(
             &db,
-            router.id,
+            binding(router.id),
             interface.id,
             15_000,
             TrafficQuality::Estimated,
@@ -2589,7 +2651,7 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         let sample = TrafficSampleInput {
             router_id: router.id,
@@ -2613,7 +2675,7 @@ mod tests {
             reboot_marker: Some("boot-a"),
         };
         assert!(db
-            .commit_sample_and_checkpoint(&sample, &checkpoint)
+            .commit_sample_and_checkpoint(binding(router.id), &sample, &checkpoint)
             .unwrap());
 
         assert_eq!(db.rollup_exact_samples(63_000, 60_000).unwrap(), 0);
@@ -2652,12 +2714,12 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         for index in 0..5 {
             insert_sample(
                 &db,
-                router.id,
+                binding(router.id),
                 interface.id,
                 index * 5_000,
                 TrafficQuality::Exact,
@@ -2700,25 +2762,25 @@ mod tests {
         let streams = [
             (
                 first_router.id,
-                db.upsert_router_interface(first_router.id, "ether1", "WAN 1", "wan", None, 1_000)
+                db.upsert_router_interface(binding(first_router.id), "ether1", "WAN 1", "wan", None, 1_000)
                     .unwrap()
                     .id,
             ),
             (
                 first_router.id,
-                db.upsert_router_interface(first_router.id, "ether2", "WAN 2", "wan", None, 1_000)
+                db.upsert_router_interface(binding(first_router.id), "ether2", "WAN 2", "wan", None, 1_000)
                     .unwrap()
                     .id,
             ),
             (
                 second_router.id,
-                db.upsert_router_interface(second_router.id, "ether1", "WAN 1", "wan", None, 1_000)
+                db.upsert_router_interface(binding(second_router.id), "ether1", "WAN 1", "wan", None, 1_000)
                     .unwrap()
                     .id,
             ),
             (
                 second_router.id,
-                db.upsert_router_interface(second_router.id, "ether2", "WAN 2", "wan", None, 1_000)
+                db.upsert_router_interface(binding(second_router.id), "ether2", "WAN 2", "wan", None, 1_000)
                     .unwrap()
                     .id,
             ),
@@ -2727,7 +2789,7 @@ mod tests {
             for (router_id, interface_id) in streams {
                 insert_sample(
                     &db,
-                    router_id,
+                    binding(router_id),
                     interface_id,
                     started_at_ms,
                     TrafficQuality::Exact,
@@ -2786,13 +2848,14 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         for (started_at_ms, ended_at_ms, counter) in
             [(20_000, 40_000, "4000"), (30_000, 50_000, "8000")]
         {
             assert!(db
                 .commit_sample_and_checkpoint(
+                    binding(router.id),
                     &TrafficSampleInput {
                         router_id: router.id,
                         interface_id: interface.id,
@@ -2861,7 +2924,7 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         let bytes_per_sample = i64::MAX / 2 + 1;
         for index in 0..2 {
@@ -2870,6 +2933,7 @@ mod tests {
             let counter = (index + 1).to_string();
             assert!(db
                 .commit_sample_and_checkpoint(
+                    binding(router.id),
                     &TrafficSampleInput {
                         router_id: router.id,
                         interface_id: interface.id,
@@ -2920,10 +2984,11 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         assert!(db
             .commit_sample_and_checkpoint(
+                binding(router.id),
                 &TrafficSampleInput {
                     router_id: router.id,
                     interface_id: interface.id,
@@ -3149,9 +3214,9 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
 
         let result = db
             .query_traffic_v4(&TrafficQuery {
@@ -3179,7 +3244,7 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         let sample = TrafficSampleInput {
             router_id: router.id,
@@ -3202,7 +3267,7 @@ mod tests {
             observed_at_ms: 15_000,
             reboot_marker: Some("boot-a"),
         };
-        db.commit_sample_and_checkpoint(&sample, &checkpoint)
+        db.commit_sample_and_checkpoint(binding(router.id), &sample, &checkpoint)
             .unwrap();
 
         let query = |max_points| {
@@ -3230,12 +3295,12 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         for started_at_ms in [0, 5_000, 10_000, 15_000] {
             insert_sample(
                 &db,
-                router.id,
+                binding(router.id),
                 interface.id,
                 started_at_ms,
                 TrafficQuality::Exact,
@@ -3277,7 +3342,7 @@ mod tests {
         let db = Arc::new(database());
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         let query = TrafficQuery {
             router_id: router.id,
@@ -3376,7 +3441,7 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
         let sample = TrafficSampleInput {
             router_id: router.id,
@@ -3401,17 +3466,17 @@ mod tests {
         };
 
         assert!(db
-            .commit_sample_and_checkpoint(&sample, &checkpoint)
+            .commit_sample_and_checkpoint(binding(router.id), &sample, &checkpoint)
             .unwrap());
         assert!(!db
-            .commit_sample_and_checkpoint(&sample, &checkpoint)
+            .commit_sample_and_checkpoint(binding(router.id), &sample, &checkpoint)
             .unwrap());
         let conflicting = CounterCheckpointInput {
             rx_counter: "11001",
             ..checkpoint
         };
         assert!(db
-            .commit_sample_and_checkpoint(&sample, &conflicting)
+            .commit_sample_and_checkpoint(binding(router.id), &sample, &conflicting)
             .is_err());
         assert_eq!(
             db.counter_checkpoint(router.id, interface.id)
@@ -3427,9 +3492,9 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
         let gap = TrafficGapInput {
             router_id: router.id,
             interface_id: Some(interface.id),
@@ -3447,8 +3512,8 @@ mod tests {
             reboot_marker: Some("boot-a"),
         };
 
-        assert!(db.commit_gap_and_checkpoint(&gap, &checkpoint).unwrap());
-        assert!(!db.commit_gap_and_checkpoint(&gap, &checkpoint).unwrap());
+        assert!(db.commit_gap_and_checkpoint(binding(router.id), &gap, &checkpoint).unwrap());
+        assert!(!db.commit_gap_and_checkpoint(binding(router.id), &gap, &checkpoint).unwrap());
         assert_eq!(
             db.conn
                 .lock()
@@ -3465,9 +3530,9 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
         db.conn
             .lock()
             .unwrap()
@@ -3498,9 +3563,9 @@ mod tests {
         let db = database();
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
-            .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, router.id, interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
         db.conn
             .lock()
             .unwrap()
@@ -3530,14 +3595,14 @@ mod tests {
             .create_test_router(Some("serial-b"), "192.0.2.2", 200)
             .unwrap();
         let first_wan = db
-            .upsert_router_interface(first.id, "wan-a", "pppoe-a", "wan", None, 100)
+            .upsert_router_interface(binding(first.id), "wan-a", "pppoe-a", "wan", None, 100)
             .unwrap();
         let second_wan = db
-            .upsert_router_interface(second.id, "wan-b", "pppoe-b", "wan", None, 200)
+            .upsert_router_interface(binding(second.id), "wan-b", "pppoe-b", "wan", None, 200)
             .unwrap();
         let first_aggregate = db
             .upsert_router_interface(
-                first.id,
+                binding(first.id),
                 "__aggregate__",
                 "Aggregate",
                 "aggregate",
@@ -3547,7 +3612,7 @@ mod tests {
             .unwrap();
         let second_aggregate = db
             .upsert_router_interface(
-                second.id,
+                binding(second.id),
                 "__aggregate__",
                 "Aggregate",
                 "aggregate",
@@ -3555,10 +3620,10 @@ mod tests {
                 200,
             )
             .unwrap();
-        insert_sample(&db, first.id, first_aggregate.id, 0, TrafficQuality::Exact);
+        insert_sample(&db, binding(first.id), first_aggregate.id, 0, TrafficQuality::Exact);
         insert_sample(
             &db,
-            second.id,
+            binding(second.id),
             second_aggregate.id,
             0,
             TrafficQuality::Exact,
@@ -3634,7 +3699,7 @@ mod tests {
         let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let aggregate = db
             .upsert_router_interface(
-                router.id,
+                binding(router.id),
                 "__aggregate__",
                 "Aggregate",
                 "aggregate",
@@ -3643,12 +3708,12 @@ mod tests {
             )
             .unwrap();
         let stale_wan = db
-            .upsert_router_interface(router.id, "*1", "WAN", "wan", None, 1_000)
+            .upsert_router_interface(binding(router.id), "*1", "WAN", "wan", None, 1_000)
             .unwrap();
         let current_wan = db
-            .upsert_router_interface(router.id, "*2", "WAN", "wan", None, 2_000)
+            .upsert_router_interface(binding(router.id), "*2", "WAN", "wan", None, 2_000)
             .unwrap();
-        db.upsert_router_interface(router.id, "*3", "Backup", "wan", None, 2_000)
+        db.upsert_router_interface(binding(router.id), "*3", "Backup", "wan", None, 2_000)
             .unwrap();
 
         assert_eq!(
@@ -3677,5 +3742,198 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Backup", "WAN", "WAN"]
         );
+    }
+
+    fn write_counts(db: &TrafficDb) -> (i64, i64, i64, i64) {
+        let conn = db.conn.lock().expect("database lock");
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        (
+            count("router_interfaces"),
+            count("traffic_samples"),
+            count("traffic_gaps"),
+            count("counter_checkpoints"),
+        )
+    }
+
+    fn advance_generation(db: &TrafficDb, router_id: i64) -> i64 {
+        let conn = db.conn.lock().expect("database lock");
+        conn.execute(
+            "UPDATE routers SET runtime_generation = runtime_generation + 1 WHERE id = ?1",
+            [router_id],
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT runtime_generation FROM routers WHERE id = ?1",
+            [router_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_observation_write_requires_the_durable_managed_generation() {
+        let db = database();
+        let router = db
+            .create_test_router(Some("serial-a"), "192.0.2.1", 1_000)
+            .unwrap();
+        let stale = binding(router.id);
+        let interface = db
+            .upsert_router_interface(stale, "ether1", "WAN", "wan", None, 1_000)
+            .unwrap();
+        insert_sample(&db, stale, interface.id, 0, TrafficQuality::Exact);
+
+        let next = advance_generation(&db, router.id);
+        assert_eq!(next, 1);
+        let current = ManagedRouterBinding {
+            router_id: router.id,
+            runtime_generation: next,
+        };
+        assert!(db.managed_binding_is_current(current).unwrap());
+        assert!(!db.managed_binding_is_current(stale).unwrap());
+        let before = write_counts(&db);
+
+        let sample = TrafficSampleInput {
+            router_id: router.id,
+            interface_id: interface.id,
+            started_at_ms: 5_000,
+            ended_at_ms: 10_000,
+            duration_ms: 5_000,
+            download_bytes: 1_000,
+            upload_bytes: 500,
+            download_bps: 1_600.0,
+            upload_bps: 800.0,
+            quality: TrafficQuality::Exact,
+            source: "fence-fixture",
+        };
+        let checkpoint = CounterCheckpointInput {
+            router_id: router.id,
+            interface_id: interface.id,
+            rx_counter: "2000",
+            tx_counter: "4000",
+            observed_at_ms: 10_000,
+            reboot_marker: Some("boot-a"),
+        };
+        let gap = TrafficGapInput {
+            router_id: router.id,
+            interface_id: Some(interface.id),
+            started_at_ms: 5_000,
+            ended_at_ms: 10_000,
+            reason: "poller_discontinuity",
+            details: None,
+        };
+        let late_checkpoint = CounterCheckpointInput {
+            observed_at_ms: 15_000,
+            rx_counter: "3000",
+            tx_counter: "6000",
+            ..checkpoint.clone()
+        };
+
+        for rejected in [
+            db.resolve_router(stale, Some("serial-a"), "192.0.2.1", 15_000)
+                .map(|_| ()),
+            db.upsert_router_interface(stale, "ether2", "WAN 2", "wan", None, 15_000)
+                .map(|_| ()),
+            db.initialize_checkpoint_if_absent(stale, &late_checkpoint)
+                .map(|_| ()),
+            db.commit_sample_and_checkpoint(stale, &sample, &checkpoint)
+                .map(|_| ()),
+            db.commit_gap_and_checkpoint(stale, &gap, &checkpoint)
+                .map(|_| ()),
+        ] {
+            assert!(
+                matches!(
+                    rejected,
+                    Err(DatabaseError::FenceRejected {
+                        router_id,
+                        expected_generation,
+                    }) if router_id == router.id && expected_generation == 0
+                ),
+                "stale generation must be rejected with a fence error: {rejected:?}"
+            );
+        }
+        assert_eq!(
+            write_counts(&db),
+            before,
+            "fenced writes must not create rows"
+        );
+
+        // A tombstone invalidates the current generation too.
+        let conn = db.conn.lock().expect("database lock");
+        conn.execute(
+            "UPDATE routers SET management_state = 'deleted', deleted_at_ms = 20_000,
+             runtime_generation = runtime_generation + 1 WHERE id = ?1",
+            [router.id],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(!db.managed_binding_is_current(current).unwrap());
+        assert!(matches!(
+            db.upsert_router_interface(current, "ether3", "WAN 3", "wan", None, 21_000),
+            Err(DatabaseError::FenceRejected { .. })
+        ));
+        assert_eq!(write_counts(&db), before);
+
+        // Ownership checks stay independent of the fence.
+        let other = db
+            .create_test_router(Some("serial-b"), "192.0.2.2", 1_000)
+            .unwrap();
+        let other_interface = db
+            .upsert_router_interface(binding(other.id), "ether1", "WAN", "wan", None, 1_000)
+            .unwrap();
+        assert!(db
+            .initialize_checkpoint_if_absent(
+                binding(other.id),
+                &CounterCheckpointInput {
+                    router_id: other.id,
+                    interface_id: other_interface.id,
+                    ..checkpoint.clone()
+                },
+            )
+            .unwrap());
+        assert!(matches!(
+            db.commit_sample_and_checkpoint(
+                binding(other.id),
+                &TrafficSampleInput {
+                    router_id: other.id,
+                    interface_id: interface.id,
+                    ..sample.clone()
+                },
+                &CounterCheckpointInput {
+                    router_id: other.id,
+                    interface_id: interface.id,
+                    ..checkpoint.clone()
+                },
+            ),
+            Err(DatabaseError::InvalidCommand(_))
+        ));
+        assert!(matches!(
+            db.commit_gap_and_checkpoint(
+                binding(other.id),
+                &TrafficGapInput {
+                    router_id: other.id,
+                    ..gap.clone()
+                },
+                &CounterCheckpointInput {
+                    router_id: other.id,
+                    ..checkpoint.clone()
+                },
+            ),
+            Err(DatabaseError::InvalidCommand(_))
+        ));
+        assert!(matches!(
+            db.initialize_checkpoint_if_absent(
+                binding(other.id),
+                &CounterCheckpointInput {
+                    router_id: router.id,
+                    ..checkpoint.clone()
+                },
+            ),
+            Err(DatabaseError::InvalidCommand(_))
+        ));
     }
 }

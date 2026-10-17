@@ -17,8 +17,8 @@ use crate::backends::{
     InterfaceEntry, RouterBackend, RouterConnectionConfig, RouterData, RouterType,
 };
 use crate::db::{
-    CounterCheckpointInput, DatabaseError, TrafficDb, TrafficGapInput, TrafficQuality,
-    TrafficQuery, TrafficSampleInput,
+    CounterCheckpointInput, DatabaseError, ManagedRouterBinding, TrafficDb, TrafficGapInput,
+    TrafficQuality, TrafficQuery, TrafficSampleInput,
 };
 use crate::error::AppError;
 use crate::ws::protocol::*;
@@ -41,7 +41,7 @@ struct CounterBaseline {
 
 #[derive(Debug)]
 struct CounterObservation<'a> {
-    router_id: i64,
+    binding: ManagedRouterBinding,
     interface_id: i64,
     rx_counter: u64,
     tx_counter: u64,
@@ -552,7 +552,7 @@ impl DeviceWorker {
                 match persist_exact_traffic(
                     &self.traffic_db,
                     &mut self.exact_counter_baselines,
-                    router.id,
+                    self.spec.binding,
                     &data,
                     &wan_names,
                 ) {
@@ -722,13 +722,14 @@ fn has_changes(update: &DashboardUpdate) -> bool {
 fn persist_exact_traffic(
     traffic_db: &TrafficDb,
     baselines: &mut HashMap<i64, CounterBaseline>,
-    router_id: i64,
+    binding: ManagedRouterBinding,
     data: &RouterData,
     wan_names: &[String],
 ) -> Result<ExactPersistenceResult, DatabaseError> {
+    let router_id = binding.router_id;
     let observed_at_ms = data.counter_sample_time.unix_ms;
     let aggregate_interface = traffic_db.upsert_router_interface(
-        router_id,
+        binding,
         AGGREGATE_INTERFACE_KEY,
         "Aggregate",
         "aggregate",
@@ -760,7 +761,7 @@ fn persist_exact_traffic(
         let hardware_id =
             (!interface.mac_address.trim().is_empty()).then_some(interface.mac_address.as_str());
         let record = match traffic_db.upsert_router_interface(
-            router_id,
+            binding,
             &interface_key,
             &interface.name,
             "wan",
@@ -768,6 +769,7 @@ fn persist_exact_traffic(
             observed_at_ms,
         ) {
             Ok(record) => record,
+            Err(error @ DatabaseError::FenceRejected { .. }) => return Err(error),
             Err(error) => {
                 aggregate_complete = false;
                 errors.push(format!(
@@ -790,7 +792,7 @@ fn persist_exact_traffic(
             continue;
         };
         let observation = CounterObservation {
-            router_id,
+            binding,
             interface_id: record.id,
             rx_counter,
             tx_counter,
@@ -805,6 +807,7 @@ fn persist_exact_traffic(
             Ok(CounterPersistenceOutcome::Initialized | CounterPersistenceOutcome::Gap) => {
                 aggregate_continuous = false;
             }
+            Err(error @ DatabaseError::FenceRejected { .. }) => return Err(error),
             Err(error) => {
                 aggregate_continuous = false;
                 errors.push(format!(
@@ -837,7 +840,7 @@ fn persist_exact_traffic(
         .join(",");
     if aggregate_complete {
         let observation = CounterObservation {
-            router_id,
+            binding,
             interface_id: aggregate_interface.id,
             rx_counter: aggregate_rx,
             tx_counter: aggregate_tx,
@@ -851,6 +854,9 @@ fn persist_exact_traffic(
             )),
         };
         if let Err(error) = persist_counter_observation(traffic_db, baselines, &observation) {
+            if let DatabaseError::FenceRejected { .. } = error {
+                return Err(error);
+            }
             errors.push(format!("failed to persist aggregate WAN traffic: {error}"));
         }
     } else {
@@ -883,15 +889,16 @@ fn persist_counter_observation(
     let tx_counter = observation.tx_counter.to_string();
 
     let Some(previous) = baselines.get(&observation.interface_id).cloned() else {
+        let binding = observation.binding;
         let checkpoint = CounterCheckpointInput {
-            router_id: observation.router_id,
+            router_id: binding.router_id,
             interface_id: observation.interface_id,
             rx_counter: &rx_counter,
             tx_counter: &tx_counter,
             observed_at_ms: observation.observed_at_ms,
             reboot_marker: current_marker.as_deref(),
         };
-        if traffic_db.initialize_checkpoint_if_absent(&checkpoint)? {
+        if traffic_db.initialize_checkpoint_if_absent(binding, &checkpoint)? {
             baselines.insert(
                 observation.interface_id,
                 baseline_from_observation(observation, current_marker),
@@ -900,7 +907,7 @@ fn persist_counter_observation(
         }
 
         let existing = traffic_db
-            .counter_checkpoint(observation.router_id, observation.interface_id)?
+            .counter_checkpoint(binding.router_id, observation.interface_id)?
             .ok_or_else(|| {
                 DatabaseError::Verification(
                     "counter checkpoint disappeared after initialization conflict".into(),
@@ -924,14 +931,14 @@ fn persist_counter_observation(
             )));
         }
         let gap = TrafficGapInput {
-            router_id: observation.router_id,
+            router_id: binding.router_id,
             interface_id: Some(observation.interface_id),
             started_at_ms: existing.observed_at_ms,
             ended_at_ms: observation.observed_at_ms,
             reason: "poller_discontinuity",
             details: Some("counter baseline was unavailable in the current process"),
         };
-        traffic_db.commit_gap_and_checkpoint(&gap, &checkpoint)?;
+        traffic_db.commit_gap_and_checkpoint(binding, &gap, &checkpoint)?;
         baselines.insert(
             observation.interface_id,
             baseline_from_observation(observation, current_marker),
@@ -969,7 +976,7 @@ fn persist_counter_observation(
         previous.reboot_marker.clone().or(current_marker)
     };
     let checkpoint = CounterCheckpointInput {
-        router_id: observation.router_id,
+        router_id: observation.binding.router_id,
         interface_id: observation.interface_id,
         rx_counter: &rx_counter,
         tx_counter: &tx_counter,
@@ -1016,7 +1023,7 @@ fn persist_counter_observation(
     {
         if let Some((download_bytes, upload_bytes, download_bps, upload_bps)) = exact_deltas {
             let sample = TrafficSampleInput {
-                router_id: observation.router_id,
+                router_id: observation.binding.router_id,
                 interface_id: observation.interface_id,
                 started_at_ms: previous.observed_at_ms,
                 ended_at_ms: observation.observed_at_ms,
@@ -1028,7 +1035,7 @@ fn persist_counter_observation(
                 quality: TrafficQuality::Exact,
                 source: EXACT_TRAFFIC_SOURCE,
             };
-            traffic_db.commit_sample_and_checkpoint(&sample, &checkpoint)?;
+            traffic_db.commit_sample_and_checkpoint(observation.binding, &sample, &checkpoint)?;
             baselines.insert(
                 observation.interface_id,
                 baseline_from_observation(observation, marker),
@@ -1079,14 +1086,14 @@ fn persist_counter_observation(
         )
     };
     let gap = TrafficGapInput {
-        router_id: observation.router_id,
+        router_id: observation.binding.router_id,
         interface_id: Some(observation.interface_id),
         started_at_ms: previous.observed_at_ms,
         ended_at_ms: observation.observed_at_ms,
         reason,
         details: Some(details),
     };
-    traffic_db.commit_gap_and_checkpoint(&gap, &checkpoint)?;
+    traffic_db.commit_gap_and_checkpoint(observation.binding, &gap, &checkpoint)?;
     baselines.insert(
         observation.interface_id,
         baseline_from_observation(observation, marker),
@@ -1209,6 +1216,13 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn test_binding(router_id: i64) -> ManagedRouterBinding {
+        ManagedRouterBinding {
+            router_id,
+            runtime_generation: 0,
+        }
+    }
+
     fn exact_traffic_fixture() -> (TrafficDb, i64, i64) {
         let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
         let router = db
@@ -1216,7 +1230,7 @@ mod tests {
             .unwrap();
         let interface = db
             .upsert_router_interface(
-                router.id,
+                test_binding(router.id),
                 "routeros:*1",
                 "wan1",
                 "wan",
@@ -1237,7 +1251,7 @@ mod tests {
         member_signature: Option<&str>,
     ) -> CounterObservation<'_> {
         CounterObservation {
-            router_id,
+            binding: test_binding(router_id),
             interface_id,
             rx_counter: counters.0,
             tx_counter: counters.1,
@@ -1259,7 +1273,7 @@ mod tests {
         uptime_seconds: Option<u64>,
     ) -> CounterObservation<'static> {
         CounterObservation {
-            router_id,
+            binding: test_binding(router_id),
             interface_id,
             rx_counter,
             tx_counter,
@@ -1628,7 +1642,7 @@ mod tests {
         let first = router_data(1_000, started, Some(100), (1_000, 1_000), (1_000, 1_000));
         let wan_names = crate::poller::transform::wan_interface_names(&first);
         let first_result =
-            persist_exact_traffic(&db, &mut baselines, router.id, &first, &wan_names).unwrap();
+            persist_exact_traffic(&db, &mut baselines, test_binding(router.id), &first, &wan_names).unwrap();
 
         let second = router_data(
             6_000,
@@ -1638,7 +1652,7 @@ mod tests {
             (3_000, 3_000),
         );
         let second_wans = crate::poller::transform::wan_interface_names(&second);
-        persist_exact_traffic(&db, &mut baselines, router.id, &second, &second_wans).unwrap();
+        persist_exact_traffic(&db, &mut baselines, test_binding(router.id), &second, &second_wans).unwrap();
 
         let aggregate = db
             .query_traffic_v4(&TrafficQuery {
