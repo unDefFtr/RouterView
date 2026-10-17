@@ -1018,6 +1018,19 @@ unavailable notice without selecting a target when several devices exist.
 the single pending device, and the router guard forces the wizard only for zero
 or exactly one incomplete device, redirecting away from a completed one.
 
+### Follow-up blockers
+
+- RV-008: `GET /api/traffic` still accepts an omitted `router_id` and falls
+  back to the imported owner, and `/api/devices` (MAC overrides) still has no
+  explicit `device_id` scope. Both need explicit scope before the legacy
+  publisher can be retired.
+- RV-009: `/ws` is still one unscoped stream with no `/ws/v2` subscription
+  protocol and no per-subscription eviction; it reads the designated legacy
+  publisher's cache entry only.
+- RV-010/RV-012: there is no device selection, navigation or per-device Pinia
+  partitioning. The bundled settings page and wizard are a zero/one-device
+  bridge and refuse to choose among several devices.
+
 ### RV-007 acceptance
 
 | Scenario | Coverage |
