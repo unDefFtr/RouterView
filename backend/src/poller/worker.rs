@@ -9,9 +9,11 @@ use chrono::{Datelike, Timelike};
 use futures_util::FutureExt;
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use super::coordinator::DeviceRuntimeSpec;
+use super::lifecycle::{BlockingJobTracker, DeviceLifecycle};
 use super::services::ProbeServiceHandle;
 use super::snapshot_cache::SnapshotCache;
 use crate::backends::{
@@ -66,8 +68,31 @@ struct ExactPersistenceResult {
     errors: Vec<String>,
 }
 
-struct PollSnapshot {
+/// Outcome of one poll cycle. `Fenced` and `Cancelled` both end the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickOutcome {
+    Continue,
+    Cancelled,
+    Fenced,
+}
+
+/// Why a blocking observation job produced no result to publish.
+#[derive(Debug)]
+enum ObservationFailure {
+    /// The durable managed binding moved; the observation must be discarded.
+    Fenced,
+    /// Resolve or transform failed before the snapshot existed.
+    Storage(String),
+}
+
+/// Everything one blocking observation job produced, applied only under the
+/// per-device apply gate after the durable binding is rechecked.
+struct PersistedObservation {
     snapshot: DashboardSnapshot,
+    baselines: HashMap<i64, CounterBaseline>,
+    prev_counters: HashMap<String, (u64, u64)>,
+    prev_uptime_seconds: Option<u64>,
+    last_successful_sample_at: Instant,
     storage_errors: Vec<String>,
 }
 
@@ -115,7 +140,6 @@ impl PollReadiness {
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
     SetPollInterval(Duration),
-    ReplaceRuntime(DeviceRuntimeSpec),
     Stop,
 }
 
@@ -153,6 +177,13 @@ pub(crate) struct DeviceWorker {
     reconnect_not_before: Instant,
     /// Consecutive fetch/poll failures exposed through readiness.
     consecutive_poll_failures: u32,
+    /// Short result-application and publication gate shared with the coordinator.
+    lifecycle: Arc<DeviceLifecycle>,
+    /// Tracks this worker's blocking observation jobs for the drain boundary.
+    job_tracker: Arc<BlockingJobTracker>,
+    /// In-flight observation job. At most one job is awaited at a time; a job
+    /// abandoned by a stop remains tracked by `job_tracker`.
+    jobs: JoinSet<Result<PersistedObservation, ObservationFailure>>,
     readiness_tx: watch::Sender<PollReadiness>,
     command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
     stop_rx: watch::Receiver<bool>,
@@ -167,6 +198,8 @@ impl DeviceWorker {
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<SnapshotCache>,
         probe_state: ProbeServiceHandle,
+        lifecycle: Arc<DeviceLifecycle>,
+        job_tracker: Arc<BlockingJobTracker>,
         readiness_tx: watch::Sender<PollReadiness>,
         command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
         stop_rx: watch::Receiver<bool>,
@@ -190,6 +223,9 @@ impl DeviceWorker {
             reconnect_failures: 0,
             reconnect_not_before: Instant::now(),
             consecutive_poll_failures: 0,
+            lifecycle,
+            job_tracker,
+            jobs: JoinSet::new(),
             readiness_tx,
             command_rx,
             stop_rx,
@@ -207,96 +243,99 @@ impl DeviceWorker {
         self.reconnect_not_before = Instant::now() + reconnect_delay(self.reconnect_failures);
     }
 
-    fn mark_ready(&mut self) {
+    fn ready(&mut self) -> PollReadiness {
         self.consecutive_poll_failures = 0;
-        self.readiness_tx.send_replace(PollReadiness {
+        PollReadiness {
             state: PollReadinessState::Ready,
             router_connected: true,
             consecutive_failures: 0,
             last_successful_poll: Some(chrono::Utc::now().to_rfc3339()),
             last_successful_at: Some(Instant::now()),
             last_error: None,
-        });
+        }
     }
 
-    fn mark_poll_failure(&mut self, message: String) {
+    fn poll_failure(&mut self, message: String) -> PollReadiness {
         self.client = None;
         self.first_poll = true;
         self.clear_counter_baseline();
         self.schedule_reconnect();
         self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
         let previous = self.readiness_tx.borrow().clone();
-        self.readiness_tx.send_replace(PollReadiness {
+        PollReadiness {
             state: PollReadinessState::Degraded,
             router_connected: false,
             consecutive_failures: self.consecutive_poll_failures,
             last_successful_poll: previous.last_successful_poll,
             last_successful_at: previous.last_successful_at,
             last_error: Some(message),
-        });
+        }
     }
 
-    fn mark_storage_failure(&mut self, message: String) {
+    fn storage_failure(&mut self, message: String) -> PollReadiness {
         self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
         let previous = self.readiness_tx.borrow().clone();
-        self.readiness_tx.send_replace(PollReadiness {
+        PollReadiness {
             state: PollReadinessState::Degraded,
             router_connected: true,
             consecutive_failures: self.consecutive_poll_failures,
             last_successful_poll: previous.last_successful_poll,
             last_successful_at: previous.last_successful_at,
             last_error: Some(message),
-        });
+        }
     }
 
-    fn mark_connection_failure(&mut self, message: String) {
+    fn connection_failure(&mut self, message: String) -> PollReadiness {
         self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
         let previous = self.readiness_tx.borrow().clone();
-        self.readiness_tx.send_replace(PollReadiness {
+        PollReadiness {
             state: PollReadinessState::Degraded,
             router_connected: false,
             consecutive_failures: self.consecutive_poll_failures,
             last_successful_poll: previous.last_successful_poll,
             last_successful_at: previous.last_successful_at,
             last_error: Some(message),
-        });
+        }
     }
 
-    fn mark_stopped(&mut self) {
+    fn stopped(&self) -> PollReadiness {
         let previous = self.readiness_tx.borrow().clone();
-        self.readiness_tx.send_replace(PollReadiness {
+        PollReadiness {
             state: PollReadinessState::Stopped,
             router_connected: false,
             consecutive_failures: previous.consecutive_failures,
             last_successful_poll: previous.last_successful_poll,
             last_successful_at: previous.last_successful_at,
             last_error: previous.last_error,
-        });
+        }
     }
 
-    fn apply_runtime_replacement(&mut self, spec: DeviceRuntimeSpec) {
-        info!(
-            device_id = %spec.device_id,
-            host = %spec.connection.host,
-            port = spec.connection.port,
-            scheme = %spec.connection.scheme,
-            "Device worker: connection configuration changed; replacing Adapter"
-        );
-        self.spec = spec;
-        self.client = None;
-        self.clear_counter_baseline();
-        self.reconnect_failures = 0;
-        self.reconnect_not_before = Instant::now();
-        self.first_poll = true;
+    /// Publish readiness under the apply gate and never for a stopped worker, so a
+    /// deleted device cannot observe a post-tombstone state change.
+    async fn publish_readiness(&self, readiness: PollReadiness) -> bool {
+        let _gate = self.lifecycle.apply.clone().lock_owned().await;
+        if *self.stop_rx.borrow() {
+            return false;
+        }
+        self.readiness_tx.send_replace(readiness);
+        true
+    }
+
+    async fn publish_connection_status(&self, last_poll: Option<String>) -> bool {
+        let _gate = self.lifecycle.apply.clone().lock_owned().await;
+        if *self.stop_rx.borrow() {
+            return false;
+        }
+        let _ = self
+            .broadcast_tx
+            .send(Arc::new(ServerMessage::ConnectionStatus {
+                connected: false,
+                last_poll,
+            }));
+        true
     }
 
     pub(crate) async fn run(mut self) {
-        let msg = Arc::new(ServerMessage::ConnectionStatus {
-            connected: false,
-            last_poll: None,
-        });
-        let _ = self.broadcast_tx.send(msg);
-
         info!(
             device_id = %self.spec.device_id,
             router_id = self.spec.binding.router_id,
@@ -306,9 +345,11 @@ impl DeviceWorker {
 
         let mut next_poll = tokio::time::Instant::now();
         if *self.stop_rx.borrow() {
-            self.mark_stopped();
+            let readiness = self.stopped();
+            self.readiness_tx.send_replace(readiness);
             return;
         }
+        self.publish_connection_status(None).await;
 
         loop {
             tokio::select! {
@@ -325,142 +366,244 @@ impl DeviceWorker {
                             self.spec.poll_interval = interval;
                             next_poll = tokio::time::Instant::now() + interval;
                         }
-                        Some(WorkerCommand::ReplaceRuntime(spec)) => {
-                            self.apply_runtime_replacement(spec);
-                            next_poll = tokio::time::Instant::now();
-                        }
                         Some(WorkerCommand::Stop) | None => break,
                     }
                 }
                 _ = tokio::time::sleep_until(next_poll) => {
-                    if AssertUnwindSafe(self.poll_tick())
-                        .catch_unwind()
-                        .await
-                        .is_err()
-                    {
-                        error!(
-                            device_id = %self.spec.device_id,
-                            "Poll tick panicked; isolating failure and rebuilding the router client"
-                        );
-                        self.mark_poll_failure("poll tick panicked".to_string());
+                    match AssertUnwindSafe(self.poll_tick()).catch_unwind().await {
+                        Ok(TickOutcome::Continue) => {}
+                        Ok(TickOutcome::Cancelled) => {
+                            info!(
+                                device_id = %self.spec.device_id,
+                                "Device worker stopped during a poll"
+                            );
+                            break;
+                        }
+                        Ok(TickOutcome::Fenced) => {
+                            warn!(
+                                device_id = %self.spec.device_id,
+                                "Device worker fenced; dropping this runtime without publishing"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            error!(
+                                device_id = %self.spec.device_id,
+                                "Poll tick panicked; isolating failure and rebuilding the router client"
+                            );
+                            let readiness = self.poll_failure("poll tick panicked".to_string());
+                            self.publish_readiness(readiness).await;
+                        }
                     }
                     next_poll = tokio::time::Instant::now() + self.spec.poll_interval;
                 }
             }
         }
 
-        self.mark_stopped();
+        let readiness = self.stopped();
+        self.readiness_tx.send_replace(readiness);
     }
 
-    /// Execute one poll cycle: fetch, transform, persist, diff and broadcast.
-    async fn poll_tick(&mut self) {
+    /// Execute one poll cycle: connect and fetch outside every gate, persist in a
+    /// tracked blocking job, then apply and publish under the apply gate.
+    async fn poll_tick(&mut self) -> TickOutcome {
         if !self.try_connect().await {
             if *self.stop_rx.borrow() {
-                return;
+                return TickOutcome::Cancelled;
             }
             debug!(device_id = %self.spec.device_id, "Poll tick skipped - no router connection");
-            let msg = Arc::new(ServerMessage::ConnectionStatus {
-                connected: false,
-                last_poll: Some(chrono::Utc::now().to_rfc3339()),
+            self.publish_connection_status(Some(chrono::Utc::now().to_rfc3339()))
+                .await;
+            return TickOutcome::Continue;
+        }
+
+        let fetch = self
+            .client
+            .as_ref()
+            .expect("client must be Some after a successful connect")
+            .fetch_all();
+        let data = tokio::select! {
+            biased;
+            _ = self.stop_rx.changed() => return TickOutcome::Cancelled,
+            result = fetch => match result {
+                Ok(data) => data,
+                Err(error) => {
+                    warn!(device_id = %self.spec.device_id, "Poll failed: {error}");
+                    let readiness = self.poll_failure(error.to_string());
+                    self.publish_readiness(readiness).await;
+                    self.publish_connection_status(Some(chrono::Utc::now().to_rfc3339()))
+                        .await;
+                    return TickOutcome::Continue;
+                }
+            },
+        };
+        if *self.stop_rx.borrow() {
+            return TickOutcome::Cancelled;
+        }
+
+        let wan_names = crate::poller::transform::wan_interface_names(&data);
+        {
+            // Count the job before it is enqueued so a concurrent drain either
+            // observes the permit or a stop, never an idle tracker.
+            let _gate = self.lifecycle.apply.clone().lock_owned().await;
+            if *self.stop_rx.borrow() {
+                return TickOutcome::Cancelled;
+            }
+            let permit = self.job_tracker.track();
+            let input = ObservationInput {
+                traffic_db: self.traffic_db.clone(),
+                binding: self.spec.binding,
+                host: self.spec.connection.host.clone(),
+                data,
+                wan_names,
+                baselines: self.exact_counter_baselines.clone(),
+                prev_counters: self.prev_counters.clone(),
+                prev_uptime_seconds: self.prev_uptime_seconds,
+                last_successful_sample_at: self.last_successful_sample_at,
+            };
+            self.jobs.spawn_blocking(move || {
+                let _permit = permit;
+                run_observation(input)
+            });
+        }
+
+        let joined = tokio::select! {
+            biased;
+            _ = self.stop_rx.changed() => return TickOutcome::Cancelled,
+            joined = self.jobs.join_next() => joined,
+        };
+        let observed = match joined {
+            Some(Ok(Ok(observed))) => observed,
+            Some(Ok(Err(ObservationFailure::Fenced))) => {
+                info!(
+                    device_id = %self.spec.device_id,
+                    "Observation fenced; discarding the result"
+                );
+                return TickOutcome::Fenced;
+            }
+            Some(Ok(Err(ObservationFailure::Storage(message)))) => {
+                let readiness = self.storage_failure(message);
+                self.publish_readiness(readiness).await;
+                return TickOutcome::Continue;
+            }
+            Some(Err(error)) => {
+                let readiness =
+                    self.storage_failure(format!("traffic persistence task failed: {error}"));
+                self.publish_readiness(readiness).await;
+                return TickOutcome::Continue;
+            }
+            None => return TickOutcome::Continue,
+        };
+
+        // Probes are collected outside the gate; only the merge is gated.
+        let probe_snapshot = self.probe_state.snapshot().await;
+        let _gate = self.lifecycle.apply.clone().lock_owned().await;
+        if *self.stop_rx.borrow() {
+            return TickOutcome::Cancelled;
+        }
+        #[cfg(test)]
+        self.lifecycle.run_before_publish_hook();
+        match self
+            .traffic_db
+            .managed_binding_is_current(self.spec.binding)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(
+                    device_id = %self.spec.device_id,
+                    "Device binding moved before publication; discarding the result"
+                );
+                return TickOutcome::Fenced;
+            }
+            Err(error) => {
+                let readiness = self.storage_failure(format!("device fence check failed: {error}"));
+                self.readiness_tx.send_replace(readiness);
+                return TickOutcome::Continue;
+            }
+        }
+
+        let mut snapshot = observed.snapshot;
+        snapshot.latency_probes = probe_snapshot.results;
+        snapshot.stability = probe_snapshot.stability;
+
+        // Traffic history: push the latest point and prune to the 6h window.
+        let latest_pt = { snapshot.traffic.points.first().cloned() };
+        if let Some(pt) = &latest_pt {
+            self.traffic_history.push(pt.clone());
+            let cutoff = chrono::Utc::now() - chrono::Duration::hours(6);
+            self.traffic_history.retain(|p| {
+                chrono::DateTime::parse_from_rfc3339(&p.timestamp)
+                    .map(|ts| ts.with_timezone(&chrono::Utc) >= cutoff)
+                    .unwrap_or(false)
+            });
+            snapshot.traffic.points = self.traffic_history.clone();
+        }
+
+        for wan_pt in &snapshot.wan_traffic_points {
+            if let Some(wan_name) = &wan_pt.wan_name {
+                let buffer = self
+                    .wan_traffic_history
+                    .entry(wan_name.clone())
+                    .or_insert_with(|| Vec::with_capacity(7200));
+                buffer.push(wan_pt.clone());
+                let cutoff = chrono::Utc::now() - chrono::Duration::hours(6);
+                buffer.retain(|p| {
+                    chrono::DateTime::parse_from_rfc3339(&p.timestamp)
+                        .map(|ts| ts.with_timezone(&chrono::Utc) >= cutoff)
+                        .unwrap_or(false)
+                });
+            }
+        }
+
+        // Apply the authoritative overrides before caching, so an older poll
+        // cannot undo a committed override.
+        crate::db::apply_device_overrides(
+            &mut snapshot.wifi,
+            &self.traffic_db,
+            self.spec.binding.router_id,
+        );
+        self.snapshot_cache
+            .publish(
+                &self.spec.device_id,
+                self.spec.binding.runtime_generation,
+                Arc::new(snapshot.clone()),
+            )
+            .await;
+
+        self.exact_counter_baselines = observed.baselines;
+        self.prev_counters = observed.prev_counters;
+        self.prev_uptime_seconds = observed.prev_uptime_seconds;
+        self.last_successful_sample_at = Some(observed.last_successful_sample_at);
+
+        if self.first_poll {
+            info!(
+                device_id = %self.spec.device_id,
+                "First poll successful - sending snapshot"
+            );
+            let msg = Arc::new(ServerMessage::Snapshot {
+                data: snapshot.clone(),
             });
             let _ = self.broadcast_tx.send(msg);
-            return;
-        }
-
-        match self.fetch_and_transform().await {
-            Ok(Some(PollSnapshot {
-                snapshot,
-                storage_errors,
-            })) => {
-                let mut snapshot = snapshot;
-                let probe_snapshot = self.probe_state.snapshot().await;
-                snapshot.latency_probes = probe_snapshot.results;
-                snapshot.stability = probe_snapshot.stability;
-
-                // Traffic history: push the latest point and prune to the 6h window.
-                let latest_pt = { snapshot.traffic.points.first().cloned() };
-                if let Some(pt) = &latest_pt {
-                    self.traffic_history.push(pt.clone());
-                    let cutoff = chrono::Utc::now() - chrono::Duration::hours(6);
-                    self.traffic_history.retain(|p| {
-                        chrono::DateTime::parse_from_rfc3339(&p.timestamp)
-                            .map(|ts| ts.with_timezone(&chrono::Utc) >= cutoff)
-                            .unwrap_or(false)
-                    });
-                    snapshot.traffic.points = self.traffic_history.clone();
-                }
-
-                for wan_pt in &snapshot.wan_traffic_points {
-                    if let Some(wan_name) = &wan_pt.wan_name {
-                        let buffer = self
-                            .wan_traffic_history
-                            .entry(wan_name.clone())
-                            .or_insert_with(|| Vec::with_capacity(7200));
-                        buffer.push(wan_pt.clone());
-                        let cutoff = chrono::Utc::now() - chrono::Duration::hours(6);
-                        buffer.retain(|p| {
-                            chrono::DateTime::parse_from_rfc3339(&p.timestamp)
-                                .map(|ts| ts.with_timezone(&chrono::Utc) >= cutoff)
-                                .unwrap_or(false)
-                        });
-                    }
-                }
-
-                // Apply the authoritative overrides before caching, so an older poll
-                // cannot undo a committed override. The per-device entry is replaced
-                // only for this device and only for a newer durable generation.
-                crate::db::apply_device_overrides(
-                    &mut snapshot.wifi,
-                    &self.traffic_db,
-                    self.spec.binding.router_id,
-                );
-                self.snapshot_cache
-                    .publish(
-                        &self.spec.device_id,
-                        self.spec.binding.runtime_generation,
-                        Arc::new(snapshot.clone()),
-                    )
-                    .await;
-
-                if self.first_poll {
-                    info!(
-                        device_id = %self.spec.device_id,
-                        "First poll successful - sending snapshot"
-                    );
-                    let msg = Arc::new(ServerMessage::Snapshot {
-                        data: snapshot.clone(),
-                    });
+            self.first_poll = false;
+            self.prev_snapshot = Some(snapshot);
+        } else {
+            if let Some(prev) = &self.prev_snapshot {
+                let update = diff_snapshots(prev, &snapshot);
+                if has_changes(&update) {
+                    let msg = Arc::new(ServerMessage::Update { data: update });
                     let _ = self.broadcast_tx.send(msg);
-                    self.first_poll = false;
-                    self.prev_snapshot = Some(snapshot);
-                } else {
-                    if let Some(prev) = &self.prev_snapshot {
-                        let update = diff_snapshots(prev, &snapshot);
-                        if has_changes(&update) {
-                            let msg = Arc::new(ServerMessage::Update { data: update });
-                            let _ = self.broadcast_tx.send(msg);
-                        }
-                    }
-                    self.prev_snapshot = Some(snapshot);
-                }
-
-                if storage_errors.is_empty() {
-                    self.mark_ready();
-                } else {
-                    self.mark_storage_failure(storage_errors.join("; "));
                 }
             }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(device_id = %self.spec.device_id, "Poll failed: {e}");
-                self.mark_poll_failure(e.to_string());
-                let msg = Arc::new(ServerMessage::ConnectionStatus {
-                    connected: false,
-                    last_poll: Some(chrono::Utc::now().to_rfc3339()),
-                });
-                let _ = self.broadcast_tx.send(msg);
-            }
+            self.prev_snapshot = Some(snapshot);
         }
+
+        let readiness = if observed.storage_errors.is_empty() {
+            self.ready()
+        } else {
+            self.storage_failure(observed.storage_errors.join("; "))
+        };
+        self.readiness_tx.send_replace(readiness);
+        TickOutcome::Continue
     }
 
     /// Attempt to connect using this worker's immutable connection version.
@@ -469,7 +612,8 @@ impl DeviceWorker {
             return true;
         }
         if self.spec.connection.password.is_empty() {
-            self.mark_connection_failure("router credentials are not configured".into());
+            let readiness = self.connection_failure("router credentials are not configured".into());
+            self.publish_readiness(readiness).await;
             return false;
         }
         if *self.stop_rx.borrow() {
@@ -498,6 +642,9 @@ impl DeviceWorker {
 
         match result {
             Ok(client) => {
+                if *self.stop_rx.borrow() {
+                    return false;
+                }
                 info!(
                     device_id = %self.spec.device_id,
                     host = %self.spec.connection.host,
@@ -519,128 +666,124 @@ impl DeviceWorker {
                     self.reconnect_not_before
                         .saturating_duration_since(Instant::now())
                 );
-                self.mark_connection_failure(error.to_string());
+                let readiness = self.connection_failure(error.to_string());
+                self.publish_readiness(readiness).await;
                 false
             }
         }
     }
+}
 
-    /// Fetch all router data and transform it into a snapshot.
-    /// `Ok(None)` means cancellation, not a router failure.
-    async fn fetch_and_transform(&mut self) -> Result<Option<PollSnapshot>, AppError> {
-        let fetch = self
-            .client
-            .as_ref()
-            .expect("client must be Some when fetch_and_transform is called")
-            .fetch_all();
-        let data = tokio::select! {
-            biased;
-            _ = self.stop_rx.changed() => {
-                return Ok(None);
-            }
-            result = fetch => result?,
-        };
-        let sampled_at = data.counter_sample_time.monotonic;
-        let sampled_at_ms = data.counter_sample_time.unix_ms;
+/// Owned inputs of one blocking observation job. Everything the job needs is
+/// captured before the worker releases the apply gate.
+struct ObservationInput {
+    traffic_db: Arc<TrafficDb>,
+    binding: ManagedRouterBinding,
+    host: String,
+    data: RouterData,
+    wan_names: Vec<String>,
+    baselines: HashMap<i64, CounterBaseline>,
+    prev_counters: HashMap<String, (u64, u64)>,
+    prev_uptime_seconds: Option<u64>,
+    last_successful_sample_at: Option<Instant>,
+}
 
-        let mut storage_errors = Vec::new();
-        let mut monthly_usage_gb = 0.0;
-        match self.traffic_db.resolve_router(
-            self.spec.binding,
-            data.system.hardware_identity.as_deref(),
-            &self.spec.connection.host,
-            sampled_at_ms,
-        ) {
-            Ok(router) => {
-                debug_assert_eq!(router.id, self.spec.binding.router_id);
-                let wan_names = crate::poller::transform::wan_interface_names(&data);
-                match persist_exact_traffic(
-                    &self.traffic_db,
-                    &mut self.exact_counter_baselines,
-                    self.spec.binding,
-                    &data,
-                    &wan_names,
-                ) {
-                    Ok(result) => {
-                        debug_assert_eq!(result.router_id, router.id);
-                        storage_errors.extend(result.errors);
-                        match monthly_usage_gb_v4(
-                            &self.traffic_db,
-                            router.id,
-                            result.aggregate_interface_id,
-                            sampled_at_ms,
-                        ) {
-                            Ok(usage) => monthly_usage_gb = usage,
-                            Err(error) => storage_errors
-                                .push(format!("monthly traffic query failed: {error}")),
-                        }
-                    }
-                    Err(error) => {
-                        storage_errors.push(format!("traffic persistence failed: {error}"))
-                    }
-                }
-            }
-            Err(error) => {
-                storage_errors.push(format!("router identity persistence failed: {error}"));
-                self.clear_counter_baseline();
-                self.exact_counter_baselines.clear();
-                self.prev_snapshot = None;
-                self.first_poll = true;
-                self.traffic_history.clear();
-                self.wan_traffic_history.clear();
+/// Resolve the durable identity, persist exact traffic, and transform the
+/// observation. Runs on a blocking thread without the apply gate; the durable
+/// fence inside each write is authoritative.
+fn run_observation(input: ObservationInput) -> Result<PersistedObservation, ObservationFailure> {
+    let ObservationInput {
+        traffic_db,
+        binding,
+        host,
+        data,
+        wan_names,
+        mut baselines,
+        prev_counters,
+        prev_uptime_seconds,
+        last_successful_sample_at,
+    } = input;
+    let sampled_at = data.counter_sample_time.monotonic;
+    let sampled_at_ms = data.counter_sample_time.unix_ms;
+
+    match traffic_db.resolve_router(
+        binding,
+        data.system.hardware_identity.as_deref(),
+        &host,
+        sampled_at_ms,
+    ) {
+        Ok(router) => debug_assert_eq!(router.id, binding.router_id),
+        Err(DatabaseError::FenceRejected { .. }) => return Err(ObservationFailure::Fenced),
+        Err(error) => {
+            return Err(ObservationFailure::Storage(format!(
+                "router identity persistence failed: {error}"
+            )))
+        }
+    }
+
+    let mut storage_errors = Vec::new();
+    let mut monthly_usage_gb = 0.0;
+    match persist_exact_traffic(&traffic_db, &mut baselines, binding, &data, &wan_names) {
+        Ok(result) => {
+            debug_assert_eq!(result.router_id, binding.router_id);
+            storage_errors.extend(result.errors);
+            match monthly_usage_gb_v4(
+                &traffic_db,
+                binding.router_id,
+                result.aggregate_interface_id,
+                sampled_at_ms,
+            ) {
+                Ok(usage) => monthly_usage_gb = usage,
+                Err(error) => storage_errors.push(format!("monthly traffic query failed: {error}")),
             }
         }
-
-        let sample_elapsed_secs = self
-            .last_successful_sample_at
-            .map(|previous| sampled_at.saturating_duration_since(previous).as_secs_f64());
-
-        let current_counters: HashMap<String, (u64, u64)> = data
-            .interfaces
-            .iter()
-            .filter_map(|iface| Some((iface.name.clone(), (iface.rx_byte?, iface.tx_byte?))))
-            .collect();
-        let current_uptime_seconds = data.system.uptime_seconds;
-
-        let ip_allocations = data
-            .dhcp_leases
-            .iter()
-            .filter(|l| l.status == "bound")
-            .count() as u32;
-
-        let previous_sample = self.last_successful_sample_at.map(|_| {
-            crate::poller::transform::PreviousCounterSample {
-                counters: &self.prev_counters,
-                uptime_seconds: self.prev_uptime_seconds,
-                elapsed_secs: sample_elapsed_secs
-                    .expect("elapsed time must accompany a successful sample"),
-            }
-        });
-        let mut snapshot = crate::poller::transform::to_dashboard_snapshot(
-            data,
-            previous_sample,
-            Vec::new(),
-            IspStability {
-                online_rate: 100.0,
-                segments: vec![],
-                window_minutes: 30,
-            },
-            monthly_usage_gb,
-        )?;
-
-        // The dashboard rate baseline is independent of the durable per-interface
-        // baselines, which advance only inside successful DB transactions above.
-        self.prev_counters = current_counters;
-        self.prev_uptime_seconds = current_uptime_seconds;
-        self.last_successful_sample_at = Some(sampled_at);
-
-        snapshot.gateway.ip_allocations = ip_allocations;
-
-        Ok(Some(PollSnapshot {
-            snapshot,
-            storage_errors,
-        }))
+        Err(DatabaseError::FenceRejected { .. }) => return Err(ObservationFailure::Fenced),
+        Err(error) => storage_errors.push(format!("traffic persistence failed: {error}")),
     }
+
+    let sample_elapsed_secs = last_successful_sample_at
+        .map(|previous| sampled_at.saturating_duration_since(previous).as_secs_f64());
+    let current_counters: HashMap<String, (u64, u64)> = data
+        .interfaces
+        .iter()
+        .filter_map(|iface| Some((iface.name.clone(), (iface.rx_byte?, iface.tx_byte?))))
+        .collect();
+    let current_uptime_seconds = data.system.uptime_seconds;
+    let ip_allocations = data
+        .dhcp_leases
+        .iter()
+        .filter(|l| l.status == "bound")
+        .count() as u32;
+
+    let previous_sample =
+        last_successful_sample_at.map(|_| crate::poller::transform::PreviousCounterSample {
+            counters: &prev_counters,
+            uptime_seconds: prev_uptime_seconds,
+            elapsed_secs: sample_elapsed_secs
+                .expect("elapsed time must accompany a successful sample"),
+        });
+    let mut snapshot = crate::poller::transform::to_dashboard_snapshot(
+        data,
+        previous_sample,
+        Vec::new(),
+        IspStability {
+            online_rate: 100.0,
+            segments: vec![],
+            window_minutes: 30,
+        },
+        monthly_usage_gb,
+    )
+    .map_err(|error| ObservationFailure::Storage(format!("snapshot transform failed: {error}")))?;
+    snapshot.gateway.ip_allocations = ip_allocations;
+
+    Ok(PersistedObservation {
+        snapshot,
+        baselines,
+        prev_counters: current_counters,
+        prev_uptime_seconds: current_uptime_seconds,
+        last_successful_sample_at: sampled_at,
+        storage_errors,
+    })
 }
 
 /// Compute a shallow diff between two snapshots.

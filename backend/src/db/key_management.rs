@@ -524,6 +524,8 @@ mod tests {
             conn: std::sync::Mutex::new(conn),
             _lock: None,
             path: PathBuf::from(":memory:"),
+            #[cfg(test)]
+            hooks: crate::db::TestHooks::default(),
         };
         let current = SecretCipher::from_bytes([51; 32]);
         let next = SecretCipher::from_bytes([52; 32]);

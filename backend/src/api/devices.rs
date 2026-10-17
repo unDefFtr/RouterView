@@ -63,8 +63,13 @@ pub async fn update_override(
         .singleton_managed_device_id()?
         .ok_or_else(|| AppError::Conflict("No managed router is selected".into()))?;
     let device_id = state.traffic_db.managed_device_id(router_id)?;
-    // Serialize committed override mutations with this device's snapshot
-    // application and publication.
+    // Persist and publish the override under the same apply gate the worker and
+    // the deletion path use, so an older poll cannot undo the committed change.
+    let _gate = state
+        .device_coordinator
+        .lock_device_apply(&device_id)
+        .await
+        .map_err(AppError::Internal)?;
     state.traffic_db.upsert_device_override(
         router_id,
         &mac,

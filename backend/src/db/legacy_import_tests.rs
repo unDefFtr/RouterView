@@ -249,6 +249,8 @@ fn empty_import_and_override_placeholder_are_durable_without_env_inheritance() {
             conn: Mutex::new(c),
             _lock: None,
             path: PathBuf::from(":memory:"),
+            #[cfg(test)]
+            hooks: crate::db::TestHooks::default(),
         };
         let mut env = Config::test_defaults();
         env.router_password = "must-not-reload".into();
@@ -313,6 +315,8 @@ fn deletion_and_replay_never_restore_credentials_from_environment() {
         conn: Mutex::new(c),
         _lock: None,
         path: PathBuf::from(":memory:"),
+        #[cfg(test)]
+        hooks: crate::db::TestHooks::default(),
     };
     let mut env = Config::test_defaults();
     env.router_password = "must-not-reload".into();

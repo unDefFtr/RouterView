@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use super::lifecycle::{BlockingJobTracker, DeviceLifecycle};
 use super::services::{
     default_probe_runner, MaintenanceService, MaintenanceServiceHandle, ProbeRunner, ProbeService,
     ProbeServiceHandle, MAINTENANCE_INTERVAL,
@@ -17,7 +18,7 @@ use super::worker::{
 };
 use crate::backends::RouterConnectionConfig;
 use crate::config_store::MergedConfig;
-use crate::db::{ManagedRouterBinding, TrafficDb};
+use crate::db::{ManagedRouterBinding, TombstoneOutcome, TrafficDb};
 use crate::ws::protocol::ServerMessage;
 
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,6 +61,8 @@ pub(crate) struct CoordinatorOptions {
     pub probe_runner: ProbeRunner,
     pub maintenance_interval: Duration,
     pub probe_interval: Option<Duration>,
+    /// Deadline for stopping a worker and draining its blocking jobs.
+    pub drain_timeout: Duration,
 }
 
 impl Default for CoordinatorOptions {
@@ -68,12 +71,20 @@ impl Default for CoordinatorOptions {
             probe_runner: default_probe_runner(),
             maintenance_interval: MAINTENANCE_INTERVAL,
             probe_interval: None,
+            drain_timeout: WORKER_DRAIN_TIMEOUT,
         }
     }
 }
 
 struct DeviceSlot {
-    lifecycle: tokio::sync::Mutex<Option<RuntimeEntry>>,
+    /// Serializes lifecycle commands for this device.
+    command: Arc<tokio::sync::Mutex<()>>,
+    /// Short result-application and publication gate shared with the worker.
+    lifecycle: Arc<DeviceLifecycle>,
+    /// Tracks the worker's blocking observation jobs.
+    jobs: Arc<BlockingJobTracker>,
+    /// Current runtime. Never held across an await boundary.
+    runtime: std::sync::Mutex<Option<RuntimeEntry>>,
 }
 
 struct RuntimeEntry {
@@ -81,20 +92,46 @@ struct RuntimeEntry {
     command_tx: mpsc::UnboundedSender<WorkerCommand>,
     stop_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
+    jobs: Arc<BlockingJobTracker>,
+}
+
+/// Snapshot of a live runtime used to keep the runtime mutex out of awaits.
+struct RuntimeEntryView {
+    spec: DeviceRuntimeSpec,
+    command_tx: mpsc::UnboundedSender<WorkerCommand>,
+    stop_tx: watch::Sender<bool>,
 }
 
 impl RuntimeEntry {
-    async fn drain(mut self) -> Result<(), String> {
+    /// Stop the worker, join its task, and wait for every tracked blocking job.
+    /// Success therefore means no further observation can reach this device.
+    async fn drain(mut self, drain_timeout: Duration) -> Result<(), String> {
         let _ = self.stop_tx.send_replace(true);
         let _ = self.command_tx.send(WorkerCommand::Stop);
-        match tokio::time::timeout(WORKER_DRAIN_TIMEOUT, &mut self.handle).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(format!("device worker join failed: {error}")),
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let mut worker_error = None;
+        match tokio::time::timeout_at(deadline, &mut self.handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => worker_error = Some(format!("device worker join failed: {error}")),
             Err(_) => {
                 self.handle.abort();
                 let _ = self.handle.await;
-                Err("device worker did not drain within the lifecycle timeout".into())
+                return Err("device worker did not drain within the lifecycle timeout".into());
             }
+        }
+        if tokio::time::timeout_at(deadline, self.jobs.wait_idle())
+            .await
+            .is_err()
+        {
+            let outstanding = self.jobs.outstanding();
+            return Err(format!(
+                "blocking observation jobs did not drain within the lifecycle timeout \
+                 ({outstanding} outstanding)"
+            ));
+        }
+        match worker_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 }
@@ -105,8 +142,8 @@ struct ServiceHandles {
 }
 
 impl ServiceHandles {
-    async fn drain(mut self) {
-        match tokio::time::timeout(WORKER_DRAIN_TIMEOUT, async {
+    async fn drain(mut self, drain_timeout: Duration) {
+        match tokio::time::timeout(drain_timeout, async {
             tokio::join!(&mut self.probe, &mut self.maintenance)
         })
         .await
@@ -141,7 +178,7 @@ struct CoordinatorInner {
     options: CoordinatorOptions,
     shutdown_tx: watch::Sender<bool>,
     slots: Mutex<HashMap<String, Arc<DeviceSlot>>>,
-    readiness: Mutex<HashMap<String, watch::Receiver<PollReadiness>>>,
+    readiness: Mutex<HashMap<String, watch::Sender<PollReadiness>>>,
     supervisor_error: Mutex<Option<String>>,
     services: Mutex<Option<ServiceHandles>>,
     probe_service_instances: AtomicU64,
@@ -153,8 +190,37 @@ impl CoordinatorInner {
         *self.shutdown_tx.borrow()
     }
 
-    fn spawn_worker(&self, spec: DeviceRuntimeSpec) -> RuntimeEntry {
-        let (readiness_tx, readiness_rx) = watch::channel(PollReadiness::starting());
+    fn device_slot(&self, device_id: &str) -> Arc<DeviceSlot> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots
+            .entry(device_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(DeviceSlot {
+                    command: Arc::new(tokio::sync::Mutex::new(())),
+                    lifecycle: DeviceLifecycle::new(),
+                    jobs: BlockingJobTracker::new(),
+                    runtime: std::sync::Mutex::new(None),
+                })
+            })
+            .clone()
+    }
+
+    fn require_current_binding(&self, binding: ManagedRouterBinding) -> Result<(), String> {
+        match self.traffic_db.managed_binding_is_current(binding) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "device {} is not managed at runtime generation {}",
+                binding.router_id, binding.runtime_generation
+            )),
+            Err(error) => Err(format!("device fence check failed: {error}")),
+        }
+    }
+
+    fn spawn_worker(&self, slot: &Arc<DeviceSlot>, spec: DeviceRuntimeSpec) {
+        let (readiness_tx, _readiness_rx) = watch::channel(PollReadiness::starting());
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
         let worker = DeviceWorker::new(
@@ -164,115 +230,147 @@ impl CoordinatorInner {
             self.broadcast_tx.clone(),
             self.snapshot_cache.clone(),
             self.probe_state.clone(),
-            readiness_tx,
+            slot.lifecycle.clone(),
+            slot.jobs.clone(),
+            readiness_tx.clone(),
             command_rx,
             stop_rx,
         );
         self.readiness
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(spec.device_id.clone(), readiness_rx);
-        RuntimeEntry {
+            .insert(spec.device_id.clone(), readiness_tx.clone());
+        let entry = RuntimeEntry {
             spec,
             command_tx,
             stop_tx,
             handle: tokio::spawn(worker.run()),
-        }
+            jobs: slot.jobs.clone(),
+        };
+        *slot
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(entry);
     }
 
-    async fn upsert_device(&self, spec: DeviceRuntimeSpec) -> Result<(), String> {
-        if self.is_shutting_down() {
-            return Err("device coordinator is shutting down".into());
-        }
-        let slot = {
-            let mut slots = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slots
-                .entry(spec.device_id.clone())
-                .or_insert_with(|| {
-                    Arc::new(DeviceSlot {
-                        lifecycle: tokio::sync::Mutex::new(None),
-                    })
-                })
-                .clone()
-        };
-        let mut lifecycle = slot.lifecycle.lock().await;
-        if self.is_shutting_down() {
-            return Err("device coordinator is shutting down".into());
-        }
-
-        match lifecycle.as_mut() {
-            None => {
-                *lifecycle = Some(self.spawn_worker(spec));
-                Ok(())
-            }
-            Some(entry) => {
-                if spec.binding.router_id == entry.spec.binding.router_id
-                    && spec.binding.runtime_generation < entry.spec.binding.runtime_generation
-                {
-                    return Err(format!(
-                        "stale runtime generation {} for device {}",
-                        spec.binding.runtime_generation, spec.device_id
-                    ));
-                }
-                let same_runtime = entry.spec.device_id == spec.device_id
-                    && entry.spec.binding == spec.binding
-                    && entry.spec.connection == spec.connection;
-                if same_runtime {
-                    if entry.spec.poll_interval != spec.poll_interval {
-                        let _ = entry
-                            .command_tx
-                            .send(WorkerCommand::SetPollInterval(spec.poll_interval));
-                    }
-                } else {
-                    let _ = entry
-                        .command_tx
-                        .send(WorkerCommand::ReplaceRuntime(spec.clone()));
-                }
-                entry.spec = spec;
-                Ok(())
-            }
-        }
-    }
-
-    #[allow(dead_code)] // RV-006 wires deletion to this drain boundary.
-    async fn remove_device(&self, device_id: &str) -> Result<bool, String> {
-        let slot = {
-            let slots = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slots.get(device_id).cloned()
-        };
-        let Some(slot) = slot else {
-            return Ok(false);
-        };
-        let mut lifecycle = slot.lifecycle.lock().await;
-        let entry = lifecycle.take();
+    fn remove_readiness(&self, device_id: &str) {
         self.readiness
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(device_id);
-        {
-            let mut slots = self
-                .slots
+    }
+
+    /// Install or reconcile one device runtime. The caller holds the device
+    /// command queue, so lifecycle commands for this device are serialized.
+    async fn reconcile_locked(
+        &self,
+        slot: &Arc<DeviceSlot>,
+        spec: DeviceRuntimeSpec,
+    ) -> Result<(), String> {
+        let existing = {
+            let runtime = slot
+                .runtime
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if slots
-                .get(device_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &slot))
-            {
-                slots.remove(device_id);
+            runtime.as_ref().map(|entry| RuntimeEntryView {
+                spec: entry.spec.clone(),
+                command_tx: entry.command_tx.clone(),
+                stop_tx: entry.stop_tx.clone(),
+            })
+        };
+        let Some(current) = existing else {
+            if self.is_shutting_down() {
+                return Err("device coordinator is shutting down".into());
+            }
+            let _gate = slot.lifecycle.apply.clone().lock_owned().await;
+            if self.is_shutting_down() {
+                return Err("device coordinator is shutting down".into());
+            }
+            self.require_current_binding(spec.binding)?;
+            if self.is_shutting_down() {
+                return Err("device coordinator is shutting down".into());
+            }
+            self.spawn_worker(slot, spec);
+            return Ok(());
+        };
+
+        if spec.binding.router_id == current.spec.binding.router_id
+            && spec.binding.runtime_generation < current.spec.binding.runtime_generation
+        {
+            return Err(format!(
+                "stale runtime generation {} for device {}",
+                spec.binding.runtime_generation, current.spec.device_id
+            ));
+        }
+        let same_runtime = current.spec.device_id == spec.device_id
+            && current.spec.binding == spec.binding
+            && current.spec.connection == spec.connection;
+        if same_runtime {
+            let _gate = slot.lifecycle.apply.clone().lock_owned().await;
+            if self.is_shutting_down() {
+                return Err("device coordinator is shutting down".into());
+            }
+            self.require_current_binding(spec.binding)?;
+            let interval_changed = current.spec.poll_interval != spec.poll_interval;
+            if interval_changed {
+                let _ = current
+                    .command_tx
+                    .send(WorkerCommand::SetPollInterval(spec.poll_interval));
+            }
+            let mut runtime = slot
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = runtime.as_mut() {
+                entry.spec = spec;
+            }
+            return Ok(());
+        }
+
+        // A different binding or connection replaces the runtime: never start a
+        // replacement from a spec whose durable binding already moved.
+        let _gate = slot.lifecycle.apply.clone().lock_owned().await;
+        if self.is_shutting_down() {
+            return Err("device coordinator is shutting down".into());
+        }
+        self.require_current_binding(spec.binding)?;
+        let _ = current.stop_tx.send_replace(true);
+        drop(_gate);
+        let entry = slot
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(entry) = entry {
+            if let Err(error) = entry.drain(self.options.drain_timeout).await {
+                self.set_device_stopped(&current.spec.device_id, &error);
+                return Err(error);
             }
         }
-        let result = match entry {
-            Some(entry) => entry.drain().await.map(|()| true),
-            None => Ok(true),
-        };
-        drop(lifecycle);
-        result
+        self.snapshot_cache.clear_device(&spec.device_id).await;
+        if self.is_shutting_down() {
+            return Err("device coordinator is shutting down".into());
+        }
+        self.spawn_worker(slot, spec);
+        Ok(())
+    }
+
+    /// Record a stopped readiness value for a device whose runtime could not be
+    /// drained. The slot stays so a repeated command retries the drain.
+    fn set_device_stopped(&self, device_id: &str, error: &str) {
+        if let Some(sender) = self.readiness_sender(device_id) {
+            sender.send_replace(PollReadiness::stopped(format!(
+                "device worker drain failed: {error}"
+            )));
+        }
+    }
+
+    fn readiness_sender(&self, device_id: &str) -> Option<watch::Sender<PollReadiness>> {
+        self.readiness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(device_id)
+            .cloned()
     }
 
     async fn stop_all_devices(&self) {
@@ -287,19 +385,19 @@ impl CoordinatorInner {
                 .collect::<Vec<_>>()
         };
         for (device_id, slot) in slots {
-            let mut lifecycle = slot.lifecycle.lock().await;
-            let entry = lifecycle.take();
-            drop(lifecycle);
+            let _command = slot.command.clone().lock_owned().await;
+            let entry = slot
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             if let Some(entry) = entry {
-                if let Err(error) = entry.drain().await {
+                if let Err(error) = entry.drain(self.options.drain_timeout).await {
                     warn!(%device_id, %error, "Device worker drain failed");
                 }
             }
+            self.remove_readiness(&device_id);
         }
-        self.readiness
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
     }
 
     fn spawn_services(&self) {
@@ -358,7 +456,7 @@ impl CoordinatorInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .map(|receiver| receiver.borrow().clone())
+            .map(|sender| sender.borrow().clone())
             .collect::<Vec<_>>();
         let mut readiness = aggregate_readiness(readiness);
         if let Some(error) = self.maintenance_state.last_error() {
@@ -374,7 +472,7 @@ impl CoordinatorInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(device_id)
-            .map(|receiver| receiver.borrow().clone())
+            .map(|sender| sender.borrow().clone())
     }
 
     #[cfg(test)]
@@ -503,8 +601,9 @@ impl DeviceCoordinator {
     /// wait for process shutdown. Lifecycle commands can run concurrently.
     pub(crate) async fn run(self, initial_specs: Vec<DeviceRuntimeSpec>) {
         self.inner.spawn_services();
+        let control = self.control();
         for spec in initial_specs {
-            if let Err(error) = self.inner.upsert_device(spec).await {
+            if let Err(error) = control.upsert_device(spec).await {
                 error!(%error, "Failed to start device worker");
             }
         }
@@ -517,10 +616,49 @@ impl DeviceCoordinator {
 
         self.inner.stop_all_devices().await;
         if let Some(services) = self.inner.take_services() {
-            services.drain().await;
+            services.drain(self.inner.options.drain_timeout).await;
         }
         info!("Device coordinator stopped");
     }
+}
+
+/// Held for the duration of one device lifecycle command. The command queue is
+/// serialized per device, so a command that commits a configuration change, an
+/// override, or a deletion cannot interleave with another command for it.
+pub(crate) struct DeviceCommandGuard {
+    inner: Arc<CoordinatorInner>,
+    slot: Arc<DeviceSlot>,
+    _command: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl DeviceCommandGuard {
+    /// Acquire the short result-application gate while the command queue is held.
+    pub(crate) async fn apply(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.slot.lifecycle.apply.clone().lock_owned().await
+    }
+
+    /// Install or reconcile the runtime for this device after the command's
+    /// durable commit succeeded.
+    pub(crate) async fn reconcile(self, spec: DeviceRuntimeSpec) -> Result<(), String> {
+        self.inner.reconcile_locked(&self.slot, spec).await
+    }
+}
+
+/// Outcome of a completed device deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceDeletion {
+    Deleted,
+    AlreadyDeleted,
+}
+
+/// Why a device deletion did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeviceDeleteError {
+    NotFound,
+    NotManaged,
+    Database(String),
+    /// The tombstone committed, but the runtime or its blocking jobs did not drain.
+    DrainFailed(String),
 }
 
 /// Process-level handle to the global coordinator.
@@ -555,18 +693,157 @@ impl CoordinatorControl {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.into());
     }
 
-    /// Idempotently install or update one device runtime. Connection/binding
-    /// changes replace only that device's Adapter; interval-only changes update
-    /// its timer. Durable generation fencing at side-effect boundaries is RV-006.
-    pub(crate) async fn upsert_device(&self, spec: DeviceRuntimeSpec) -> Result<(), String> {
-        self.inner.upsert_device(spec).await
+    /// Serialize one lifecycle command for a device. Rejects once shutdown began
+    /// so no command can install a runtime after the stop sweep.
+    pub(crate) async fn begin_device_command(
+        &self,
+        device_id: &str,
+    ) -> Result<DeviceCommandGuard, String> {
+        if self.inner.is_shutting_down() {
+            return Err("device coordinator is shutting down".into());
+        }
+        let slot = self.inner.device_slot(device_id);
+        let command = slot.command.clone().lock_owned().await;
+        if self.inner.is_shutting_down() {
+            return Err("device coordinator is shutting down".into());
+        }
+        Ok(DeviceCommandGuard {
+            inner: self.inner.clone(),
+            slot,
+            _command: command,
+        })
     }
 
-    /// Stop and drain one runtime. This is the lifecycle boundary RV-006 will
-    /// combine with a durable tombstone and generation advance.
-    #[allow(dead_code)] // RV-006 wires deletion to this drain boundary.
-    pub(crate) async fn remove_device(&self, device_id: &str) -> Result<bool, String> {
-        self.inner.remove_device(device_id).await
+    /// Acquire only the result-application gate, creating the slot if needed.
+    /// Used for device-local changes that must not wait for a full command queue.
+    pub(crate) async fn lock_device_apply(
+        &self,
+        device_id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        if self.inner.is_shutting_down() {
+            return Err("device coordinator is shutting down".into());
+        }
+        let slot = self.inner.device_slot(device_id);
+        Ok(slot.lifecycle.apply.clone().lock_owned().await)
+    }
+
+    /// Idempotently install or update one device runtime. Connection/binding
+    /// changes replace only that device's Adapter and drain the old runtime;
+    /// interval-only changes update its timer.
+    pub(crate) async fn upsert_device(&self, spec: DeviceRuntimeSpec) -> Result<(), String> {
+        let command = self.begin_device_command(&spec.device_id).await?;
+        command.reconcile(spec).await
+    }
+
+    /// Commit the durable tombstone, then drain the runtime and blocking jobs.
+    /// Success is reported only after no further observation can reach the
+    /// device.
+    #[cfg_attr(not(test), allow(dead_code))] // RV-007/RV-008 expose the C1 route.
+    pub(crate) async fn delete_device(
+        &self,
+        device_id: &str,
+    ) -> Result<DeviceDeletion, DeviceDeleteError> {
+        let command = self
+            .begin_device_command(device_id)
+            .await
+            .map_err(DeviceDeleteError::Database)?;
+        let slot = command.slot.clone();
+        let deletion = {
+            let _gate = command.apply().await;
+            let outcome = self
+                .inner
+                .traffic_db
+                .tombstone_managed_device(device_id, chrono::Utc::now().timestamp_millis())
+                .map_err(|error| DeviceDeleteError::Database(error.to_string()))?;
+            let deletion = match outcome {
+                TombstoneOutcome::Tombstoned { .. } => DeviceDeletion::Deleted,
+                TombstoneOutcome::AlreadyDeleted { .. } => DeviceDeletion::AlreadyDeleted,
+                TombstoneOutcome::NotManaged { .. } => return Err(DeviceDeleteError::NotManaged),
+                TombstoneOutcome::NotFound => return Err(DeviceDeleteError::NotFound),
+            };
+            let stop_tx = slot
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .map(|entry| entry.stop_tx.clone());
+            if let Some(stop_tx) = stop_tx {
+                let _ = stop_tx.send_replace(true);
+            }
+            deletion
+        };
+
+        let entry = slot
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let drain_timeout = self.inner.options.drain_timeout;
+        let drained = match entry {
+            Some(entry) => entry.drain(drain_timeout).await,
+            // An earlier attempt may have dropped the runtime while a blocking
+            // observation job was still running; the tracker still owns it.
+            None => match tokio::time::timeout(drain_timeout, slot.jobs.wait_idle()).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(format!(
+                    "blocking observation jobs did not drain within the lifecycle timeout \
+                     ({} outstanding)",
+                    slot.jobs.outstanding()
+                )),
+            },
+        };
+        if let Err(error) = drained {
+            // The tombstone stands; keep the slot and tracker so a repeated
+            // deletion retries the drain and can succeed later.
+            self.inner.set_device_stopped(device_id, &error);
+            return Err(DeviceDeleteError::DrainFailed(error));
+        }
+        self.inner.snapshot_cache.clear_device(device_id).await;
+        self.inner.remove_readiness(device_id);
+        {
+            let mut slots = self
+                .inner
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slots
+                .get(device_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                slots.remove(device_id);
+            }
+        }
+        drop(command);
+        Ok(deletion)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_publish_hook(
+        &self,
+        device_id: &str,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        let slots = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = slots.get(device_id) {
+            slot.lifecycle.set_before_publish_hook(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_jobs(&self, device_id: &str) -> usize {
+        let slots = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots
+            .get(device_id)
+            .map(|slot| slot.jobs.outstanding())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -597,8 +874,9 @@ mod tests {
         CounterSampleTime, IdentityData, InterfaceEntry, RouteEntry, RouterBackend, RouterData,
         RouterType, SystemData,
     };
-    use crate::db::TrafficQuery;
+    use crate::db::{DatabaseError, TrafficQuery};
     use crate::error::AppError;
+    use crate::poller::snapshot_cache;
     use crate::ws::protocol::LatencyProbe;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -613,8 +891,14 @@ mod tests {
         serial: String,
         connect_calls: AtomicUsize,
         fetch_calls: AtomicUsize,
+        connect_started: AtomicUsize,
+        fetch_started: AtomicUsize,
+        live_backends: AtomicUsize,
         stall_connect: AtomicBool,
         mode: Mutex<FakeMode>,
+        /// When present, connect (or fetch) blocks until a permit is released.
+        connect_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        fetch_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
 
     impl FakeDevice {
@@ -624,8 +908,13 @@ mod tests {
                 serial: serial.into(),
                 connect_calls: AtomicUsize::new(0),
                 fetch_calls: AtomicUsize::new(0),
+                connect_started: AtomicUsize::new(0),
+                fetch_started: AtomicUsize::new(0),
+                live_backends: AtomicUsize::new(0),
                 stall_connect: AtomicBool::new(false),
                 mode: Mutex::new(FakeMode::Data),
+                connect_gate: Mutex::new(None),
+                fetch_gate: Mutex::new(None),
             })
         }
 
@@ -639,6 +928,45 @@ mod tests {
 
         fn fetches(&self) -> usize {
             self.fetch_calls.load(AtomicOrdering::SeqCst)
+        }
+
+        fn connects_started(&self) -> usize {
+            self.connect_started.load(AtomicOrdering::SeqCst)
+        }
+
+        fn fetches_started(&self) -> usize {
+            self.fetch_started.load(AtomicOrdering::SeqCst)
+        }
+
+        fn live_backends(&self) -> usize {
+            self.live_backends.load(AtomicOrdering::SeqCst)
+        }
+
+        /// Install a gate that blocks new connects until release_connect runs.
+        fn gate_connect(&self) -> Arc<tokio::sync::Semaphore> {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.connect_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        fn gate_fetch(&self) -> Arc<tokio::sync::Semaphore> {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.fetch_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        async fn await_connect_gate(&self) {
+            let gate = self.connect_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+        }
+
+        async fn await_fetch_gate(&self) {
+            let gate = self.fetch_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
         }
 
         fn data(&self, call: usize) -> RouterData {
@@ -662,6 +990,14 @@ mod tests {
         device: Arc<FakeDevice>,
     }
 
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            self.device
+                .live_backends
+                .fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+    }
+
     #[async_trait]
     impl RouterBackend for FakeBackend {
         async fn connect(_config: &RouterConnectionConfig) -> Result<Self, AppError>
@@ -672,6 +1008,10 @@ mod tests {
         }
 
         async fn fetch_all(&self) -> Result<RouterData, AppError> {
+            self.device
+                .fetch_started
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            self.device.await_fetch_gate().await;
             let call = self.device.fetch_calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             let mode = *self.device.mode.lock().unwrap();
             match mode {
@@ -767,10 +1107,18 @@ mod tests {
                     devices.get(&config.host).cloned()
                 }
                 .ok_or(AppError::RouterUnreachable)?;
-                device.connect_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                device.connect_started.fetch_add(1, AtomicOrdering::SeqCst);
                 if device.stall_connect.load(AtomicOrdering::SeqCst) {
                     return std::future::pending().await;
                 }
+                device.await_connect_gate().await;
+                device.connect_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                assert_eq!(
+                    device.live_backends(),
+                    0,
+                    "a replacement Adapter must never coexist with the drained one"
+                );
+                device.live_backends.fetch_add(1, AtomicOrdering::SeqCst);
                 Ok(Box::new(FakeBackend { device }) as Box<dyn RouterBackend>)
             })
         })
@@ -801,6 +1149,8 @@ mod tests {
     struct Harness {
         control: CoordinatorControl,
         handle: JoinHandle<()>,
+        snapshots: Arc<snapshot_cache::SnapshotCache>,
+        broadcasts: tokio::sync::broadcast::Sender<Arc<ServerMessage>>,
     }
 
     impl Harness {
@@ -811,6 +1161,57 @@ mod tests {
                 .expect("coordinator should stop")
                 .expect("coordinator task should not panic");
         }
+    }
+
+    /// Blocking gate used by the one-shot test hooks. Hooks run on a blocking
+    /// thread or a multi-threaded worker, so a condition variable is safe.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+        reached: AtomicBool,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        /// Announce arrival, then block until the test opens the gate.
+        fn signal_and_wait(&self) {
+            self.reached.store(true, AtomicOrdering::SeqCst);
+            self.wait();
+        }
+
+        fn reached(&self) -> bool {
+            self.reached.load(AtomicOrdering::SeqCst)
+        }
+
+        fn wait(&self) {
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*open {
+                open = self
+                    .changed
+                    .wait(open)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn open(&self) {
+            *self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn blocking_hook(gate: &Arc<Gate>) -> Arc<dyn Fn() + Send + Sync> {
+        let gate = gate.clone();
+        Arc::new(move || gate.signal_and_wait())
     }
 
     fn test_router(db: &TrafficDb, host: &str, serial: &str) -> (i64, String, DeviceRuntimeSpec) {
@@ -849,8 +1250,8 @@ mod tests {
         let probe_targets = Arc::new(RwLock::new(Vec::new()));
         let coordinator = DeviceCoordinator::new_with_connector(
             config,
-            broadcast_tx,
-            snapshot_cache,
+            broadcast_tx.clone(),
+            snapshot_cache.clone(),
             db.clone(),
             probe_targets,
             connector_for(devices.clone()),
@@ -858,7 +1259,12 @@ mod tests {
         );
         let control = coordinator.control();
         let handle = tokio::spawn(coordinator.run(specs));
-        Harness { control, handle }
+        Harness {
+            control,
+            handle,
+            snapshots: snapshot_cache,
+            broadcasts: broadcast_tx,
+        }
     }
 
     fn fast_options() -> (CoordinatorOptions, Arc<AtomicUsize>) {
@@ -874,6 +1280,7 @@ mod tests {
             }),
             maintenance_interval: Duration::from_millis(30),
             probe_interval: Some(Duration::from_millis(30)),
+            drain_timeout: Duration::from_secs(5),
         };
         (options, batches)
     }
@@ -1084,6 +1491,41 @@ mod tests {
         let (exact_download, gaps) = aggregate_totals(&db, router_id);
         assert!(exact_download.parse::<u64>().unwrap() > 0);
         assert_eq!(gaps, 0, "interval changes must not reset counter baselines");
+        assert_eq!(
+            durable_generation(&db, router_id),
+            spec.binding.runtime_generation,
+            "an interval-only change must not advance the durable generation"
+        );
+        assert!(db.managed_binding_is_current(spec.binding).unwrap());
+        let stale = ManagedRouterBinding {
+            router_id,
+            runtime_generation: spec.binding.runtime_generation + 1,
+        };
+        let stale_sample = crate::db::TrafficSampleInput {
+            router_id,
+            interface_id: 1,
+            started_at_ms: 0,
+            ended_at_ms: 5_000,
+            duration_ms: 5_000,
+            download_bytes: 1,
+            upload_bytes: 1,
+            download_bps: 1.0,
+            upload_bps: 1.0,
+            quality: crate::db::TrafficQuality::Exact,
+            source: "stale-generation",
+        };
+        let stale_checkpoint = crate::db::CounterCheckpointInput {
+            router_id,
+            interface_id: 1,
+            rx_counter: "1",
+            tx_counter: "1",
+            observed_at_ms: 5_000,
+            reboot_marker: None,
+        };
+        assert!(matches!(
+            db.commit_sample_and_checkpoint(stale, &stale_sample, &stale_checkpoint),
+            Err(DatabaseError::FenceRejected { .. })
+        ));
         harness.shutdown().await;
     }
 
@@ -1134,8 +1576,15 @@ mod tests {
                 .state,
             PollReadinessState::Ready
         );
-        let (_, gaps) = aggregate_totals(&db, router_a);
-        assert_eq!(gaps, 0, "connection replacement preserves exact baselines");
+        // A drained runtime restarts without in-process counter baselines, so the
+        // reconnect window is recorded as a sampling gap instead of fabricated
+        // exact traffic; A's history stays readable and B is untouched.
+        let (exact_download, gaps) = aggregate_totals(&db, router_a);
+        assert!(exact_download.parse::<u64>().unwrap() > 0);
+        assert!(
+            gaps >= 1,
+            "the replacement restart window must be recorded as a gap"
+        );
         harness.shutdown().await;
     }
 
@@ -1146,9 +1595,16 @@ mod tests {
         let device = FakeDevice::new("fake-a", "serial-a");
         let devices = Arc::new(Mutex::new(HashMap::from([("fake-a".to_string(), device)])));
         let (options, _batches) = fast_options();
-        let harness = start_harness(db, devices, vec![spec.clone()], options);
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
         wait_ready(&harness.control, &spec.device_id).await;
 
+        // The durable row must already carry the generation the command installs.
+        db.test_connection()
+            .execute(
+                "UPDATE routers SET runtime_generation = 1 WHERE id = ?1",
+                [spec.binding.router_id],
+            )
+            .unwrap();
         let mut newer = spec.clone();
         newer.binding.runtime_generation = 1;
         harness.control.upsert_device(newer).await.unwrap();
@@ -1196,5 +1652,536 @@ mod tests {
             );
             harness.shutdown().await;
         }
+    }
+    fn drain_options(drain_timeout: Duration) -> (CoordinatorOptions, Arc<AtomicUsize>) {
+        let (mut options, batches) = fast_options();
+        options.drain_timeout = drain_timeout;
+        (options, batches)
+    }
+
+    fn history_readable(db: &TrafficDb, internal_uuid: &str) -> bool {
+        let conn = db.test_connection();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM traffic_samples s JOIN routers r ON r.id = s.router_id
+             WHERE r.internal_uuid = ?1)",
+            [internal_uuid],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    }
+
+    fn sample_count(db: &TrafficDb) -> i64 {
+        let conn = db.test_connection();
+        conn.query_row("SELECT COUNT(*) FROM traffic_samples", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn durable_generation(db: &TrafficDb, router_id: i64) -> i64 {
+        let conn = db.test_connection();
+        conn.query_row(
+            "SELECT runtime_generation FROM routers WHERE id = ?1",
+            [router_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    async fn wait_connects_started(device: &FakeDevice, minimum: usize) {
+        wait_until(|| device.connects_started() >= minimum).await;
+    }
+
+    async fn wait_fetches_started(device: &FakeDevice, minimum: usize) {
+        wait_until(|| device.fetches_started() >= minimum).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_completion_after_deletion_never_starts_a_runtime() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let gate = device.gate_connect();
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+
+        wait_connects_started(&device, 1).await;
+        let deletion = tokio::spawn({
+            let control = harness.control.clone();
+            let device_id = device_id.clone();
+            async move { control.delete_device(&device_id).await }
+        });
+        wait_until(|| harness.control.readiness_for(&spec.device_id).is_some()).await;
+        // The worker is parked inside connect: the deletion cannot report success.
+        assert!(
+            !deletion.is_finished(),
+            "delete must wait for the connect gate"
+        );
+        gate.add_permits(1);
+        let outcome = deletion.await.unwrap();
+        assert_eq!(outcome, Ok(DeviceDeletion::Deleted));
+        assert_eq!(device.live_backends(), 0, "no Adapter may survive deletion");
+        assert_eq!(durable_generation(&db, router_id), 1);
+        assert!(!history_readable(&db, &device_id));
+        assert!(harness.snapshots.read().await.is_none());
+        assert!(harness.control.readiness_for(&spec.device_id).is_none());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fetch_completion_after_deletion_writes_no_observation() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let gate = device.gate_fetch();
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+
+        wait_fetches_started(&device, 1).await;
+        assert_eq!(
+            harness.control.delete_device(&device_id).await,
+            Ok(DeviceDeletion::Deleted)
+        );
+        gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(device.live_backends(), 0);
+        assert!(!history_readable(&db, &device_id));
+        assert_eq!(durable_generation(&db, router_id), 1);
+        assert!(harness.snapshots.read().await.is_none());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn observation_blocked_before_the_sample_transaction_is_fenced() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+        let mut broadcasts = harness.broadcasts.subscribe();
+
+        // The first poll only establishes the durable checkpoint; arm the seam for
+        // the first observation that would commit a sample.
+        wait_ready(&harness.control, &spec.device_id).await;
+        let gate = Gate::new();
+        db.hooks.set_before_sample_write(Some(blocking_hook(&gate)));
+        wait_until(|| gate.reached()).await;
+
+        let cached_before = harness.snapshots.read().await;
+        let samples_before = sample_count(&db);
+        let readiness_before = harness.control.readiness_for(&spec.device_id);
+        // Drop everything published before the tombstone; only later messages count.
+        while broadcasts.try_recv().is_ok() {}
+
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
+                .unwrap(),
+            crate::db::TombstoneOutcome::Tombstoned {
+                router_id,
+                runtime_generation: 1,
+            }
+        );
+        gate.open();
+        wait_until(|| harness.control.tracked_jobs(&spec.device_id) == 0).await;
+
+        assert_eq!(
+            sample_count(&db),
+            samples_before,
+            "the fenced observation must not commit a sample"
+        );
+        let cached_after = harness.snapshots.read().await;
+        match (&cached_before, &cached_after) {
+            (Some(before), Some(after)) => assert!(
+                Arc::ptr_eq(before, after),
+                "a fenced observation must not republish the snapshot"
+            ),
+            (None, None) => {}
+            _ => panic!("the cache entry appeared or vanished without a publication"),
+        }
+        assert_eq!(
+            harness.control.readiness_for(&spec.device_id),
+            readiness_before,
+            "a fenced observation must not publish readiness"
+        );
+        let mut published = Vec::new();
+        while let Ok(message) = broadcasts.try_recv() {
+            published.push(message);
+        }
+        let dashboard: Vec<&str> = published
+            .iter()
+            .filter_map(|message| match message.as_ref() {
+                ServerMessage::Snapshot { .. } => Some("snapshot"),
+                ServerMessage::Update { .. } => Some("update"),
+                ServerMessage::ConnectionStatus { .. } => None,
+            })
+            .collect();
+        assert!(
+            dashboard.is_empty(),
+            "no dashboard message may be broadcast after the tombstone: {dashboard:?}"
+        );
+        wait_until(|| device.live_backends() == 0).await;
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tombstone_waits_for_the_sample_commit_and_later_observations_stop() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+
+        wait_ready(&harness.control, &spec.device_id).await;
+        // Count first: the hook holds the database mutex while it is armed.
+        let samples_before = sample_count(&db);
+        let gate = Gate::new();
+        db.hooks
+            .set_before_sample_commit(Some(blocking_hook(&gate)));
+        wait_until(|| gate.reached()).await;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let tombstone = {
+            let db = db.clone();
+            let device_id = device_id.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let outcome = db
+                    .tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
+                    .unwrap();
+                done.store(true, AtomicOrdering::SeqCst);
+                outcome
+            })
+        };
+        for _ in 0..32 {
+            std::thread::yield_now();
+        }
+        assert!(
+            !done.load(AtomicOrdering::SeqCst),
+            "the tombstone must wait for the in-flight sample transaction"
+        );
+        gate.open();
+        assert_eq!(
+            tombstone.join().unwrap(),
+            crate::db::TombstoneOutcome::Tombstoned {
+                router_id,
+                runtime_generation: 1,
+            }
+        );
+        let committed = sample_count(&db);
+        assert!(
+            committed > samples_before,
+            "the in-flight sample commits before the tombstone"
+        );
+        wait_until(|| harness.control.tracked_jobs(&spec.device_id) == 0).await;
+        assert_eq!(
+            sample_count(&db),
+            committed,
+            "no observation may commit after the tombstone"
+        );
+        harness.shutdown().await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn publish_hook_after_tombstone_discards_cache_readiness_and_broadcast() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+        let mut broadcasts = harness.broadcasts.subscribe();
+        wait_ready(&harness.control, &spec.device_id).await;
+
+        let gate = Gate::new();
+        harness
+            .control
+            .set_before_publish_hook(&spec.device_id, Some(blocking_hook(&gate)));
+        wait_until(|| gate.reached()).await;
+        let readiness_before = harness.control.readiness_for(&spec.device_id);
+        assert!(readiness_before.is_some());
+        while broadcasts.try_recv().is_ok() {}
+
+        // Tombstone directly: the worker holds the apply gate inside the hook, so the
+        // deletion path itself could not run yet.
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
+                .unwrap(),
+            crate::db::TombstoneOutcome::Tombstoned {
+                router_id,
+                runtime_generation: 1,
+            }
+        );
+        gate.open();
+        // The worker must observe the tombstone, leave, and publish nothing.
+        assert_eq!(
+            harness.control.delete_device(&device_id).await,
+            Ok(DeviceDeletion::AlreadyDeleted)
+        );
+        assert!(harness.snapshots.read().await.is_none());
+        assert!(harness.control.readiness_for(&spec.device_id).is_none());
+        let mut published = Vec::new();
+        while let Ok(message) = broadcasts.try_recv() {
+            published.push(message);
+        }
+        assert!(
+            !published.iter().any(|message| matches!(
+                message.as_ref(),
+                ServerMessage::Snapshot { .. } | ServerMessage::Update { .. }
+            )),
+            "a fenced worker must not broadcast a dashboard message"
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn blocked_job_reports_drain_failure_then_succeeds_on_retry() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_millis(100));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+        wait_ready(&harness.control, &spec.device_id).await;
+
+        let gate = Gate::new();
+        db.hooks.set_before_sample_write(Some(blocking_hook(&gate)));
+        wait_until(|| gate.reached()).await;
+
+        let failure = harness.control.delete_device(&device_id).await;
+        assert!(
+            matches!(failure, Err(DeviceDeleteError::DrainFailed(_))),
+            "an undrainable job must not report success: {failure:?}"
+        );
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
+                .unwrap(),
+            crate::db::TombstoneOutcome::AlreadyDeleted {
+                router_id,
+                runtime_generation: 1,
+            }
+        );
+        assert_eq!(
+            harness
+                .control
+                .readiness_for(&spec.device_id)
+                .map(|readiness| readiness.state),
+            Some(PollReadinessState::Stopped)
+        );
+        assert_eq!(harness.control.tracked_jobs(&spec.device_id), 1);
+
+        gate.open();
+        wait_until(|| harness.control.tracked_jobs(&spec.device_id) == 0).await;
+        let retried = harness.control.delete_device(&device_id).await;
+        assert_eq!(retried, Ok(DeviceDeletion::AlreadyDeleted));
+        assert!(harness.snapshots.read().await.is_none());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tombstoned_device_is_never_restarted_from_a_stale_spec() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        // Make this device the durable singleton owner, as a real import would.
+        db.test_connection()
+            .execute(
+                "INSERT INTO managed_import_completion(id, router_id, no_device, completed_at_ms)
+                 VALUES(1, ?1, 0, 1)",
+                [router_id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
+                .unwrap(),
+            crate::db::TombstoneOutcome::Tombstoned {
+                router_id,
+                runtime_generation: 1,
+            }
+        );
+        assert!(
+            db.singleton_runtime_binding(true).unwrap().is_none(),
+            "a tombstoned owner must not yield a runtime binding"
+        );
+
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![], options);
+        let error = harness
+            .control
+            .upsert_device(spec.clone())
+            .await
+            .expect_err("a tombstoned binding must not start a runtime");
+        assert!(
+            error.contains("not managed at runtime generation"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            device.connects_started(),
+            0,
+            "no Adapter may be constructed"
+        );
+        assert!(harness.control.readiness_for(&spec.device_id).is_none());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deleting_a_keeps_b_fetching_and_writing() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (router_a, device_a_id, spec_a) = test_router(&db, "fake-a", "serial-a");
+        let (router_b, _, spec_b) = test_router(&db, "fake-b", "serial-b");
+        let device_a = FakeDevice::new("fake-a", "serial-a");
+        let device_b = FakeDevice::new("fake-b", "serial-b");
+        let devices = Arc::new(Mutex::new(HashMap::from([
+            ("fake-a".to_string(), device_a.clone()),
+            ("fake-b".to_string(), device_b.clone()),
+        ])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(
+            db.clone(),
+            devices,
+            vec![spec_a.clone(), spec_b.clone()],
+            options,
+        );
+        wait_ready(&harness.control, &spec_a.device_id).await;
+        wait_ready(&harness.control, &spec_b.device_id).await;
+
+        let gate = Gate::new();
+        harness
+            .control
+            .set_before_publish_hook(&spec_a.device_id, Some(blocking_hook(&gate)));
+        wait_until(|| gate.reached()).await;
+        let deletion = tokio::spawn({
+            let control = harness.control.clone();
+            let device_a_id = device_a_id.clone();
+            async move { control.delete_device(&device_a_id).await }
+        });
+        let b_fetches = device_b.fetches();
+        wait_fetches(&device_b, b_fetches + 2).await;
+        assert!(
+            !deletion.is_finished(),
+            "deleting A must wait for A's publish gate"
+        );
+        gate.open();
+        assert_eq!(deletion.await.unwrap(), Ok(DeviceDeletion::Deleted));
+
+        assert_eq!(
+            harness
+                .control
+                .readiness_for(&spec_b.device_id)
+                .unwrap()
+                .state,
+            PollReadinessState::Ready
+        );
+        let (b_exact, b_gaps) = aggregate_totals(&db, router_b);
+        assert!(b_exact.parse::<u64>().unwrap() > 0);
+        assert_eq!(b_gaps, 0);
+        assert!(harness.snapshots.read().await.is_some());
+        assert_eq!(durable_generation(&db, router_a), 1);
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connection_replacement_drops_the_old_adapter_before_reconnecting() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (_, _, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+        wait_ready(&harness.control, &spec.device_id).await;
+        assert_eq!(device.live_backends(), 1);
+
+        let gate = device.gate_connect();
+        let mut changed = spec.clone();
+        changed.connection.username = "replacement".into();
+        let reconnect = tokio::spawn({
+            let control = harness.control.clone();
+            async move { control.upsert_device(changed).await }
+        });
+        wait_connects_started(&device, 2).await;
+        assert_eq!(
+            device.live_backends(),
+            0,
+            "the drained Adapter is dropped before the replacement connects"
+        );
+        gate.add_permits(1);
+        reconnect.await.unwrap().unwrap();
+        wait_ready(&harness.control, &spec.device_id).await;
+        assert_eq!(device.live_backends(), 1);
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_commands_for_one_device_are_serialized() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (_, device_id, spec) = test_router(&db, "fake-a", "serial-a");
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
+        wait_ready(&harness.control, &spec.device_id).await;
+        let connects_before = device.connects_started();
+
+        let command = harness
+            .control
+            .begin_device_command(&spec.device_id)
+            .await
+            .unwrap();
+        let deletion = tokio::spawn({
+            let control = harness.control.clone();
+            let device_id = device_id.clone();
+            async move { control.delete_device(&device_id).await }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !deletion.is_finished(),
+            "the command queue serializes deletion"
+        );
+        drop(command);
+        assert_eq!(deletion.await.unwrap(), Ok(DeviceDeletion::Deleted));
+        assert_eq!(
+            device.connects_started(),
+            connects_before,
+            "a deletion must not construct a replacement Adapter"
+        );
+
+        let error = harness
+            .control
+            .upsert_device(spec.clone())
+            .await
+            .expect_err("a deleted device must not be restarted");
+        assert!(error.contains("not managed at runtime generation"));
+        assert_eq!(device.connects_started(), connects_before);
+        harness.shutdown().await;
     }
 }

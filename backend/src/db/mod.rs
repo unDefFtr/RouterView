@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::{Arc, MutexGuard};
 use tracing::info;
 
 #[cfg(test)]
@@ -108,6 +110,52 @@ pub struct PairingRecord {
     pub expires_at: i64,
 }
 
+/// Deterministic interleaving seams for observation-write tests. Each setter is
+/// one-shot: taking the hook before calling it keeps repeated polls from
+/// deadlocking a test that armed it once.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestHooks {
+    pub(crate) before_sample_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) before_sample_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    pub(crate) fn set_before_sample_write(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_sample_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn run_before_sample_write(&self) {
+        run_hook(&self.before_sample_write);
+    }
+
+    pub(crate) fn set_before_sample_commit(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_sample_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn run_before_sample_commit(&self) {
+        run_hook(&self.before_sample_commit);
+    }
+}
+
+#[cfg(test)]
+fn run_hook(slot: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>) {
+    let hook = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// A simple SQLite-backed store for traffic history and device overrides.
 ///
 /// Thread-safe via a Mutex — writes are infrequent (every poll tick),
@@ -116,9 +164,19 @@ pub struct TrafficDb {
     conn: Mutex<Connection>,
     _lock: Option<maintenance::DatabaseLock>,
     path: PathBuf,
+    #[cfg(test)]
+    pub(crate) hooks: TestHooks,
 }
 
 impl TrafficDb {
+    /// Test-only direct connection for assertions outside this module.
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Open (or create) the SQLite database at the given path.
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self, DatabaseError> {
@@ -142,6 +200,8 @@ impl TrafficDb {
             conn: Mutex::new(conn),
             _lock: lock,
             path: path.to_path_buf(),
+            #[cfg(test)]
+            hooks: TestHooks::default(),
         })
     }
 
@@ -153,6 +213,8 @@ impl TrafficDb {
             conn: Mutex::new(conn),
             _lock: lock,
             path: path.to_path_buf(),
+            #[cfg(test)]
+            hooks: TestHooks::default(),
         })
     }
 

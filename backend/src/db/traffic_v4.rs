@@ -533,6 +533,8 @@ impl TrafficDb {
         sample: &TrafficSampleInput<'_>,
         checkpoint: &CounterCheckpointInput<'_>,
     ) -> DatabaseResult<bool> {
+        #[cfg(test)]
+        self.hooks.run_before_sample_write();
         validate_sample(sample)?;
         validate_checkpoint(checkpoint)?;
         if sample.router_id != checkpoint.router_id
@@ -672,6 +674,8 @@ impl TrafficDb {
                 "counter checkpoint did not advance with the inserted sample".into(),
             ));
         }
+        #[cfg(test)]
+        self.hooks.run_before_sample_commit();
         tx.commit()?;
         Ok(true)
     }

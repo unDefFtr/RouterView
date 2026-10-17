@@ -253,6 +253,18 @@ pub async fn update_config(
         Some((id, public_id)) => (Some(id), public_id),
         None => (None, uuid::Uuid::new_v4().to_string()),
     };
+    // An existing device serializes this command with its runtime lifecycle; the
+    // first-device create path has no identity to race yet.
+    let command = match router_id {
+        Some(_) => Some(
+            state
+                .device_coordinator
+                .begin_device_command(&device_id)
+                .await
+                .map_err(AppError::Internal)?,
+        ),
+        None => None,
+    };
     let mut encrypted_password = None;
     let mut delete_password = false;
     match password_mode {
@@ -347,25 +359,37 @@ pub async fn update_config(
         ),
         ("theme".to_string(), next.theme.clone()),
     ];
-    let revision = state
-        .traffic_db
-        .save_managed_device_config(
-            router_id,
-            &device_id,
-            expected_revision,
-            &device_values,
-            &service_values,
-            encrypted_password.as_ref(),
-            delete_password,
-            connection_changed || encrypted_password.is_some() || delete_password,
-        )?
-        .ok_or_else(|| {
-            AppError::Conflict("configuration was modified by another request".into())
-        })?;
-    next.revision = revision;
-    if delete_password {
-        state.last_snapshot.clear_device(&device_id).await;
-    }
+    let revision = {
+        // Hold the result-application gate only for the commit and publication
+        // window so no worker result is applied against the pre-commit state.
+        let gate = match &command {
+            Some(command) => Some(command.apply().await),
+            None => None,
+        };
+        let revision = state
+            .traffic_db
+            .save_managed_device_config(
+                router_id,
+                &device_id,
+                expected_revision,
+                &device_values,
+                &service_values,
+                encrypted_password.as_ref(),
+                delete_password,
+                connection_changed || encrypted_password.is_some() || delete_password,
+            )?
+            .ok_or_else(|| {
+                AppError::Conflict("configuration was modified by another request".into())
+            })?;
+        next.revision = revision;
+        *config_guard = next.clone();
+        drop(config_guard);
+        if delete_password {
+            state.last_snapshot.clear_device(&device_id).await;
+        }
+        drop(gate);
+        revision
+    };
     let runtime_spec = match state.traffic_db.singleton_runtime_binding(false)? {
         Some(binding) => {
             let device_id = state.traffic_db.managed_device_id(binding.router_id)?;
@@ -375,12 +399,19 @@ pub async fn update_config(
         }
         None => None,
     };
-    *config_guard = next;
-    drop(config_guard);
-    if let Some(spec) = runtime_spec {
-        if let Err(error) = state.device_coordinator.upsert_device(spec).await {
-            tracing::warn!(%error, "Failed to reconcile managed device worker");
-        }
+    // The configuration and revision are committed at this point; a failed
+    // reconciliation is reported but never rolled back, so the next read shows the
+    // committed revision.
+    let reconciled = match (command, runtime_spec) {
+        (Some(command), Some(spec)) => command.reconcile(spec).await,
+        (None, Some(spec)) => state.device_coordinator.upsert_device(spec).await,
+        (_, None) => Ok(()),
+    };
+    if let Err(error) = reconciled {
+        tracing::error!(%error, "Committed device configuration could not be reconciled");
+        return Err(AppError::Internal(
+            "the committed device configuration could not be activated".into(),
+        ));
     }
 
     saved.sort_unstable();
