@@ -193,13 +193,25 @@ pub(crate) fn register_managed_router(
     target: &str,
     now: i64,
 ) -> DatabaseResult<ManagedRouterBinding> {
+    register_managed_router_with_id(tx, mac, target, now, &uuid::Uuid::new_v4().to_string())
+}
+
+/// Registration variant for a server-generated public identity allocated before
+/// any connection attempt.
+pub(crate) fn register_managed_router_with_id(
+    tx: &Transaction<'_>,
+    mac: Option<&str>,
+    target: &str,
+    now: i64,
+    internal_uuid: &str,
+) -> DatabaseResult<ManagedRouterBinding> {
     let hardware = mac.map(str::trim).filter(|s| !s.is_empty());
     tx.execute(
         "INSERT INTO routers(internal_uuid, hardware_identity, fallback_target, identity_source,
          first_seen_at_ms, last_seen_at_ms, management_state, runtime_generation)
          VALUES(?1, ?2, ?3, ?4, ?5, ?5, 'managed', 0)",
         params![
-            uuid::Uuid::new_v4().to_string(),
+            internal_uuid,
             hardware,
             target,
             if hardware.is_some() {

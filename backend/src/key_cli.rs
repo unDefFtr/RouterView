@@ -241,9 +241,7 @@ mod tests {
         let encrypted = cipher
             .encrypt(&instance_id, "api_token", &plaintext)
             .unwrap();
-        database
-            .save_config_transaction(&[], Some(("api_token", &encrypted)), None, None)
-            .unwrap();
+        database.store_secret_row("api_token", &encrypted).unwrap();
         drop(database);
 
         (

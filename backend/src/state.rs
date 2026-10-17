@@ -1,5 +1,5 @@
 use crate::auth::AuthSecurity;
-use crate::config_store::MergedConfig;
+use crate::config_store::ServiceConfig;
 use crate::db::TrafficDb;
 use crate::oidc::OidcManager;
 use crate::poller::snapshot_cache::SnapshotCache;
@@ -16,7 +16,7 @@ use crate::ws::tracker::WsSessionTracker;
 /// Shared application state accessible by all handlers.
 pub struct AppState {
     /// Runtime configuration (env defaults + DB overrides), mutable for hot-reload.
-    pub config: Arc<RwLock<MergedConfig>>,
+    pub config: Arc<RwLock<ServiceConfig>>,
     /// Broadcast channel sender for WebSocket fan-out.
     pub broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
     /// Global, per-session and per-source WebSocket connection accounting.

@@ -13,12 +13,14 @@ use super::services::{
     ProbeServiceHandle, MAINTENANCE_INTERVAL,
 };
 use super::snapshot_cache::SnapshotCache;
-use super::worker::{
-    BackendConnector, DeviceWorker, PollReadiness, PollReadinessState, WorkerCommand,
-};
-use crate::backends::RouterConnectionConfig;
-use crate::config_store::MergedConfig;
+#[cfg(test)]
+use super::worker::PollReadinessState;
+use super::worker::{BackendConnector, DeviceWorker, PollReadiness, WorkerCommand};
+use crate::backends::{RouterConnectionConfig, RouterType};
+use crate::config_store::ServiceConfig;
+use crate::db::device_config::ManagedDeviceConfig;
 use crate::db::{ManagedRouterBinding, TombstoneOutcome, TrafficDb};
+use crate::error::AppError;
 use crate::ws::protocol::ServerMessage;
 
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,29 +32,44 @@ pub(crate) struct DeviceRuntimeSpec {
     pub binding: ManagedRouterBinding,
     pub connection: RouterConnectionConfig,
     pub poll_interval: Duration,
+    /// Only the durable legacy publisher may write the unscoped WebSocket stream.
+    pub legacy_publish: bool,
 }
 
 impl DeviceRuntimeSpec {
-    pub(crate) fn from_merged(
+    pub(crate) fn from_device_config(
         device_id: String,
         binding: ManagedRouterBinding,
-        cfg: &MergedConfig,
-    ) -> Self {
-        Self {
+        config: &ManagedDeviceConfig,
+        allow_insecure_http: bool,
+        legacy_publish: bool,
+    ) -> Result<Self, AppError> {
+        let router_type = match config.router_type.as_str() {
+            "routeros" => RouterType::RouterOs,
+            _ => {
+                return Err(AppError::InvalidData(
+                    "unsupported managed router type".into(),
+                ))
+            }
+        };
+        let password = String::from_utf8(config.password.clone().unwrap_or_default())
+            .map_err(|_| AppError::Secret("router password is not valid UTF-8".into()))?;
+        Ok(Self {
             device_id,
             binding,
             connection: RouterConnectionConfig {
-                router_type: cfg.router_type,
-                host: cfg.router_host.clone(),
-                port: cfg.router_port,
-                scheme: cfg.router_scheme.clone(),
-                username: cfg.router_username.clone(),
-                password: cfg.router_password.clone(),
-                accept_invalid_certs: cfg.accept_invalid_certs,
-                allow_insecure_http: cfg.allow_insecure_router_http,
+                router_type,
+                host: config.host.clone(),
+                port: config.port,
+                scheme: config.scheme.clone(),
+                username: config.username.clone(),
+                password,
+                accept_invalid_certs: config.accept_invalid_certs,
+                allow_insecure_http,
             },
-            poll_interval: Duration::from_secs(cfg.poll_interval_secs.max(1)),
-        }
+            poll_interval: Duration::from_secs(config.poll_interval_secs.max(1)),
+            legacy_publish,
+        })
     }
 }
 
@@ -167,7 +184,7 @@ impl ServiceHandles {
 }
 
 struct CoordinatorInner {
-    config: Arc<RwLock<MergedConfig>>,
+    config: Arc<RwLock<ServiceConfig>>,
     broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
     snapshot_cache: Arc<SnapshotCache>,
     traffic_db: Arc<TrafficDb>,
@@ -304,7 +321,8 @@ impl CoordinatorInner {
         }
         let same_runtime = current.spec.device_id == spec.device_id
             && current.spec.binding == spec.binding
-            && current.spec.connection == spec.connection;
+            && current.spec.connection == spec.connection
+            && current.spec.legacy_publish == spec.legacy_publish;
         if same_runtime {
             let _gate = slot.lifecycle.apply.clone().lock_owned().await;
             if self.is_shutting_down() {
@@ -442,6 +460,7 @@ impl CoordinatorInner {
             .take()
     }
 
+    #[cfg(test)]
     fn aggregate_readiness(&self) -> PollReadiness {
         if let Some(error) = self
             .supervisor_error
@@ -466,8 +485,7 @@ impl CoordinatorInner {
         readiness
     }
 
-    #[cfg(test)]
-    fn readiness_for(&self, device_id: &str) -> Option<PollReadiness> {
+    pub(crate) fn readiness_for(&self, device_id: &str) -> Option<PollReadiness> {
         self.readiness
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -484,6 +502,7 @@ impl CoordinatorInner {
     }
 }
 
+#[cfg(test)]
 fn aggregate_readiness(readiness: Vec<PollReadiness>) -> PollReadiness {
     if readiness.is_empty() {
         return PollReadiness::stopped("no managed device worker is running");
@@ -538,7 +557,7 @@ impl Clone for DeviceCoordinator {
 impl DeviceCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        config: Arc<RwLock<MergedConfig>>,
+        config: Arc<RwLock<ServiceConfig>>,
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<SnapshotCache>,
         traffic_db: Arc<TrafficDb>,
@@ -558,7 +577,7 @@ impl DeviceCoordinator {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_connector(
-        config: Arc<RwLock<MergedConfig>>,
+        config: Arc<RwLock<ServiceConfig>>,
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<SnapshotCache>,
         traffic_db: Arc<TrafficDb>,
@@ -651,6 +670,13 @@ pub(crate) enum DeviceDeletion {
     AlreadyDeleted,
 }
 
+/// Outcome of the service-level readiness evaluation exposed by `/api/ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServiceReadiness {
+    pub ready: bool,
+    pub reason: &'static str,
+}
+
 /// Why a device deletion did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceDeleteError {
@@ -668,13 +694,46 @@ pub struct CoordinatorControl {
 }
 
 impl CoordinatorControl {
+    #[cfg(test)]
     pub fn readiness(&self) -> PollReadiness {
         self.inner.aggregate_readiness()
     }
 
-    #[cfg(test)]
     pub(crate) fn readiness_for(&self, device_id: &str) -> Option<PollReadiness> {
         self.inner.readiness_for(device_id)
+    }
+
+    /// Service-level readiness. Device inventory, connectivity, and per-device
+    /// errors never make the service itself not ready.
+    pub(crate) fn service_readiness(&self) -> ServiceReadiness {
+        if self
+            .inner
+            .supervisor_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+        {
+            return ServiceReadiness {
+                ready: false,
+                reason: "supervisor_failed",
+            };
+        }
+        if self.inner.is_shutting_down() {
+            return ServiceReadiness {
+                ready: false,
+                reason: "shutting_down",
+            };
+        }
+        if self.inner.maintenance_state.last_error().is_some() {
+            return ServiceReadiness {
+                ready: false,
+                reason: "maintenance_degraded",
+            };
+        }
+        ServiceReadiness {
+            ready: true,
+            reason: "ready",
+        }
     }
 
     /// Test-only observation of the installed runtime connection without
@@ -772,7 +831,6 @@ impl CoordinatorControl {
     /// Commit the durable tombstone, then drain the runtime and blocking jobs.
     /// Success is reported only after no further observation can reach the
     /// device.
-    #[cfg_attr(not(test), allow(dead_code))] // RV-007/RV-008 expose the C1 route.
     pub(crate) async fn delete_device(
         &self,
         device_id: &str,
@@ -1166,17 +1224,9 @@ mod tests {
         })
     }
 
-    fn test_config() -> MergedConfig {
-        MergedConfig {
+    fn test_config() -> ServiceConfig {
+        ServiceConfig {
             revision: 0,
-            router_type: RouterType::RouterOs,
-            router_host: "192.168.88.1".into(),
-            router_port: 443,
-            router_scheme: "https".into(),
-            router_username: "admin".into(),
-            router_password: String::new(),
-            accept_invalid_certs: false,
-            poll_interval_secs: 1,
             probe_interval_secs: 1,
             server_port: 3001,
             db_raw_retention_days: 7,
@@ -1276,6 +1326,7 @@ mod tests {
                 allow_insecure_http: false,
             },
             poll_interval: Duration::from_millis(50),
+            legacy_publish: true,
         };
         (router.id, router.internal_uuid, spec)
     }
@@ -1355,6 +1406,16 @@ mod tests {
             .unwrap()
             .unwrap()
             .id
+    }
+
+    fn router_sample_count(db: &TrafficDb, router_id: i64) -> i64 {
+        db.test_connection()
+            .query_row(
+                "SELECT count(*) FROM traffic_samples WHERE router_id=?1",
+                [router_id],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     fn aggregate_totals(db: &TrafficDb, router_id: i64) -> (String, u64) {
@@ -1770,7 +1831,7 @@ mod tests {
         assert_eq!(device.live_backends(), 0, "no Adapter may survive deletion");
         assert_eq!(durable_generation(&db, router_id), 1);
         assert!(!history_readable(&db, &device_id));
-        assert!(harness.snapshots.read().await.is_none());
+        assert!(harness.snapshots.read_legacy().await.is_none());
         assert!(harness.control.readiness_for(&spec.device_id).is_none());
         harness.shutdown().await;
     }
@@ -1798,7 +1859,7 @@ mod tests {
         assert_eq!(device.live_backends(), 0);
         assert!(!history_readable(&db, &device_id));
         assert_eq!(durable_generation(&db, router_id), 1);
-        assert!(harness.snapshots.read().await.is_none());
+        assert!(harness.snapshots.read_legacy().await.is_none());
         harness.shutdown().await;
     }
 
@@ -1822,7 +1883,7 @@ mod tests {
         db.hooks.set_before_sample_write(Some(blocking_hook(&gate)));
         wait_until(|| gate.reached()).await;
 
-        let cached_before = harness.snapshots.read().await;
+        let cached_before = harness.snapshots.read_legacy().await;
         let samples_before = sample_count(&db);
         let readiness_before = harness.control.readiness_for(&spec.device_id);
         // Drop everything published before the tombstone; only later messages count.
@@ -1844,7 +1905,7 @@ mod tests {
             samples_before,
             "the fenced observation must not commit a sample"
         );
-        let cached_after = harness.snapshots.read().await;
+        let cached_after = harness.snapshots.read_legacy().await;
         match (&cached_before, &cached_after) {
             (Some(before), Some(after)) => assert!(
                 Arc::ptr_eq(before, after),
@@ -1978,7 +2039,7 @@ mod tests {
             harness.control.delete_device(&device_id).await,
             Ok(DeviceDeletion::AlreadyDeleted)
         );
-        assert!(harness.snapshots.read().await.is_none());
+        assert!(harness.snapshots.read_legacy().await.is_none());
         assert!(harness.control.readiness_for(&spec.device_id).is_none());
         let mut published = Vec::new();
         while let Ok(message) = broadcasts.try_recv() {
@@ -2037,7 +2098,7 @@ mod tests {
         wait_until(|| harness.control.tracked_jobs(&spec.device_id) == 0).await;
         let retried = harness.control.delete_device(&device_id).await;
         assert_eq!(retried, Ok(DeviceDeletion::AlreadyDeleted));
-        assert!(harness.snapshots.read().await.is_none());
+        assert!(harness.snapshots.read_legacy().await.is_none());
         harness.shutdown().await;
     }
 
@@ -2062,8 +2123,8 @@ mod tests {
             }
         );
         assert!(
-            db.singleton_runtime_binding(true).unwrap().is_none(),
-            "a tombstoned owner must not yield a runtime binding"
+            db.legacy_device_id().unwrap().is_none(),
+            "a tombstoned owner must not yield a legacy publisher"
         );
 
         let device = FakeDevice::new("fake-a", "serial-a");
@@ -2142,7 +2203,7 @@ mod tests {
         let (b_exact, b_gaps) = aggregate_totals(&db, router_b);
         assert!(b_exact.parse::<u64>().unwrap() > 0);
         assert_eq!(b_gaps, 0);
-        assert!(harness.snapshots.read().await.is_some());
+        assert!(harness.snapshots.read_legacy().await.is_some());
         assert_eq!(durable_generation(&db, router_a), 1);
         harness.shutdown().await;
     }
@@ -2227,6 +2288,211 @@ mod tests {
             .expect_err("a deleted device must not be restarted");
         assert!(error.contains("not managed at runtime generation"));
         assert_eq!(device.connects_started(), connects_before);
+        harness.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn non_legacy_worker_polls_without_emitting_or_publishing_legacy() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (_, _, mut spec) = test_router(&db, "fake-a", "serial-a");
+        spec.legacy_publish = false;
+        let device = FakeDevice::new("fake-a", "serial-a");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-a".to_string(),
+            device.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let config = Arc::new(RwLock::new(test_config()));
+        let (broadcast_tx, _) = broadcast::channel(32);
+        let mut receiver = broadcast_tx.subscribe();
+        let snapshot_cache = SnapshotCache::new();
+        let probe_targets = Arc::new(RwLock::new(Vec::new()));
+        let coordinator = DeviceCoordinator::new_with_connector(
+            config,
+            broadcast_tx.clone(),
+            snapshot_cache.clone(),
+            db.clone(),
+            probe_targets,
+            connector_for(devices),
+            options,
+        );
+        let control = coordinator.control();
+        let handle = tokio::spawn(coordinator.run(vec![spec.clone()]));
+
+        wait_ready(&control, &spec.device_id).await;
+        wait_fetches(&device, 1).await;
+        // Persistence, readiness, and its own cache entry still work.
+        let entries = snapshot_cache.write_guard().await;
+        let entry = entries.get(&spec.device_id).expect("own snapshot cached");
+        assert!(!entry.legacy);
+        drop(entries);
+        assert!(snapshot_cache.read_legacy().await.is_none());
+        assert_eq!(
+            control.readiness_for(&spec.device_id).unwrap().state,
+            PollReadinessState::Ready
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "non-legacy worker must not emit"
+        );
+        wait_until(|| router_sample_count(&db, spec.binding.router_id) > 0).await;
+
+        control.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("coordinator should stop")
+            .expect("coordinator task should not panic");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_the_designated_worker_contributes_to_the_legacy_view() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let (_, _, spec_a) = test_router(&db, "fake-a", "serial-a");
+        let (_, _, mut spec_b) = test_router(&db, "fake-b", "serial-b");
+        spec_b.legacy_publish = false;
+        let device_a = FakeDevice::new("fake-a", "serial-a");
+        let device_b = FakeDevice::new("fake-b", "serial-b");
+        let devices = Arc::new(Mutex::new(HashMap::from([
+            ("fake-a".to_string(), device_a.clone()),
+            ("fake-b".to_string(), device_b.clone()),
+        ])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let config = Arc::new(RwLock::new(test_config()));
+        let (broadcast_tx, _) = broadcast::channel(64);
+        let mut receiver = broadcast_tx.subscribe();
+        let snapshot_cache = SnapshotCache::new();
+        let probe_targets = Arc::new(RwLock::new(Vec::new()));
+        let coordinator = DeviceCoordinator::new_with_connector(
+            config,
+            broadcast_tx.clone(),
+            snapshot_cache.clone(),
+            db.clone(),
+            probe_targets,
+            connector_for(devices),
+            options,
+        );
+        let control = coordinator.control();
+        let handle = tokio::spawn(coordinator.run(vec![spec_a.clone(), spec_b.clone()]));
+
+        wait_ready(&control, &spec_a.device_id).await;
+        wait_ready(&control, &spec_b.device_id).await;
+        wait_fetches(&device_a, 2).await;
+        wait_fetches(&device_b, 2).await;
+
+        // The legacy view is exactly the designated device's cache entry while
+        // both devices keep polling and only the designated device emits.
+        let entries = snapshot_cache.write_guard().await;
+        assert!(entries.get(&spec_a.device_id).unwrap().legacy);
+        assert!(!entries.get(&spec_b.device_id).unwrap().legacy);
+        let legacy_snapshot = entries.get(&spec_a.device_id).unwrap().snapshot.clone();
+        drop(entries);
+        assert!(Arc::ptr_eq(
+            &snapshot_cache.read_legacy().await.unwrap(),
+            &legacy_snapshot
+        ));
+        assert!(receiver.try_recv().is_ok());
+
+        // Deleting the designated device leaves no legacy view and never
+        // promotes the remaining worker.
+        let deletion = control.delete_device(&spec_a.device_id).await;
+        assert_eq!(deletion, Ok(DeviceDeletion::Deleted));
+        assert!(snapshot_cache.read_legacy().await.is_none());
+        let readiness_b = control.readiness_for(&spec_b.device_id);
+        assert_eq!(
+            readiness_b.map(|readiness| readiness.state),
+            Some(PollReadinessState::Ready)
+        );
+        assert!(snapshot_cache
+            .write_guard()
+            .await
+            .contains_key(&spec_b.device_id));
+
+        control.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("coordinator should stop")
+            .expect("coordinator task should not panic");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hardware_identity_conflict_degrades_scope_without_merging_records() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let claimed = db
+            .create_test_router(Some("SERIAL-X"), "fake-a", 1_000)
+            .unwrap();
+        let unclaimed = db.create_test_router(None, "fake-b", 1_000).unwrap();
+        let spec_b = DeviceRuntimeSpec {
+            device_id: unclaimed.internal_uuid.clone(),
+            binding: ManagedRouterBinding {
+                router_id: unclaimed.id,
+                runtime_generation: 0,
+            },
+            connection: RouterConnectionConfig {
+                router_type: RouterType::RouterOs,
+                host: "fake-b".into(),
+                port: 443,
+                scheme: "https".into(),
+                username: "admin".into(),
+                password: "secret".into(),
+                accept_invalid_certs: false,
+                allow_insecure_http: false,
+            },
+            poll_interval: Duration::from_millis(50),
+            legacy_publish: true,
+        };
+        let device_b = FakeDevice::new("fake-b", "SERIAL-X");
+        let devices = Arc::new(Mutex::new(HashMap::from([(
+            "fake-b".to_string(),
+            device_b.clone(),
+        )])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, vec![spec_b.clone()], options);
+
+        wait_until(|| {
+            harness
+                .control
+                .readiness_for(&spec_b.device_id)
+                .is_some_and(|readiness| readiness.state == PollReadinessState::Degraded)
+        })
+        .await;
+        let readiness = harness.control.readiness_for(&spec_b.device_id).unwrap();
+        assert!(
+            readiness
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("hardware identity conflict")),
+            "unexpected readiness: {readiness:?}"
+        );
+
+        assert_eq!(router_sample_count(&db, unclaimed.id), 0);
+        assert_eq!(router_sample_count(&db, claimed.id), 0);
+        let (state, hardware, internal) = db
+            .test_connection()
+            .query_row(
+                "SELECT management_state,hardware_identity,internal_uuid FROM routers WHERE id=?1",
+                [unclaimed.id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(state, "managed");
+        assert_eq!(hardware, None);
+        assert_eq!(internal, unclaimed.internal_uuid);
+        let claimed_row: (String, Option<String>) = db
+            .test_connection()
+            .query_row(
+                "SELECT management_state,hardware_identity FROM routers WHERE id=?1",
+                [claimed.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(claimed_row, ("managed".into(), Some("SERIAL-X".into())));
+        assert!(harness.snapshots.read_legacy().await.is_none());
         harness.shutdown().await;
     }
 }

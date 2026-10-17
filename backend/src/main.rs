@@ -65,23 +65,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
 
     // Complete the atomic legacy import before loading any device runtime state.
-    let merged_config = ConfigStore::load(&traffic_db, &env_config, &secret_cipher)?;
+    let service_config = ConfigStore::load(&traffic_db, &env_config, &secret_cipher)?;
     let instance_id = traffic_db.instance_id()?;
-    let bound_identity = traffic_db.singleton_runtime_binding(true)?;
+    let legacy_device_id = traffic_db.legacy_device_id()?;
+    let runtime_devices =
+        traffic_db.list_managed_runtime_devices(true, &instance_id, &secret_cipher)?;
     traffic_db.revoke_oidc_sessions_with_other_policy(
         oidc.policy_fingerprint(),
         chrono::Utc::now().timestamp(),
     )?;
-    let config = Arc::new(tokio::sync::RwLock::new(merged_config));
+    let allow_insecure_router_http = service_config.allow_insecure_router_http;
+    let config = Arc::new(tokio::sync::RwLock::new(service_config));
 
     {
         let cfg = config.read().await;
         tracing::info!(
-            "Router host: {}:{}, poll interval: {}s, theme: {}",
-            cfg.router_host,
-            cfg.router_port,
-            cfg.poll_interval_secs,
+            "Service probe interval: {}s, theme: {}, managed devices: {}",
+            cfg.probe_interval_secs,
             cfg.theme,
+            runtime_devices.len(),
         );
     }
 
@@ -101,20 +103,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared per-device snapshot cache — poll engine writes, new WS clients read
     let snapshot_cache = poller::snapshot_cache::SnapshotCache::new();
 
-    // Start one worker for the durable singleton owner. A fresh installation
-    // with no managed device still starts the global service tasks.
-    let initial_specs = {
-        let cfg = config.read().await;
-        match bound_identity {
-            Some(binding) => {
-                let device_id = traffic_db.managed_device_id(binding.router_id)?;
-                vec![poller::coordinator::DeviceRuntimeSpec::from_merged(
-                    device_id, binding, &cfg,
-                )]
-            }
-            None => Vec::new(),
-        }
-    };
+    // One independent worker per managed device with a configuration row. Only
+    // the durable legacy publisher feeds the unscoped WebSocket stream.
+    let initial_specs = runtime_devices
+        .into_iter()
+        .map(|device| {
+            let legacy_publish = legacy_device_id.as_deref() == Some(device.device_id.as_str());
+            poller::coordinator::DeviceRuntimeSpec::from_device_config(
+                device.device_id,
+                device.binding,
+                &device.config,
+                allow_insecure_router_http,
+                legacy_publish,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let coordinator = poller::coordinator::DeviceCoordinator::new(
         config.clone(),
         broadcast_tx.clone(),

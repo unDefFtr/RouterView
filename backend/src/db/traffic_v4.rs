@@ -4054,16 +4054,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.save_managed_device_config(
-                Some(device.id),
+                device.id,
                 &device_id,
                 0,
                 &[("host", "192.0.2.1")],
-                &[],
                 Some(&secret),
                 false,
                 false,
             )
-            .unwrap(),
+            .unwrap()
+            .map(|update| update.revision),
             Some(1)
         );
         db.upsert_device_override(device.id, "AA:BB:CC:DD:EE:01", Some("first"), None)
@@ -4219,16 +4219,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.save_managed_device_config(
-                Some(device.id),
+                device.id,
                 &device_id,
                 0,
-                &[],
                 &[],
                 Some(&secret),
                 false,
                 false,
             )
-            .unwrap(),
+            .unwrap()
+            .map(|update| update.revision),
             Some(1)
         );
         db.conn

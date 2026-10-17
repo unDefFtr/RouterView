@@ -32,8 +32,7 @@ use tokio_rustls::{
 
 use crate::{
     auth::AuthSecurity,
-    backends::RouterType,
-    config_store::MergedConfig,
+    config_store::ServiceConfig,
     db::TrafficDb,
     poller::coordinator::{CoordinatorOptions, DeviceCoordinator},
     secrets::SecretCipher,
@@ -507,17 +506,9 @@ fn form_fields(request: &RecordedRequest) -> HashMap<String, String> {
         .collect()
 }
 
-fn test_merged_config() -> MergedConfig {
-    MergedConfig {
+fn test_merged_config() -> ServiceConfig {
+    ServiceConfig {
         revision: 0,
-        router_type: RouterType::RouterOs,
-        router_host: "192.168.88.1".into(),
-        router_port: 443,
-        router_scheme: "https".into(),
-        router_username: "admin".into(),
-        router_password: String::new(),
-        accept_invalid_certs: false,
-        poll_interval_secs: 3,
         probe_interval_secs: 60,
         server_port: 3001,
         db_raw_retention_days: 7,

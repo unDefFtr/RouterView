@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use zeroize::Zeroizing;
 
 use crate::config::Config;
-use crate::config_store::MergedConfig;
+use crate::error::AppError;
 use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
 
 use super::managed_registry::{self, LegacyImportInput};
@@ -29,6 +29,97 @@ const DEVICE_KEYS: &[&str] = &[
     "wizard_completed",
 ];
 
+/// Effective legacy device connection used only by the one-time import.
+struct LegacyConnection {
+    router_type: String,
+    host: String,
+    port: u16,
+    scheme: String,
+    username: String,
+    password: String,
+    accept_invalid_certs: bool,
+    poll_interval_secs: u64,
+}
+
+impl LegacyConnection {
+    /// DB canonical key > DB legacy alias > environment > built-in default.
+    /// Callers perform the alias-conflict and legacy-type checks themselves.
+    fn resolve(env: &Config, values: &HashMap<String, String>) -> Self {
+        let get = |key: &str| -> Option<&str> { values.get(key).map(|s| s.as_str()) };
+        Self {
+            router_type: get("router_type")
+                .and_then(|s| match s.to_lowercase().as_str() {
+                    "routeros" => Some("routeros".to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| match env.router_type {
+                    crate::backends::RouterType::RouterOs => "routeros".to_string(),
+                }),
+            host: get("router_host")
+                .or_else(|| get("routeros_host"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| env.router_host.clone()),
+            port: get("router_port")
+                .or_else(|| get("routeros_port"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(env.router_port),
+            scheme: get("router_scheme")
+                .or_else(|| get("routeros_scheme"))
+                .map(|s| s.to_lowercase())
+                .filter(|s| s == "http" || s == "https")
+                .unwrap_or_else(|| env.router_scheme.clone()),
+            username: get("router_username")
+                .or_else(|| get("routeros_username"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| env.router_username.clone()),
+            password: get("router_password")
+                .or_else(|| get("routeros_password"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| env.router_password.clone()),
+            accept_invalid_certs: get("accept_invalid_certs")
+                .map(|s| s == "true" || s == "1")
+                .unwrap_or(env.accept_invalid_certs),
+            poll_interval_secs: get("poll_interval_secs")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(env.poll_interval_secs),
+        }
+    }
+
+    fn validate(&self, allow_insecure_http: bool) -> Result<(), AppError> {
+        if self.port == 0 {
+            return Err(AppError::InvalidData(
+                "router_port must be between 1 and 65535".into(),
+            ));
+        }
+        if !(1..=30).contains(&self.poll_interval_secs) {
+            return Err(AppError::InvalidData(
+                "poll_interval_secs must be between 1 and 30".into(),
+            ));
+        }
+        if self.host.trim().is_empty() || self.host.len() > 253 {
+            return Err(AppError::InvalidData(
+                "router_host must contain 1 to 253 characters".into(),
+            ));
+        }
+        if self.username.trim().is_empty() || self.username.len() > 256 {
+            return Err(AppError::InvalidData(
+                "router_username must contain 1 to 256 characters".into(),
+            ));
+        }
+        if self.router_type != "routeros" {
+            return Err(AppError::InvalidData(
+                "unsupported legacy router type".into(),
+            ));
+        }
+        if self.scheme != "https" && !(self.scheme == "http" && allow_insecure_http) {
+            return Err(AppError::InvalidData(
+                "HTTP router management is disabled by deployment policy".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Schema, binding, credentials, MAC ownership and completion share the caller's transaction.
 pub(crate) fn import_once(
     tx: &Transaction<'_>,
@@ -46,7 +137,7 @@ pub(crate) fn import_once(
         .prepare("SELECT key,value FROM config")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    for (canonical, legacy) in [
+    for (canonical, alias) in [
         ("router_type", "routeros_type"),
         ("router_host", "routeros_host"),
         ("router_port", "routeros_port"),
@@ -54,13 +145,13 @@ pub(crate) fn import_once(
         ("router_username", "routeros_username"),
         ("router_password", "routeros_password"),
     ] {
-        if let (Some(a), Some(b)) = (values.get(canonical), values.get(legacy)) {
+        if let (Some(a), Some(b)) = (values.get(canonical), values.get(alias)) {
             if a != b {
                 return Err(failure("conflicting legacy configuration aliases"));
             }
         }
     }
-    let mut merged = MergedConfig::from_env_and_db(env, &values);
+    let mut legacy = LegacyConnection::resolve(env, &values);
     // Preserve the old merge semantics for legacy router type aliases as well.
     if !values.contains_key("router_type") {
         if let Some(kind) = values.get("routeros_type") {
@@ -76,7 +167,7 @@ pub(crate) fn import_once(
     if instance.is_empty() {
         return Err(failure("empty encryption instance identity"));
     }
-    let mut password = Zeroizing::new(std::mem::take(&mut merged.router_password));
+    let mut password = Zeroizing::new(std::mem::take(&mut legacy.password));
     if password.is_empty() {
         *password = env.router_password.clone();
     }
@@ -113,8 +204,8 @@ pub(crate) fn import_once(
         }
     }
     drop(secrets);
-    merged
-        .validate()
+    legacy
+        .validate(env.allow_insecure_router_http)
         .map_err(|_| failure("invalid effective legacy configuration"))?;
     if password.len() > 1024 {
         return Err(failure("legacy router password exceeds credential limit"));
@@ -138,12 +229,12 @@ pub(crate) fn import_once(
             || DEVICE_KEYS.iter().any(|k| values.contains_key(*k)),
         has_mac_overrides,
         router_type: "routeros".into(),
-        host: merged.router_host.clone(),
-        port: i64::from(merged.router_port),
-        scheme: merged.router_scheme.clone(),
-        username: merged.router_username.clone(),
-        accept_invalid_certs: merged.accept_invalid_certs,
-        poll_interval_secs: i64::try_from(merged.poll_interval_secs)
+        host: legacy.host.clone(),
+        port: i64::from(legacy.port),
+        scheme: legacy.scheme.clone(),
+        username: legacy.username.clone(),
+        accept_invalid_certs: legacy.accept_invalid_certs,
+        poll_interval_secs: i64::try_from(legacy.poll_interval_secs)
             .map_err(|_| failure("invalid polling interval"))?,
         hardware_identity: None,
         observed_at_ms: chrono::Utc::now().timestamp_millis(),

@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod managed_devices;
 pub mod oui;
 pub mod probes;
 pub mod system;

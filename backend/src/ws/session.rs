@@ -235,7 +235,7 @@ async fn read_snapshot_or_shutdown(
     tokio::select! {
         biased;
         _ = wait_for_session_shutdown(shutdown_rx) => SnapshotRead::Shutdown,
-        snapshot = snapshots.read() => SnapshotRead::Ready(snapshot),
+        snapshot = snapshots.read_legacy() => SnapshotRead::Ready(snapshot),
     }
 }
 

@@ -9,7 +9,7 @@ use tokio::sync::{watch, RwLock};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::config_store::MergedConfig;
+use crate::config_store::ServiceConfig;
 use crate::db::TrafficDb;
 use crate::ws::protocol::{IspStability, LatencyProbe, StabilitySegment};
 
@@ -104,7 +104,7 @@ pub(crate) fn default_probe_runner() -> ProbeRunner {
 /// One host-level ICMP scheduler. It is independent of device workers and runs
 /// with zero, one or many devices.
 pub(crate) struct ProbeService {
-    config: Arc<RwLock<MergedConfig>>,
+    config: Arc<RwLock<ServiceConfig>>,
     targets: Arc<RwLock<Vec<ProbeTarget>>>,
     state: ProbeServiceHandle,
     runner: ProbeRunner,
@@ -114,7 +114,7 @@ pub(crate) struct ProbeService {
 
 impl ProbeService {
     pub(crate) fn new(
-        config: Arc<RwLock<MergedConfig>>,
+        config: Arc<RwLock<ServiceConfig>>,
         targets: Arc<RwLock<Vec<ProbeTarget>>>,
         state: ProbeServiceHandle,
         runner: ProbeRunner,
@@ -234,7 +234,7 @@ impl ProbeService {
 /// retention for every device and is never multiplied by device count.
 pub(crate) struct MaintenanceService {
     traffic_db: Arc<TrafficDb>,
-    config: Arc<RwLock<MergedConfig>>,
+    config: Arc<RwLock<ServiceConfig>>,
     state: MaintenanceServiceHandle,
     interval: Duration,
     shutdown_rx: watch::Receiver<bool>,
@@ -271,7 +271,7 @@ impl MaintenanceServiceHandle {
 impl MaintenanceService {
     pub(crate) fn new(
         traffic_db: Arc<TrafficDb>,
-        config: Arc<RwLock<MergedConfig>>,
+        config: Arc<RwLock<ServiceConfig>>,
         state: MaintenanceServiceHandle,
         interval: Duration,
         shutdown_rx: watch::Receiver<bool>,

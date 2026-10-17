@@ -114,6 +114,9 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Gone: {0}")]
+    Gone(String),
+
     #[error("Too many requests")]
     RateLimited { retry_after_secs: u64 },
 
@@ -183,6 +186,7 @@ impl IntoResponse for AppError {
             ),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg.clone()),
+            AppError::Gone(msg) => (StatusCode::GONE, "gone", msg.clone()),
             AppError::RateLimited { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",

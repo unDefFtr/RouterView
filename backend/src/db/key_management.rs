@@ -344,8 +344,7 @@ mod tests {
         cipher: &SecretCipher,
     ) {
         let encrypted = cipher.encrypt(instance_id, name, plaintext).unwrap();
-        db.save_config_transaction(&[], Some((name, &encrypted)), None, None)
-            .unwrap();
+        db.store_secret_row(name, &encrypted).unwrap();
     }
 
     fn store_scoped_device_secret(

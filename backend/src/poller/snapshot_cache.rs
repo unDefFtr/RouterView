@@ -11,10 +11,12 @@ use crate::ws::protocol::DashboardSnapshot;
 /// One device's most recent published snapshot. `sequence` orders publications
 /// across devices so the legacy single WebSocket stream keeps returning the most
 /// recent dashboard while deletion and overrides stay scoped to their device.
+/// `legacy` marks the single device allowed to publish to the unscoped stream.
 pub(crate) struct CachedDeviceSnapshot {
     pub(crate) generation: i64,
     pub(crate) sequence: u64,
     pub(crate) snapshot: Arc<DashboardSnapshot>,
+    pub(crate) legacy: bool,
 }
 
 /// Per-device snapshot cache. A tombstone, override, or poll for one device can
@@ -32,12 +34,14 @@ impl SnapshotCache {
         })
     }
 
-    /// Most recently published snapshot across all devices.
-    pub(crate) async fn read(&self) -> Option<Arc<DashboardSnapshot>> {
+    /// Most recently published legacy-publisher snapshot. Devices that are not
+    /// designated for the unscoped stream never contribute.
+    pub(crate) async fn read_legacy(&self) -> Option<Arc<DashboardSnapshot>> {
         self.entries
             .read()
             .await
             .values()
+            .filter(|entry| entry.legacy)
             .max_by_key(|entry| entry.sequence)
             .map(|entry| entry.snapshot.clone())
     }
@@ -49,6 +53,7 @@ impl SnapshotCache {
         device_id: &str,
         generation: i64,
         snapshot: Arc<DashboardSnapshot>,
+        legacy: bool,
     ) {
         let mut entries = self.entries.write().await;
         if entries
@@ -64,6 +69,7 @@ impl SnapshotCache {
                 generation,
                 sequence,
                 snapshot,
+                legacy,
             },
         );
     }
@@ -143,32 +149,44 @@ mod tests {
     #[tokio::test]
     async fn per_device_entries_never_clobber_each_other() {
         let cache = SnapshotCache::new();
-        cache.publish("a", 0, snapshot("a")).await;
-        cache.publish("b", 0, snapshot("b")).await;
-        assert_eq!(model(&cache.read().await.unwrap()), "b");
+        cache.publish("a", 0, snapshot("a"), true).await;
+        cache.publish("b", 0, snapshot("b"), false).await;
+        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a");
 
         cache.clear_device("a").await;
-        assert_eq!(model(&cache.read().await.unwrap()), "b");
+        assert!(cache.read_legacy().await.is_none());
         cache.clear_device("b").await;
-        assert!(cache.read().await.is_none());
+        assert!(cache.read_legacy().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_legacy_devices_never_reach_the_legacy_snapshot() {
+        let cache = SnapshotCache::new();
+        cache.publish("b", 0, snapshot("b"), false).await;
+        assert!(cache.read_legacy().await.is_none());
+
+        // The legacy device's newer entry still wins over a later non-legacy one.
+        cache.publish("a", 0, snapshot("a"), true).await;
+        cache.publish("b", 0, snapshot("b-later"), false).await;
+        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a");
     }
 
     #[tokio::test]
     async fn lower_generation_publication_is_discarded() {
         let cache = SnapshotCache::new();
-        cache.publish("a", 2, snapshot("current")).await;
-        cache.publish("a", 1, snapshot("stale")).await;
-        assert_eq!(model(&cache.read().await.unwrap()), "current");
+        cache.publish("a", 2, snapshot("current"), true).await;
+        cache.publish("a", 1, snapshot("stale"), true).await;
+        assert_eq!(model(&cache.read_legacy().await.unwrap()), "current");
 
-        cache.publish("a", 3, snapshot("newer")).await;
-        assert_eq!(model(&cache.read().await.unwrap()), "newer");
+        cache.publish("a", 3, snapshot("newer"), true).await;
+        assert_eq!(model(&cache.read_legacy().await.unwrap()), "newer");
     }
 
     #[tokio::test]
     async fn update_only_touches_the_matching_device() {
         let cache = SnapshotCache::new();
-        cache.publish("a", 0, snapshot("a")).await;
-        cache.publish("b", 0, snapshot("b")).await;
+        cache.publish("a", 0, snapshot("a"), true).await;
+        cache.publish("b", 0, snapshot("b"), false).await;
 
         assert!(
             !cache
@@ -185,6 +203,7 @@ mod tests {
                 .await
         );
 
+        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a-updated");
         let entries = cache.write_guard().await;
         let entries: StdHashMap<_, _> = entries
             .iter()

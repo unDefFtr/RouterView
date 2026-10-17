@@ -118,7 +118,7 @@ pub struct PairingRecord {
 pub(crate) struct TestHooks {
     pub(crate) before_sample_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) before_sample_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    pub(crate) before_runtime_binding: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) before_runtime_reconcile: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(test)]
@@ -145,15 +145,15 @@ impl TestHooks {
         run_hook(&self.before_sample_commit);
     }
 
-    pub(crate) fn set_before_runtime_binding(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub(crate) fn set_before_runtime_reconcile(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self
-            .before_runtime_binding
+            .before_runtime_reconcile
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
-    pub(crate) fn run_before_runtime_binding(&self) {
-        run_hook(&self.before_runtime_binding);
+    pub(crate) fn run_before_runtime_reconcile(&self) {
+        run_hook(&self.before_runtime_reconcile);
     }
 }
 
@@ -454,20 +454,55 @@ impl TrafficDb {
         .optional()
     }
 
+    /// Test-only helper that stores an encrypted secret row without touching
+    /// service or device configuration revisions.
     #[cfg(test)]
-    pub fn save_config_transaction(
+    pub fn store_secret_row(
+        &self,
+        name: &str,
+        encrypted: &EncryptedSecret,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.execute(
+            "INSERT INTO encrypted_secrets(name, ciphertext, nonce, key_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, unixepoch())
+             ON CONFLICT(name) DO UPDATE SET
+                ciphertext = excluded.ciphertext,
+                nonce = excluded.nonce,
+                key_id = excluded.key_id,
+                updated_at = excluded.updated_at",
+            params![
+                name,
+                encrypted.ciphertext,
+                encrypted.nonce,
+                encrypted.key_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Apply service-config changes under one immediate transaction with an
+    /// optimistic revision check. `None` means the caller's revision is stale;
+    /// device keys are rejected so service writes never touch device state.
+    pub fn save_service_config(
         &self,
         values: &[(String, String)],
-        secret: Option<(&str, &EncryptedSecret)>,
-        delete_secret: Option<&str>,
-        expected_revision: Option<u64>,
-    ) -> Result<bool, rusqlite::Error> {
+        expected_revision: u64,
+    ) -> Result<Option<u64>, rusqlite::Error> {
+        if values.iter().any(|(key, _)| {
+            !crate::config_store::MUTABLE_SERVICE_CONFIG_KEYS.contains(&key.as_str())
+        }) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let tx = conn.transaction()?;
-        let current_revision = tx
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
             .query_row(
                 "SELECT value FROM config WHERE key = 'config_revision'",
                 [],
@@ -476,47 +511,26 @@ impl TrafficDb {
             .optional()?
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        if expected_revision.is_some_and(|expected| expected != current_revision) {
-            tx.rollback()?;
-            return Ok(false);
+        if current != expected_revision {
+            return Ok(None);
         }
         for (key, value) in values {
             tx.execute(
-                "INSERT OR REPLACE INTO config(key, value) VALUES (?1, ?2)",
+                "INSERT INTO config(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![key, value],
             )?;
         }
-        if let Some((name, encrypted)) = secret {
-            tx.execute(
-                "INSERT INTO encrypted_secrets(name, ciphertext, nonce, key_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, unixepoch())
-                 ON CONFLICT(name) DO UPDATE SET
-                    ciphertext = excluded.ciphertext,
-                    nonce = excluded.nonce,
-                    key_id = excluded.key_id,
-                    updated_at = excluded.updated_at",
-                params![
-                    name,
-                    encrypted.ciphertext,
-                    encrypted.nonce,
-                    encrypted.key_id
-                ],
-            )?;
-        }
-        if let Some(name) = delete_secret {
-            tx.execute(
-                "DELETE FROM encrypted_secrets WHERE name = ?1",
-                params![name],
-            )?;
-        }
-        if expected_revision.is_some() {
-            tx.execute(
-                "INSERT OR REPLACE INTO config(key, value) VALUES ('config_revision', ?1)",
-                params![current_revision.saturating_add(1).to_string()],
-            )?;
-        }
+        let next = current
+            .checked_add(1)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        tx.execute(
+            "INSERT INTO config(key, value) VALUES ('config_revision', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next.to_string()],
+        )?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(next))
     }
 
     pub fn admin(&self) -> Result<Option<AdminRecord>, rusqlite::Error> {
@@ -2169,12 +2183,16 @@ mod security_tests {
     #[test]
     fn config_revision_check_is_atomic() {
         let db = memory_db();
-        assert!(db
-            .save_config_transaction(&[("theme".into(), "dark".into())], None, None, Some(0),)
-            .unwrap());
-        assert!(!db
-            .save_config_transaction(&[("theme".into(), "light".into())], None, None, Some(0),)
-            .unwrap());
+        assert_eq!(
+            db.save_service_config(&[("theme".into(), "dark".into())], 0)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db.save_service_config(&[("theme".into(), "light".into())], 0)
+                .unwrap(),
+            None
+        );
         let config = db.get_all_config().unwrap();
         assert_eq!(config.get("theme").map(String::as_str), Some("dark"));
         assert_eq!(config.get("config_revision").map(String::as_str), Some("1"));

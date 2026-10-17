@@ -32,8 +32,24 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(api::system::config_info).put(api::system::update_config),
         )
         .route(
-            "/api/config/test-connection",
-            post(api::system::test_connection),
+            "/api/managed-devices",
+            get(api::managed_devices::list_devices).post(api::managed_devices::register_device),
+        )
+        .route(
+            "/api/managed-devices/test-connection",
+            post(api::managed_devices::test_draft_connection),
+        )
+        .route(
+            "/api/managed-devices/{device_id}",
+            get(api::managed_devices::get_device).delete(api::managed_devices::delete_device),
+        )
+        .route(
+            "/api/managed-devices/{device_id}/config",
+            get(api::managed_devices::get_config).put(api::managed_devices::put_config),
+        )
+        .route(
+            "/api/managed-devices/{device_id}/test-connection",
+            post(api::managed_devices::test_saved_connection),
         )
         .route(
             "/api/probes",
@@ -94,15 +110,13 @@ pub fn create_setup_router(state: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-
     use axum::http::{header, StatusCode};
     use serde_json::json;
+    use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
 
     use crate::{
         auth::{self, AuthSecurity, CSRF_COOKIE, SESSION_COOKIE},
-        backends::RouterType,
-        config_store::MergedConfig,
+        config_store::ServiceConfig,
         db::TrafficDb,
         oidc::OidcManager,
         poller::coordinator::{CoordinatorOptions, DeviceCoordinator},
@@ -135,17 +149,9 @@ mod tests {
         }
     }
 
-    fn test_merged_config() -> MergedConfig {
-        MergedConfig {
+    fn test_merged_config() -> ServiceConfig {
+        ServiceConfig {
             revision: 0,
-            router_type: RouterType::RouterOs,
-            router_host: "192.168.88.1".into(),
-            router_port: 443,
-            router_scheme: "https".into(),
-            router_username: "admin".into(),
-            router_password: String::new(),
-            accept_invalid_certs: false,
-            poll_interval_secs: 3,
             probe_interval_secs: 60,
             server_port: 3001,
             db_raw_retention_days: 7,
@@ -157,19 +163,23 @@ mod tests {
         }
     }
 
-    async fn test_app_state(directory: &std::path::Path) -> Arc<AppState> {
+    async fn test_app_state_with_connector(
+        directory: &std::path::Path,
+        connector: crate::poller::worker::BackendConnector,
+    ) -> Arc<AppState> {
         let traffic_db = Arc::new(TrafficDb::open(&PathBuf::from(":memory:")).unwrap());
         let instance_id = traffic_db.instance_id().unwrap();
         let config = Arc::new(tokio::sync::RwLock::new(test_merged_config()));
         let (broadcast_tx, _) = tokio::sync::broadcast::channel::<Arc<ServerMessage>>(8);
         let last_snapshot = crate::poller::snapshot_cache::SnapshotCache::new();
         let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-        let coordinator = DeviceCoordinator::new(
+        let coordinator = DeviceCoordinator::new_with_connector(
             config.clone(),
             broadcast_tx.clone(),
             last_snapshot.clone(),
             traffic_db.clone(),
             probe_targets.clone(),
+            connector,
             CoordinatorOptions::default(),
         );
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
@@ -204,12 +214,26 @@ mod tests {
     }
 
     async fn start_setup_server() -> (TestSetupServer, String) {
+        start_setup_server_with_connector(crate::poller::worker::routeros_connector()).await
+    }
+
+    async fn start_setup_server_with_connector(
+        connector: crate::poller::worker::BackendConnector,
+    ) -> (TestSetupServer, String) {
         let directory = std::env::temp_dir().join(format!(
             "routerview-setup-router-test-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&directory).unwrap();
-        let state = test_app_state(&directory).await;
+        let state = test_app_state_with_connector(&directory, connector).await;
+        start_server(state, directory).await
+    }
+
+    fn offline_connector() -> crate::poller::worker::BackendConnector {
+        Arc::new(|_| Box::pin(async { Err(crate::error::AppError::RouterUnreachable) }))
+    }
+
+    async fn start_server(state: Arc<AppState>, directory: PathBuf) -> (TestSetupServer, String) {
         let issued = auth::issue_setup_token(&state.traffic_db, &state.setup_token_path)
             .unwrap()
             .unwrap();
@@ -363,5 +387,971 @@ mod tests {
         let response_bodies = [first.text().await.unwrap(), second.text().await.unwrap()];
         assert!(response_bodies.iter().all(|body| !body.contains(&token)));
         assert_eq!(server.state.traffic_db.list_sessions().unwrap().len(), 1);
+    }
+
+    // ── Managed device API ───────────────────────────────────────────
+
+    struct TestSession {
+        cookie: String,
+        csrf: String,
+    }
+
+    fn cookie_token(raw: &str) -> String {
+        raw.split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .to_string()
+    }
+
+    fn session_from_response(response: &reqwest::Response) -> TestSession {
+        let mut session = None;
+        let mut csrf = None;
+        for value in response.headers().get_all(header::SET_COOKIE) {
+            let raw = value.to_str().unwrap();
+            if raw.starts_with(SESSION_COOKIE) {
+                session = Some(cookie_token(raw));
+            }
+            if raw.starts_with(CSRF_COOKIE) {
+                csrf = Some(cookie_token(raw));
+            }
+        }
+        let session = session.expect("session cookie");
+        let csrf = csrf.expect("csrf cookie");
+        TestSession {
+            cookie: format!("{SESSION_COOKIE}={session}; {CSRF_COOKIE}={csrf}"),
+            csrf,
+        }
+    }
+
+    async fn setup_admin(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        token: &str,
+    ) -> TestSession {
+        let response = setup_request(client, server, token, "192.0.2.30")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        session_from_response(&response)
+    }
+
+    async fn viewer_session(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        admin: &TestSession,
+    ) -> TestSession {
+        let pairing = authed(
+            client,
+            server,
+            admin,
+            reqwest::Method::POST,
+            "/api/auth/pairings",
+        )
+        .header("x-csrf-token", &admin.csrf)
+        .json(&json!({"label": "viewer", "role": "viewer"}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(pairing.status(), StatusCode::OK);
+        let code = pairing.json::<serde_json::Value>().await.unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let paired = client
+            .post(format!("{}/api/auth/pair", server.base_url))
+            .header("x-real-ip", "192.0.2.31")
+            .json(&json!({"code": code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), StatusCode::OK);
+        session_from_response(&paired)
+    }
+
+    fn authed(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        method: reqwest::Method,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
+        client
+            .request(method, format!("{}{path}", server.base_url))
+            .header(header::COOKIE, &session.cookie)
+            .header(header::ORIGIN, PUBLIC_ORIGIN)
+    }
+
+    fn mutation(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        method: reqwest::Method,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
+        authed(client, server, session, method, path).header("x-csrf-token", &session.csrf)
+    }
+
+    fn registration_body(host: &str) -> serde_json::Value {
+        json!({
+            "router_host": host,
+            "router_port": 443,
+            "router_scheme": "https",
+            "router_username": "admin",
+            "router_password": "device-secret",
+            "poll_interval_secs": 3
+        })
+    }
+
+    async fn register(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        host: &str,
+    ) -> serde_json::Value {
+        let response = mutation(
+            client,
+            server,
+            session,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+        )
+        .json(&registration_body(host))
+        .send()
+        .await
+        .unwrap();
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body
+    }
+
+    async fn get_json(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        path: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = authed(client, server, session, reqwest::Method::GET, path)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        (status, body)
+    }
+
+    async fn wait_for_async<F, Fut>(mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !check().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("condition timed out");
+    }
+
+    fn device_secret(server: &TestSetupServer, device_id: &str) -> Option<Vec<u8>> {
+        server
+            .state
+            .traffic_db
+            .load_secret(&crate::secrets::device_password_slot(device_id))
+            .unwrap()
+            .map(|secret| secret.ciphertext)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn managed_routes_enforce_authentication_origin_csrf_and_roles() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+
+        for (method, path) in [
+            (reqwest::Method::GET, "/api/managed-devices"),
+            (reqwest::Method::GET, "/api/managed-devices/unknown"),
+            (reqwest::Method::GET, "/api/managed-devices/unknown/config"),
+        ] {
+            let response = client
+                .request(method, format!("{}{path}", server.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let missing_csrf = authed(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+        )
+        .json(&registration_body("192.0.2.50"))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        let foreign_origin = client
+            .post(format!("{}/api/managed-devices", server.base_url))
+            .header(header::COOKIE, &admin.cookie)
+            .header("x-csrf-token", &admin.csrf)
+            .header(header::ORIGIN, "https://evil.example")
+            .json(&registration_body("192.0.2.50"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+
+        let detail = register(&client, &server, &admin, "192.0.2.50").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        assert!(uuid::Uuid::parse_str(&device_id).is_ok());
+        assert_eq!(detail["lifecycle"], "managed");
+        assert_eq!(detail["configured"], true);
+        assert_eq!(detail["onboarding_complete"], false);
+        assert_eq!(detail["config_revision"], 0);
+        assert!(detail.get("password_set").is_none());
+        assert!(!detail.to_string().contains("device-secret"));
+
+        let viewer = viewer_session(&client, &server, &admin).await;
+        let (status, list) = get_json(&client, &server, &viewer, "/api/managed-devices").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let (status, config) = get_json(
+            &client,
+            &server,
+            &viewer,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(config["password_set"], true);
+        assert!(config.get("router_password").is_none());
+
+        let viewer_register = mutation(
+            &client,
+            &server,
+            &viewer,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+        )
+        .json(&registration_body("192.0.2.51"))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(viewer_register.status(), StatusCode::FORBIDDEN);
+        let viewer_put = mutation(
+            &client,
+            &server,
+            &viewer,
+            reqwest::Method::PUT,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .json(&json!({"expected_revision": 0, "display_name": "x"}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(viewer_put.status(), StatusCode::FORBIDDEN);
+        let viewer_delete = mutation(
+            &client,
+            &server,
+            &viewer,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(viewer_delete.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn offline_registration_reports_degraded_readiness_and_survives_listing() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.60").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+
+        wait_for_async(|| {
+            let client = &client;
+            let server = &server;
+            let admin = &admin;
+            let path = format!("/api/managed-devices/{device_id}");
+            async move {
+                let (status, body) = get_json(client, server, admin, &path).await;
+                status == StatusCode::OK && body["readiness"]["state"] == "degraded"
+            }
+        })
+        .await;
+
+        let (status, detail) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["readiness"]["router_connected"], false);
+        assert!(detail["readiness"]["stale_after_secs"].as_u64().unwrap() >= 15);
+        let (status, config) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(config["router_host"], "192.0.2.60");
+        assert_eq!(config["password_set"], true);
+
+        let (status, list) = get_json(&client, &server, &admin, "/api/managed-devices").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multiple_devices_have_no_default_selection() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)",
+                [],
+            )
+            .unwrap();
+        let admin = setup_admin(&client, &server, &token).await;
+        let first = register(&client, &server, &admin, "192.0.2.61").await;
+        register(&client, &server, &admin, "192.0.2.62").await;
+
+        let (status, list) = get_json(&client, &server, &admin, "/api/managed-devices").await;
+        assert_eq!(status, StatusCode::OK);
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_ne!(list[0]["device_id"], list[1]["device_id"]);
+        for item in list {
+            assert!(item.get("current").is_none());
+            assert!(item.get("default").is_none());
+            assert_eq!(item["lifecycle"], "managed");
+        }
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .list_managed_devices()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            server.state.traffic_db.legacy_device_id().unwrap(),
+            first["device_id"].as_str().map(str::to_string),
+            "the first device keeps the legacy designation"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_config_updates_use_one_device_revision() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.63").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+
+        let path = format!("/api/managed-devices/{device_id}/config");
+        let request = |name: &'static str| {
+            let builder = mutation(&client, &server, &admin, reqwest::Method::PUT, &path)
+                .json(&json!({"expected_revision": 0, "display_name": name}));
+            async move { builder.send().await.unwrap().status() }
+        };
+        let (first, second) = tokio::join!(request("first"), request("second"));
+        let mut statuses = [first, second];
+        statuses.sort_by_key(|status| status.as_u16());
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+
+        let stale = mutation(&client, &server, &admin, reqwest::Method::PUT, &path)
+            .json(&json!({"expected_revision": 0, "display_name": "stale"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        let (_, config) = get_json(&client, &server, &admin, &path).await;
+        assert_eq!(config["revision"], 1);
+        assert!(matches!(
+            config["display_name"].as_str(),
+            Some("first") | Some("second")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn device_updates_never_cross_other_devices() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let a = register(&client, &server, &admin, "192.0.2.64").await;
+        let b = register(&client, &server, &admin, "192.0.2.65").await;
+        let a_id = a["device_id"].as_str().unwrap().to_string();
+        let b_id = b["device_id"].as_str().unwrap().to_string();
+        let b_secret = device_secret(&server, &b_id);
+        let b_runtime = server
+            .state
+            .device_coordinator
+            .runtime_connection_for(&b_id)
+            .unwrap();
+
+        let updated = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/managed-devices/{a_id}/config"),
+        )
+        .json(&json!({
+            "expected_revision": 0,
+            "router_host": "192.0.2.99",
+            "password_mode": "replace",
+            "router_password": "replaced-secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+        let status = updated.status();
+        let body = updated.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 1);
+
+        let (_, a_config) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{a_id}/config"),
+        )
+        .await;
+        assert_eq!(a_config["router_host"], "192.0.2.99");
+        assert_eq!(a_config["password_set"], true);
+        assert_eq!(
+            server
+                .state
+                .device_coordinator
+                .runtime_connection_for(&a_id)
+                .unwrap()
+                .password,
+            "replaced-secret"
+        );
+        assert_eq!(
+            server
+                .state
+                .device_coordinator
+                .runtime_connection_for(&a_id)
+                .unwrap()
+                .host,
+            "192.0.2.99"
+        );
+
+        let (_, b_config) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{b_id}/config"),
+        )
+        .await;
+        assert_eq!(b_config["router_host"], "192.0.2.65");
+        assert_eq!(b_config["revision"], 0);
+        assert_eq!(device_secret(&server, &b_id), b_secret);
+        let unchanged = server
+            .state
+            .device_coordinator
+            .runtime_connection_for(&b_id)
+            .unwrap();
+        assert_eq!(unchanged, b_runtime);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connection_tests_require_complete_drafts_and_saved_credentials() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let literal = |body: serde_json::Value| {
+            mutation(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::POST,
+                "/api/managed-devices/test-connection",
+            )
+            .json(&body)
+        };
+        assert_eq!(
+            literal(json!({})).send().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            literal(json!({"router_host": "192.0.2.10"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let detail = register(&client, &server, &admin, "192.0.2.66").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        let saved = || {
+            mutation(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::POST,
+                &format!("/api/managed-devices/{device_id}/test-connection"),
+            )
+            .json(&json!({}))
+        };
+        // The saved credential exists and the target is unreachable, so the
+        // request reaches the connector and reports an unsuccessful result.
+        let unreachable = saved().send().await.unwrap();
+        assert_eq!(unreachable.status(), StatusCode::OK);
+        assert_eq!(
+            unreachable.json::<serde_json::Value>().await.unwrap()["success"],
+            false
+        );
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "DELETE FROM encrypted_secrets WHERE name=?1",
+                [crate::secrets::device_password_slot(&device_id)],
+            )
+            .unwrap();
+        let no_credential = saved().send().await.unwrap();
+        assert_eq!(no_credential.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            no_credential.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "not_configured"
+        );
+
+        let unsafe_target = literal(json!({
+            "router_host": "127.0.0.1",
+            "router_port": 443,
+            "router_scheme": "https",
+            "router_username": "admin",
+            "router_password": "secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(unsafe_target.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deletion_contract_is_terminal_and_idempotent() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.67").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+
+        let delete = || {
+            mutation(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::DELETE,
+                &format!("/api/managed-devices/{device_id}"),
+            )
+            .send()
+        };
+        assert_eq!(delete().await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(delete().await.unwrap().status(), StatusCode::NO_CONTENT);
+
+        let (status, config) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(config["error"]["code"], "gone");
+
+        let (status, deleted) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["lifecycle"], "deleted");
+        assert!(deleted["readiness"].is_null());
+        assert!(deleted.get("host").is_none());
+
+        let unknown = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            "/api/managed-devices/unknown-device",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "INSERT INTO routers(internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation) VALUES('device-history','192.0.2.69','fallback',1,1,'history_only',0)",
+                [],
+            )
+            .unwrap();
+        let history_only = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            "/api/managed-devices/device-history",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(history_only.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            history_only.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "not_managed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn service_config_is_device_free_and_revisions_are_independent() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let (status, config) = get_json(&client, &server, &admin, "/api/config").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(config["revision"], 0);
+        for field in [
+            "router_type",
+            "router_host",
+            "router_port",
+            "router_scheme",
+            "router_username",
+            "password_set",
+            "poll_interval_secs",
+            "accept_invalid_certs",
+            "wizard_completed",
+        ] {
+            assert!(
+                config.get(field).is_none(),
+                "{field} must not be service config"
+            );
+        }
+
+        for body in [
+            json!({"expected_revision": 0, "router_host": "192.0.2.1"}),
+            json!({"expected_revision": 0, "poll_interval_secs": 5}),
+            json!({"expected_revision": 0, "accept_invalid_certs": true}),
+            json!({"expected_revision": 0, "allow_insecure_router_http": true}),
+        ] {
+            let response = mutation(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::PUT,
+                "/api/config",
+            )
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}"
+            );
+        }
+
+        let detail = register(&client, &server, &admin, "192.0.2.70").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        let saved = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            "/api/config",
+        )
+        .json(&json!({"expected_revision": 0, "theme": "dark"}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let (_, config) = get_json(&client, &server, &admin, "/api/config").await;
+        assert_eq!(config["revision"], 1);
+        assert_eq!(config["theme"], "dark");
+
+        let device_update = mutation(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .json(&json!({"expected_revision": 0, "display_name": "Edge"}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(device_update.status(), StatusCode::OK);
+        let (_, config) = get_json(&client, &server, &admin, "/api/config").await;
+        assert_eq!(
+            config["revision"], 1,
+            "device writes never move service revision"
+        );
+        let (_, device_config) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}/config"),
+        )
+        .await;
+        assert_eq!(device_config["revision"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn service_readiness_ignores_device_inventory_and_offline_state() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let ready = client
+            .get(format!("{}/api/ready", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let body = ready.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["reason"], "ready");
+        assert!(body.get("devices").is_none());
+        assert!(body.get("poller").is_none());
+
+        register(&client, &server, &admin, "192.0.2.71").await;
+        let offline = client
+            .get(format!("{}/api/ready", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline.status(), StatusCode::OK);
+        let body = offline.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["status"], "ready");
+        assert!(!body.to_string().contains("192.0.2.71"));
+
+        server
+            .state
+            .device_coordinator
+            .report_unexpected_exit("device coordinator panicked");
+        let failed = client
+            .get(format!("{}/api/ready", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            failed.json::<serde_json::Value>().await.unwrap()["reason"],
+            "supervisor_failed"
+        );
+    }
+
+    #[derive(Default)]
+    struct ReconcileGate {
+        open: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+        reached: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReconcileGate {
+        fn signal_and_wait(&self) {
+            self.reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*open {
+                open = self
+                    .changed
+                    .wait(open)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn reached(&self) -> bool {
+            self.reached.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn open(&self) {
+            *self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn first_device_registration_is_ordered_against_credential_clear() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        server
+            .state
+            .traffic_db
+            .test_connection()
+            .execute(
+                "INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)",
+                [],
+            )
+            .unwrap();
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let gate = Arc::new(ReconcileGate::default());
+        let hook_gate = gate.clone();
+        server
+            .state
+            .traffic_db
+            .hooks
+            .set_before_runtime_reconcile(Some(Arc::new(move || hook_gate.signal_and_wait())));
+
+        let registration = tokio::spawn({
+            let client = client.clone();
+            let server_base = server.base_url.clone();
+            let cookie = admin.cookie.clone();
+            let csrf = admin.csrf.clone();
+            async move {
+                client
+                    .post(format!("{server_base}/api/managed-devices"))
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, PUBLIC_ORIGIN)
+                    .header("x-csrf-token", csrf)
+                    .json(&registration_body("192.0.2.72"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+
+        let reached = tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !gate.reached() {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                true
+            }
+        })
+        .await
+        .unwrap();
+        if !reached {
+            gate.open();
+            panic!("registration never reached the reconcile hook");
+        }
+        let device_id = server
+            .state
+            .traffic_db
+            .list_managed_devices()
+            .unwrap()
+            .first()
+            .expect("registration committed before reconcile")
+            .device_id
+            .clone();
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .legacy_device_id()
+                .unwrap()
+                .as_deref(),
+            Some(device_id.as_str())
+        );
+
+        let clear = tokio::spawn({
+            let client = client.clone();
+            let server_base = server.base_url.clone();
+            let cookie = admin.cookie.clone();
+            let csrf = admin.csrf.clone();
+            let url = format!("{server_base}/api/managed-devices/{device_id}/config");
+            async move {
+                client
+                    .put(url)
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, PUBLIC_ORIGIN)
+                    .header("x-csrf-token", csrf)
+                    .json(&json!({"expected_revision": 0, "password_mode": "clear"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            server
+                .state
+                .device_coordinator
+                .device_command_is_locked(&device_id),
+            "registration must still own the device command queue"
+        );
+        assert!(
+            !clear.is_finished(),
+            "the credential clear must wait for the registration command"
+        );
+        gate.open();
+        assert_eq!(registration.await.unwrap(), StatusCode::CREATED);
+        assert_eq!(clear.await.unwrap(), StatusCode::OK);
+
+        let runtime = server
+            .state
+            .device_coordinator
+            .runtime_connection_for(&device_id)
+            .expect("runtime must be installed");
+        assert!(runtime.password.is_empty());
+        assert!(device_secret(&server, &device_id).is_none());
+        let generation: i64 = server
+            .state
+            .traffic_db
+            .test_connection()
+            .query_row(
+                "SELECT runtime_generation FROM routers WHERE internal_uuid=?1",
+                [&device_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, 2);
     }
 }

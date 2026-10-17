@@ -326,12 +326,14 @@ impl DeviceWorker {
         if *self.stop_rx.borrow() {
             return false;
         }
-        let _ = self
-            .broadcast_tx
-            .send(Arc::new(ServerMessage::ConnectionStatus {
-                connected: false,
-                last_poll,
-            }));
+        if self.spec.legacy_publish {
+            let _ = self
+                .broadcast_tx
+                .send(Arc::new(ServerMessage::ConnectionStatus {
+                    connected: false,
+                    last_poll,
+                }));
+        }
         true
     }
 
@@ -567,6 +569,7 @@ impl DeviceWorker {
                 &self.spec.device_id,
                 self.spec.binding.runtime_generation,
                 Arc::new(snapshot.clone()),
+                self.spec.legacy_publish,
             )
             .await;
 
@@ -580,16 +583,18 @@ impl DeviceWorker {
                 device_id = %self.spec.device_id,
                 "First poll successful - sending snapshot"
             );
-            let msg = Arc::new(ServerMessage::Snapshot {
-                data: snapshot.clone(),
-            });
-            let _ = self.broadcast_tx.send(msg);
+            if self.spec.legacy_publish {
+                let msg = Arc::new(ServerMessage::Snapshot {
+                    data: snapshot.clone(),
+                });
+                let _ = self.broadcast_tx.send(msg);
+            }
             self.first_poll = false;
             self.prev_snapshot = Some(snapshot);
         } else {
             if let Some(prev) = &self.prev_snapshot {
                 let update = diff_snapshots(prev, &snapshot);
-                if has_changes(&update) {
+                if has_changes(&update) && self.spec.legacy_publish {
                     let msg = Arc::new(ServerMessage::Update { data: update });
                     let _ = self.broadcast_tx.send(msg);
                 }

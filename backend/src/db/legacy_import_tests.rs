@@ -257,8 +257,9 @@ fn empty_import_and_override_placeholder_are_durable_without_env_inheritance() {
         env.router_host = "different".into();
         env.legacy_connection_intent = true;
         let config = ConfigStore::load(&db, &env, &cipher).unwrap();
-        assert!(config.router_password.is_empty());
-        assert_eq!(config.router_host, "192.168.88.1");
+        // Deployment connection variables never become service configuration.
+        assert_eq!(config.server_port, env.server_port);
+        assert_eq!(config.probe_interval_secs, env.probe_interval_secs);
     }
 }
 
@@ -322,8 +323,8 @@ fn deletion_and_replay_never_restore_credentials_from_environment() {
     env.router_password = "must-not-reload".into();
     env.legacy_connection_intent = true;
     let config = ConfigStore::load(&db, &env, &cipher).unwrap();
-    assert!(config.router_password.is_empty());
-    assert_eq!(db.singleton_managed_device_id().unwrap(), None);
+    assert_eq!(config.server_port, env.server_port);
+    assert_eq!(db.legacy_device_id().unwrap(), None);
     assert_eq!(
         db.conn
             .lock()
