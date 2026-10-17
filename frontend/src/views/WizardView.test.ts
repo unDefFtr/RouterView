@@ -5,6 +5,7 @@ import { createPinia } from 'pinia';
 import { nextTick } from 'vue';
 import type { ConnectionTestResult } from '@/api';
 import WizardView from './WizardView.vue';
+import { deferred } from '@/test/deferred';
 
 const mocks = vi.hoisted(() => {
   class TestApiError extends Error {
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => {
     fetchServiceConfig: vi.fn(),
     fetchManagedDeviceConfig: vi.fn(),
     listManagedDevices: vi.fn(),
+    invalidateQueuedManagedDeviceConfig: vi.fn(),
   };
 });
 
@@ -38,6 +40,7 @@ vi.mock('@/api', () => ({
   fetchServiceConfig: mocks.fetchServiceConfig,
   fetchManagedDeviceConfig: mocks.fetchManagedDeviceConfig,
   listManagedDevices: mocks.listManagedDevices,
+  invalidateQueuedManagedDeviceConfig: mocks.invalidateQueuedManagedDeviceConfig,
 }));
 
 function serviceFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -565,5 +568,90 @@ describe('WizardView', () => {
     ]) {
       expect(wrapper.find(`label[for="${id}"]`).exists()).toBe(true);
     }
+  });
+});
+
+describe('WizardView device edit ownership', () => {
+  beforeEach(() => {
+    for (const mock of Object.values(mocks)) {
+      if (typeof mock === 'function' && 'mockReset' in mock) mock.mockReset();
+    }
+    mocks.fetchServiceConfig.mockResolvedValue(serviceFixture());
+    mocks.listManagedDevices.mockResolvedValue([]);
+    mocks.testManagedDeviceDraft.mockResolvedValue({
+      success: true,
+      model: 'RB5009',
+      version: '7.20',
+    });
+    mocks.updateServiceConfig.mockResolvedValue({
+      saved: [],
+      requires_restart: [],
+      revision: 2,
+    });
+    mocks.updateManagedDeviceConfig.mockResolvedValue({
+      saved: [],
+      requires_restart: [],
+      revision: 5,
+    });
+  });
+
+  it('captures the loaded device id and stops after editor disposal', async () => {
+    const pendingService = deferred<{
+      saved: string[];
+      requires_restart: string[];
+      revision: number;
+    }>();
+    mocks.updateServiceConfig.mockImplementationOnce(() => pendingService.promise);
+    mocks.listManagedDevices.mockResolvedValue([deviceSummaryFixture()]);
+    mocks.fetchManagedDeviceConfig.mockResolvedValue(deviceConfigFixture());
+    const wrapper = mountView();
+    await flushPromises();
+    await advanceToSummary(wrapper);
+
+    await wrapper.get('.wizard-footer .btn-primary').trigger('click');
+    wrapper.unmount();
+    pendingService.resolve({ saved: [], requires_restart: [], revision: 2 });
+    await flushPromises();
+
+    expect(mocks.updateManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(mocks.registerManagedDevice).not.toHaveBeenCalled();
+    expect(mocks.replace).not.toHaveBeenCalled();
+    expect(mocks.invalidateQueuedManagedDeviceConfig).toHaveBeenCalledWith('device-a');
+  });
+
+  it('ignores a stale load result after a newer reload', async () => {
+    const firstLoad = deferred<Record<string, unknown>>();
+    mocks.fetchManagedDeviceConfig
+      .mockImplementationOnce(() => firstLoad.promise)
+      .mockResolvedValueOnce(deviceConfigFixture({
+        router_host: '10.0.0.9',
+        router_port: 8443,
+        router_username: 'operator',
+        poll_interval_secs: 8,
+      }));
+    mocks.listManagedDevices.mockResolvedValue([deviceSummaryFixture()]);
+    const wrapper = mountView();
+    await flushPromises();
+
+    const vm = wrapper.vm as unknown as { reloadCurrentConfig: () => Promise<boolean> };
+    const reload = vm.reloadCurrentConfig();
+    await flushPromises();
+    expect(await reload).toBe(true);
+
+    firstLoad.resolve(deviceConfigFixture({
+      router_host: '192.168.88.1',
+      poll_interval_secs: 3,
+    }));
+    await flushPromises();
+
+    expect((wrapper.get('#wizard-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.9');
+    expect((wrapper.get('#wizard-router-port').element as HTMLInputElement).value)
+      .toBe('8443');
+    expect((wrapper.get('#wizard-router-username').element as HTMLInputElement).value)
+      .toBe('operator');
+    expect((wrapper.get('#wizard-router-password').element as HTMLInputElement).value)
+      .toBe('');
+    expect(wrapper.find('.test-result').exists()).toBe(false);
   });
 });

@@ -7,6 +7,7 @@ import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import {
   fetchServiceConfig,
   fetchManagedDeviceConfig,
+  invalidateQueuedManagedDeviceConfig,
   listManagedDevices,
   registerManagedDevice,
   testManagedDeviceDraft,
@@ -92,6 +93,9 @@ const loadError = ref<string | null>(null);
 const devices = ref<ManagedDeviceSummary[]>([]);
 const deviceConfig = ref<ManagedDeviceConfigView | null>(null);
 const wizardUnavailable = ref<string | null>(null);
+// One generation per mount and per reload: a stale load or save can never write
+// form fields, device target, or navigation after a newer load started.
+let loadGeneration = 0;
 
 // ── Connection test ─────────────────────────────────────
 
@@ -235,8 +239,9 @@ const preferencesValid = computed(() => configLoaded.value
   && rawRetentionValid.value
   && totalRetentionValid.value);
 
-async function loadCurrentConfig(): Promise<void> {
+async function loadCurrentConfig(generation: number): Promise<void> {
   const [service, registry] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
+  if (generation !== loadGeneration) return;
   allowInsecureRouterHttp.value = service.allow_insecure_router_http;
   form.probe_interval_secs = service.probe_interval_secs;
   form.db_raw_retention_days = service.db_raw_retention_days;
@@ -271,6 +276,7 @@ async function loadCurrentConfig(): Promise<void> {
     return;
   }
   const device = await fetchManagedDeviceConfig(registry[0].device_id);
+  if (generation !== loadGeneration) return;
   deviceConfig.value = device;
   form.router_host = device.router_host;
   form.router_port = device.router_port;
@@ -281,19 +287,23 @@ async function loadCurrentConfig(): Promise<void> {
 }
 
 async function reloadCurrentConfig(): Promise<boolean> {
+  const generation = ++loadGeneration;
   loadingConfig.value = true;
   configLoaded.value = false;
   loadError.value = null;
   saveError.value = null;
   try {
-    await loadCurrentConfig();
+    await loadCurrentConfig(generation);
+    if (generation !== loadGeneration) return false;
     configLoaded.value = true;
     return true;
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : '无法加载当前配置版本';
+    if (generation === loadGeneration) {
+      loadError.value = error instanceof Error ? error.message : '无法加载当前配置版本';
+    }
     return false;
   } finally {
-    loadingConfig.value = false;
+    if (generation === loadGeneration) loadingConfig.value = false;
   }
 }
 
@@ -311,6 +321,8 @@ async function finishWizard() {
     await focusCurrentStepHeading();
     return;
   }
+  const generation = loadGeneration;
+  const targetDeviceId = deviceConfig.value?.device_id ?? null;
   saving.value = true;
   saveError.value = null;
   try {
@@ -320,8 +332,9 @@ async function finishWizard() {
       db_total_retention_days: form.db_total_retention_days,
       theme: form.theme,
     });
+    if (generation !== loadGeneration) return;
     const draft = connectionDraft();
-    if (deviceConfig.value === null) {
+    if (targetDeviceId === null) {
       // The registry can change between wizard load and finish. Never create a
       // second device: a newly registered one is handled by the conflict reload.
       if ((await listManagedDevices()).length > 0) {
@@ -332,23 +345,28 @@ async function finishWizard() {
           request_id: '',
         });
       }
+      if (generation !== loadGeneration) return;
       const created = await registerManagedDevice({
         ...draft,
         poll_interval_secs: form.poll_interval_secs,
       });
+      if (generation !== loadGeneration) return;
       await updateManagedDeviceConfig(created.device_id, { wizard_completed: true });
+      if (generation !== loadGeneration) return;
     } else {
-      await updateManagedDeviceConfig(deviceConfig.value.device_id, {
+      await updateManagedDeviceConfig(targetDeviceId, {
         ...draft,
         password_mode: 'replace',
         poll_interval_secs: form.poll_interval_secs,
         wizard_completed: true,
       });
+      if (generation !== loadGeneration) return;
     }
     form.router_password = '';
     await router.replace({ name: 'dashboard' });
   } catch (error: unknown) {
     if (error instanceof ApiError && error.status === 409) {
+      if (generation !== loadGeneration) return;
       testGeneration++;
       testController?.abort();
       testController = null;
@@ -380,10 +398,14 @@ const canProceedFromStep1 = computed(() =>
 onMounted(reloadCurrentConfig);
 
 onUnmounted(() => {
+  loadGeneration++;
   testGeneration++;
   testController?.abort();
   testController = null;
   form.router_password = '';
+  const deviceId = deviceConfig.value?.device_id;
+  // Unsent queued device work belongs to the disposed editor.
+  if (deviceId) invalidateQueuedManagedDeviceConfig(deviceId);
 });
 </script>
 

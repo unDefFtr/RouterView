@@ -3,8 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import SettingsView from './SettingsView.vue';
+import type { ManagedDeviceSummary } from '@/api';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { deferred } from '@/test/deferred';
 
 const apiMocks = vi.hoisted(() => {
   class TestApiError extends Error {
@@ -19,6 +21,7 @@ const apiMocks = vi.hoisted(() => {
     fetchManagedDeviceConfig: vi.fn(),
     listManagedDevices: vi.fn(),
     updateManagedDeviceConfig: vi.fn(),
+    invalidateQueuedManagedDeviceConfig: vi.fn(),
     updateServiceConfig: vi.fn(),
     testManagedDeviceDraft: vi.fn(),
     testManagedDeviceSaved: vi.fn(),
@@ -106,6 +109,7 @@ describe('SettingsView', () => {
     apiMocks.fetchManagedDeviceConfig.mockReset();
     apiMocks.listManagedDevices.mockReset();
     apiMocks.updateManagedDeviceConfig.mockReset();
+    apiMocks.invalidateQueuedManagedDeviceConfig.mockReset();
     apiMocks.updateServiceConfig.mockReset();
     apiMocks.testManagedDeviceDraft.mockReset();
     apiMocks.testManagedDeviceSaved.mockReset();
@@ -425,5 +429,238 @@ describe('SettingsView', () => {
 
     expect(wrapper.get('.settings-error').text()).toContain('write denied');
     expect(wrapper.find('.save-badge.error').exists()).toBe(true);
+  });
+});
+
+describe('SettingsView device edit sessions', () => {
+  function deviceFixtureFor(deviceId: string): Record<string, unknown> {
+    return deviceId === 'device-b'
+      ? deviceConfigFixture({
+        device_id: 'device-b',
+        display_name: 'Branch B',
+        router_host: '10.0.0.2',
+        poll_interval_secs: 7,
+      })
+      : deviceConfigFixture({
+        device_id: 'device-a',
+        display_name: 'Branch A',
+        router_host: '10.0.0.1',
+        poll_interval_secs: 5,
+      });
+  }
+
+  function readyRegistry(deviceIds: string[], selected: string | null) {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const registry = useDeviceRegistryStore();
+    registry.devices = deviceIds.map(deviceId => deviceSummaryFixture({
+      device_id: deviceId,
+    })) as unknown as ManagedDeviceSummary[];
+    registry.state = 'ready';
+    if (selected !== null) registry.selectDevice(selected);
+    const wrapper = mount(SettingsView, {
+      global: {
+        plugins: [pinia],
+        stubs: { FeatherIcon: true, ProbeTargetEditor: true },
+      },
+    });
+    return { wrapper, registry };
+  }
+
+  const passwordValue = (wrapper: ReturnType<typeof mountSettings>): string =>
+    (wrapper.get('#settings-router-password').element as HTMLInputElement).value;
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    apiMocks.fetchServiceConfig.mockReset();
+    apiMocks.fetchHealth.mockReset();
+    apiMocks.fetchManagedDeviceConfig.mockReset();
+    apiMocks.listManagedDevices.mockReset();
+    apiMocks.updateManagedDeviceConfig.mockReset();
+    apiMocks.invalidateQueuedManagedDeviceConfig.mockReset();
+    apiMocks.updateServiceConfig.mockReset();
+    apiMocks.testManagedDeviceDraft.mockReset();
+    apiMocks.fetchHealth.mockResolvedValue({ status: 'ok', version: '0.2.0' });
+    apiMocks.fetchServiceConfig.mockResolvedValue(serviceFixture());
+    apiMocks.listManagedDevices.mockResolvedValue([
+      deviceSummaryFixture({ device_id: 'device-a' }),
+      deviceSummaryFixture({ device_id: 'device-b' }),
+    ]);
+    apiMocks.fetchManagedDeviceConfig.mockImplementation((deviceId: string) => (
+      Promise.resolve(deviceFixtureFor(deviceId))
+    ));
+  });
+
+  it('keeps device A pending save and password out of device B', async () => {
+    const pendingSave = deferred<{
+      saved: string[];
+      requires_restart: string[];
+      revision: number;
+    }>();
+    apiMocks.updateManagedDeviceConfig.mockImplementationOnce(() => pendingSave.promise);
+    const { wrapper, registry } = readyRegistry(['device-a', 'device-b'], 'device-a');
+    await flushPromises();
+
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.1');
+    await wrapper.get('#settings-router-password').setValue('a-secret');
+
+    vi.useFakeTimers();
+    await wrapper.get('#settings-poll-interval').setValue('9');
+    await vi.advanceTimersByTimeAsync(600);
+    vi.useRealTimers();
+    await flushPromises();
+    expect(apiMocks.updateManagedDeviceConfig).toHaveBeenCalledTimes(1);
+    expect(apiMocks.updateManagedDeviceConfig).toHaveBeenCalledWith('device-a', {
+      poll_interval_secs: 9,
+    });
+
+    registry.selectDevice('device-b');
+    await flushPromises();
+
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.2');
+    expect((wrapper.get('#settings-poll-interval').element as HTMLInputElement).value)
+      .toBe('7');
+    expect(passwordValue(wrapper)).toBe('');
+
+    pendingSave.resolve({ saved: ['poll_interval_secs'], requires_restart: [], revision: 3 });
+    await flushPromises();
+
+    expect(apiMocks.updateManagedDeviceConfig).toHaveBeenCalledTimes(1);
+    expect((wrapper.get('#settings-poll-interval').element as HTMLInputElement).value)
+      .toBe('7');
+    expect(passwordValue(wrapper)).toBe('');
+  });
+
+  it('never applies a late response from the first A editing session after A to B to A', async () => {
+    const firstLoad = deferred<Record<string, unknown>>();
+    apiMocks.fetchManagedDeviceConfig
+      .mockImplementationOnce(() => firstLoad.promise)
+      .mockImplementation((deviceId: string) => Promise.resolve(deviceFixtureFor(deviceId)));
+    const { wrapper, registry } = readyRegistry(['device-a', 'device-b'], 'device-a');
+    await flushPromises();
+
+    registry.selectDevice('device-b');
+    await flushPromises();
+    registry.selectDevice('device-a');
+    await flushPromises();
+
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.1');
+
+    firstLoad.resolve(deviceConfigFixture({
+      device_id: 'device-a',
+      display_name: 'Stale A',
+      router_host: '10.0.0.99',
+      poll_interval_secs: 30,
+    }));
+    await flushPromises();
+
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.1');
+    expect((wrapper.get('#settings-poll-interval').element as HTMLInputElement).value)
+      .toBe('5');
+    expect((wrapper.get('#settings-device-name').element as HTMLInputElement).value)
+      .toBe('Branch A');
+  });
+
+  it('drops a late device load when the registry refresh selects another device', async () => {
+    const firstLoad = deferred<Record<string, unknown>>();
+    apiMocks.fetchManagedDeviceConfig
+      .mockImplementationOnce(() => firstLoad.promise)
+      .mockImplementation((deviceId: string) => Promise.resolve(deviceFixtureFor(deviceId)));
+    const { wrapper, registry } = readyRegistry(['device-a'], 'device-a');
+    await flushPromises();
+
+    registry.devices = [
+      deviceSummaryFixture({ device_id: 'device-a' }),
+      deviceSummaryFixture({ device_id: 'device-b' }),
+    ] as unknown as ManagedDeviceSummary[];
+    await nextTick();
+    registry.selectDevice('device-b');
+    await flushPromises();
+
+    firstLoad.resolve(deviceConfigFixture({
+      device_id: 'device-a',
+      router_host: '10.0.0.1',
+      poll_interval_secs: 5,
+    }));
+    await flushPromises();
+
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.2');
+    expect((wrapper.get('#settings-poll-interval').element as HTMLInputElement).value)
+      .toBe('7');
+  });
+
+  it('keeps global service settings independent when the selected device changes', async () => {
+    apiMocks.updateServiceConfig.mockResolvedValue({
+      saved: ['probe_interval_secs'], requires_restart: [], revision: 5,
+    });
+    const { wrapper } = readyRegistry(['device-a', 'device-b'], 'device-b');
+    await flushPromises();
+
+    vi.useFakeTimers();
+    await wrapper.get('#settings-probe-interval').setValue('90');
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+
+    expect(apiMocks.updateServiceConfig).toHaveBeenCalledWith({ probe_interval_secs: 90 });
+    expect(apiMocks.updateManagedDeviceConfig).not.toHaveBeenCalled();
+  });
+
+  it('clears sensitive drafts on device switch and after a successful connection save', async () => {
+    apiMocks.testManagedDeviceDraft.mockResolvedValue({ success: true, model: 'RB5009' });
+    apiMocks.updateManagedDeviceConfig.mockResolvedValue({
+      saved: ['router_host', 'router_password'], requires_restart: [], revision: 3,
+    });
+    const { wrapper, registry } = readyRegistry(['device-a', 'device-b'], 'device-a');
+    await flushPromises();
+
+    await wrapper.get('#settings-router-password').setValue('a-secret');
+    registry.selectDevice('device-b');
+    await flushPromises();
+    expect(passwordValue(wrapper)).toBe('');
+
+    await wrapper.get('#settings-router-password').setValue('b-secret');
+    await wrapper.get('button.btn-secondary').trigger('click');
+    await flushPromises();
+    await wrapper.get('button.btn-primary').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.updateManagedDeviceConfig).toHaveBeenCalledTimes(1);
+    const savePatch = apiMocks.updateManagedDeviceConfig.mock.calls[0] as [
+      string,
+      Record<string, unknown>,
+    ];
+    expect(savePatch[0]).toBe('device-b');
+    expect(savePatch[1]).toMatchObject({
+      router_password: 'b-secret',
+      password_mode: 'replace',
+    });
+    expect(passwordValue(wrapper)).toBe('');
+
+    vi.useFakeTimers();
+    await wrapper.get('#settings-device-name').setValue('Branch B renamed');
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+    await wrapper.get('#settings-poll-interval').setValue('11');
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+
+    expect(apiMocks.updateManagedDeviceConfig).toHaveBeenCalledTimes(3);
+    const fieldPatches = apiMocks.updateManagedDeviceConfig.mock.calls.slice(1) as [
+      string,
+      Record<string, unknown>,
+    ][];
+    expect(fieldPatches.map(([deviceId]) => deviceId)).toEqual(['device-b', 'device-b']);
+    expect(fieldPatches[0][1]).toEqual({ display_name: 'Branch B renamed' });
+    expect(fieldPatches[1][1]).toEqual({ poll_interval_secs: 11 });
+    for (const [, patch] of fieldPatches) {
+      expect('router_password' in patch).toBe(false);
+      expect('password_mode' in patch).toBe(false);
+    }
+    expect(passwordValue(wrapper)).toBe('');
   });
 });
