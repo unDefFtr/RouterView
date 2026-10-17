@@ -700,11 +700,53 @@ includes the acceptance scenarios referenced above and its R0/R1/R2 limits.
 | **RV-013 - Rehearse rollback and update operations** | RV-004, RV-008 | Extend compatibility export to require an explicit router when projection could be ambiguous; document its lossy scope, override filtering and credential recreation. Full new-schema backup remains canonical. Rehearse R0/R1 and key rotation/restore with offline commands and matched images; update operations for import/env and readiness/API/WS changes. |
 | **RV-014 - Perform integrated cutover and remove singleton paths** | RV-012, RV-013 | All A1-D2 scenarios pass end-to-end; update external-client/release migration notes, remove old `/ws`, singleton config test/fields, implicit history scope and obsolete frontend/backend helpers. Run relevant complete backend/frontend matrices once integrated, exercise real two-device poll/API/WS/UI plus deletion/restart and rollback deployment. Preserve global security/resource invariants; publish no release with old singleton writers or partial compatibility. |
 
-## Verification of this ADR
+## RV-003 implementation status
 
-This delivery is documentation-only. Source paths/symbols and current behavior
+The registry foundation implements A1/A2 schema v8, not the coordinated cutover.
+Production daemon bootstrap and `db migrate` are deliberately gated on RV-004;
+even an existing v8 database cannot activate the singleton runtime in this build.
+No managed CRUD, deletion endpoint, new worker or multi-device runtime is enabled.
+
+`schema::apply_migrations_with_import` provides one transaction for schema,
+binding, effective config, ownership import, completion and version advancement.
+`managed_registry::import_once` accepts already-resolved legacy input: RV-004 must
+derive DB override > explicit environment > built-in precedence, distinguish
+explicit intent from defaults, and migrate credentials/MAC overrides through its
+transaction callback. It must not call the schema-only fixture path and import
+ownership in a later transaction. The completion record is independent of
+address, row count and device lifecycle.
+
+| A1/A2 acceptance | RV-003 coverage | Remaining integration gate |
+| --- | --- | --- |
+| Matched hardware/normalized target; ambiguous hardware/target; unidentified history | Registry import fixtures bind exactly one historical row or create a fresh UUID; unidentified sources are not adopted | RV-004 supplies authoritative effective legacy input without network discovery |
+| Empty install; saved intent or MAC-only placeholder; unreachable configured target | Durable no-device result or one pending config owner; import uses no network | RV-004 actual environment/DB precedence, encrypted credentials and MAC ownership |
+| Replay, address changes, deletion then replay | Durable original binding or no-device result; no callback replay; resolver preserves explicit public/integer identity | RV-004 restart through complete offline importer |
+| Public/integer IDs, exact samples, rollups, gaps, checkpoints and FK integrity | v7 upgrade fixture compares historical identifiers, ownership and values; existing precision/rollup/retention tests remain | Integrated backup/restore rehearsal remains RV-013 |
+| Import failure and migration rollback | Failing ownership callback and migration-record fixtures roll back binding/config/completion/schema/version | RV-004 wrong-key/corrupt-secret/MAC collision failures |
+| History-only/tombstone admission, duplicate live hardware, target reuse and hardware replacement | Explicit ID/generation resolver rejects archived/stale/unknown/conflicting rows; re-add allocates a new ID; archived history remains explicitly readable | RV-006 delete/fence/drain orchestration and live cleanup |
+| Startup generations | Durable managed-only increment and overflow rejection | RV-005 worker allocation; RV-006 generation checks at every side-effect boundary |
+| Delete during connect/fetch/checkpoint/backoff; no post-fence writes/cache resurrection; B unaffected | Not enabled or claimed | RV-006, after RV-004 scoped secret/override cleanup and RV-005 workers |
+| B never inherits A credentials/defaults | Registration foundation does not copy another row's config/history | RV-004 scoped credentials; RV-007 registration integration |
+
+The old polling identity resolver and automatic legacy-history adoption are
+removed. Polling requires a pre-bound integer ID and generation. Transitional
+omitted history selection reads only the durable singleton binding, never a
+target or newest/first history source; RV-008 will require explicit public IDs.
+Historical lookup by public ID remains independent of managed admission.
+
+RV-003 verification used the pinned Rust 1.91.1 environment: format check,
+all-target/all-feature locked backend tests (243 passed), warning-denying Clippy
+and a locked backend build. An isolated production-binary smoke exercised both
+offline migration and daemon bootstrap against schema versions 0, 7 and 8:
+all six attempts refused activation with the RV-004 prerequisite and preserved
+schema, configuration, public/integer identities and `user_version`.
+No live RouterOS, multi-device worker, frontend or container scenario was run.
+
+## Verification of the original RV-002 ADR
+
+The RV-002 delivery was documentation-only. Source paths/symbols and behavior
 were inspected at the stated baseline; alternatives, schema/routes/protocols,
-issue gates and acceptance tests are design requirements, **not executed tests**.
+issue gates and acceptance tests below were design requirements, not executed tests.
 No application, migration, deployment, UI or multi-device scenario was exercised
 for this ADR. Documentation validation checks local links, section/issue coverage
 and dependency order, and runs `git diff --check`; production test suites are

@@ -77,6 +77,13 @@ pub struct RouterRecord {
     pub last_seen_at_ms: i64,
 }
 
+/// Identity assigned before polling; never derived from an observation or address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManagedRouterBinding {
+    pub router_id: i64,
+    pub runtime_generation: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RouterInterfaceRecord {
     pub id: i64,
@@ -215,7 +222,6 @@ pub(crate) enum TrafficInterfaceSelector<'a> {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrafficHistoryRequest<'a> {
-    pub fallback_target: &'a str,
     pub router_id: Option<&'a str>,
     pub selector: TrafficInterfaceSelector<'a>,
     pub from_ms: i64,
@@ -282,8 +288,30 @@ struct RawTrafficRemainder {
 }
 
 impl TrafficDb {
-    pub fn resolve_router(
+    #[cfg(test)]
+    pub(crate) fn create_test_router(
         &self,
+        hardware_identity: Option<&str>,
+        target: &str,
+        observed_at_ms: i64,
+    ) -> DatabaseResult<RouterRecord> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.execute(
+            "INSERT INTO routers(internal_uuid, hardware_identity, fallback_target, identity_source,
+             first_seen_at_ms, last_seen_at_ms, management_state)
+             VALUES (?1, ?2, ?3, 'fallback', ?4, ?4, 'managed')",
+            params![uuid::Uuid::new_v4().to_string(), hardware_identity, target, observed_at_ms],
+        )?;
+        router_by_id(&conn, conn.last_insert_rowid())?
+            .ok_or_else(|| DatabaseError::Verification("test router missing".into()))
+    }
+
+    pub(crate) fn resolve_router(
+        &self,
+        binding: ManagedRouterBinding,
         hardware_identity: Option<&str>,
         fallback_target: &str,
         observed_at_ms: i64,
@@ -303,41 +331,55 @@ impl TrafficDb {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing = if let Some(identity) = hardware_identity {
-            router_by_hardware_identity(&tx, identity)?
-        } else {
-            router_by_fallback_target(&tx, fallback_target)?
-        };
-        let id = if let Some(router) = existing {
-            tx.execute(
-                "UPDATE routers SET fallback_target = ?1, last_seen_at_ms = ?2 WHERE id = ?3",
-                params![fallback_target, observed_at_ms, router.id],
-            )?;
-            router.id
-        } else if let Some(identity) = hardware_identity {
-            if let Some(router) = router_by_fallback_only(&tx, fallback_target)? {
-                tx.execute(
-                    "UPDATE routers
-                     SET hardware_identity = ?1, identity_source = 'hardware', last_seen_at_ms = ?2
-                     WHERE id = ?3",
-                    params![identity, observed_at_ms, router.id],
-                )?;
-                router.id
-            } else {
-                insert_router(
-                    &tx,
-                    Some(identity),
-                    fallback_target,
-                    "hardware",
-                    observed_at_ms,
-                )?
+        let admitted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM routers
+             WHERE id = ?1 AND management_state = 'managed' AND runtime_generation = ?2)",
+            params![binding.router_id, binding.runtime_generation],
+            |row| row.get(0),
+        )?;
+        if !admitted {
+            return Err(DatabaseError::InvalidCommand(
+                "router binding is unknown, inactive, or stale".into(),
+            ));
+        }
+        let router = router_by_id(&tx, binding.router_id)?
+            .ok_or_else(|| DatabaseError::Verification("bound router disappeared".into()))?;
+        if let Some(identity) = hardware_identity {
+            if router
+                .hardware_identity
+                .as_deref()
+                .is_some_and(|known| known != identity)
+            {
+                return Err(DatabaseError::InvalidCommand(
+                    "router hardware identity conflict".into(),
+                ));
             }
-        } else {
-            insert_router(&tx, None, fallback_target, "fallback", observed_at_ms)?
-        };
-        adopt_legacy_history(&tx, id, observed_at_ms)?;
-        let router = router_by_id(&tx, id)?.ok_or_else(|| {
-            DatabaseError::Verification("resolved router disappeared before commit".into())
+            let claimed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM routers
+                 WHERE hardware_identity = ?1 AND management_state = 'managed' AND id <> ?2)",
+                params![identity, binding.router_id],
+                |row| row.get(0),
+            )?;
+            if claimed {
+                return Err(DatabaseError::InvalidCommand(
+                    "router hardware identity conflict".into(),
+                ));
+            }
+        }
+        tx.execute(
+            "UPDATE routers SET fallback_target = ?1, last_seen_at_ms = MAX(last_seen_at_ms, ?2),
+                 hardware_identity = COALESCE(?3, hardware_identity),
+                 identity_source = CASE WHEN ?3 IS NOT NULL THEN 'hardware' ELSE identity_source END
+             WHERE id = ?4",
+            params![
+                fallback_target,
+                observed_at_ms,
+                hardware_identity,
+                binding.router_id
+            ],
+        )?;
+        let router = router_by_id(&tx, binding.router_id)?.ok_or_else(|| {
+            DatabaseError::Verification("bound router disappeared before commit".into())
         })?;
         tx.commit()?;
         Ok(router)
@@ -1004,25 +1046,6 @@ impl TrafficDb {
         Ok(samples.saturating_add(rollups).saturating_add(gaps))
     }
 
-    /// Find the router whose history should be exposed by the traffic API.
-    ///
-    /// The configured management target is authoritative once the poller has
-    /// resolved it. Before that happens, fall back deterministically to the
-    /// most recently observed router that already has traffic. This keeps a
-    /// v4-migrated legacy history visible without creating a router as a side
-    /// effect of a read request.
-    #[cfg(test)]
-    pub fn current_router_for_target(
-        &self,
-        fallback_target: &str,
-    ) -> DatabaseResult<Option<RouterRecord>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        current_router_for_target_on_connection(&conn, fallback_target)
-    }
-
     /// Resolve exactly one interface for a traffic query.
     ///
     /// Omitting `wan_name` selects the synthetic aggregate interface. A WAN
@@ -1055,11 +1078,10 @@ impl TrafficDb {
     }
     pub(crate) fn traffic_router_sources_cancellable(
         &self,
-        fallback_target: &str,
         control: TrafficQueryControl,
     ) -> DatabaseResult<TrafficRouterSources> {
         self.with_traffic_read_snapshot(Some(control), |conn| {
-            let current_router = current_router_for_target_on_connection(conn, fallback_target)?;
+            let current_router = imported_router_on_connection(conn)?;
             let current_router_db_id = current_router.as_ref().map(|router| router.id);
             let mut statement = conn.prepare(
                 "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
@@ -1113,7 +1135,7 @@ impl TrafficDb {
         self.with_traffic_read_snapshot(Some(control), |conn| {
             let router = match request.router_id {
                 Some(router_id) => router_by_internal_uuid(conn, router_id)?,
-                None => current_router_for_target_on_connection(conn, request.fallback_target)?,
+                None => imported_router_on_connection(conn)?,
             };
             let Some(router) = router else {
                 return Ok(TrafficHistoryLookup::RouterNotFound);
@@ -1984,209 +2006,15 @@ fn checkpoint_matches(current: &CounterCheckpoint, candidate: &CounterCheckpoint
         && current.reboot_marker.as_deref() == candidate.reboot_marker
 }
 
-fn adopt_legacy_history(
-    conn: &rusqlite::Connection,
-    target_router_id: i64,
-    observed_at_ms: i64,
-) -> DatabaseResult<()> {
-    let legacy_router_ids = {
-        let mut statement = conn.prepare(
-            "SELECT id FROM routers
-             WHERE fallback_target = 'legacy://unidentified' AND id <> ?1
-             ORDER BY id",
-        )?;
-        let rows = statement.query_map(params![target_router_id], |row| row.get::<_, i64>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    for legacy_router_id in legacy_router_ids {
-        let legacy_interfaces = {
-            let mut statement = conn.prepare(
-                "SELECT id, interface_key FROM router_interfaces
-                 WHERE router_id = ?1 ORDER BY id",
-            )?;
-            let rows = statement.query_map(params![legacy_router_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        for (legacy_interface_id, interface_key) in legacy_interfaces {
-            let target_interface_id = conn
-                .query_row(
-                    "SELECT id FROM router_interfaces
-                     WHERE router_id = ?1 AND interface_key = ?2",
-                    params![target_router_id, interface_key],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
-
-            if let Some(target_interface_id) = target_interface_id {
-                for table in ["traffic_samples", "traffic_rollups", "traffic_gaps"] {
-                    conn.execute(
-                        &format!(
-                            "UPDATE {table} SET router_id = ?1, interface_id = ?2
-                             WHERE router_id = ?3 AND interface_id = ?4"
-                        ),
-                        params![
-                            target_router_id,
-                            target_interface_id,
-                            legacy_router_id,
-                            legacy_interface_id
-                        ],
-                    )?;
-                }
-                conn.execute(
-                    "DELETE FROM counter_checkpoints
-                     WHERE router_id = ?1 AND interface_id = ?2",
-                    params![legacy_router_id, legacy_interface_id],
-                )?;
-                conn.execute(
-                    "DELETE FROM router_interfaces WHERE id = ?1",
-                    params![legacy_interface_id],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE router_interfaces
-                     SET router_id = ?1, last_seen_at_ms = MAX(last_seen_at_ms, ?2)
-                     WHERE id = ?3",
-                    params![target_router_id, observed_at_ms, legacy_interface_id],
-                )?;
-                for table in [
-                    "traffic_samples",
-                    "traffic_rollups",
-                    "traffic_gaps",
-                    "counter_checkpoints",
-                ] {
-                    conn.execute(
-                        &format!(
-                            "UPDATE {table} SET router_id = ?1
-                             WHERE router_id = ?2 AND interface_id = ?3"
-                        ),
-                        params![target_router_id, legacy_router_id, legacy_interface_id],
-                    )?;
-                }
-            }
-        }
-
-        conn.execute(
-            "UPDATE traffic_gaps SET router_id = ?1
-             WHERE router_id = ?2 AND interface_id IS NULL",
-            params![target_router_id, legacy_router_id],
-        )?;
-        conn.execute(
-            "UPDATE routers
-             SET first_seen_at_ms = MIN(
-                     first_seen_at_ms,
-                     COALESCE((SELECT first_seen_at_ms FROM routers WHERE id = ?2), first_seen_at_ms)
-                 ),
-                 last_seen_at_ms = MAX(last_seen_at_ms, ?3)
-             WHERE id = ?1",
-            params![target_router_id, legacy_router_id, observed_at_ms],
-        )?;
-        conn.execute(
-            "DELETE FROM routers WHERE id = ?1",
-            params![legacy_router_id],
-        )?;
-    }
-    Ok(())
-}
-
-fn insert_router(
-    conn: &rusqlite::Connection,
-    hardware_identity: Option<&str>,
-    fallback_target: &str,
-    identity_source: &str,
-    observed_at_ms: i64,
-) -> DatabaseResult<i64> {
-    conn.execute(
-        "INSERT INTO routers(
-             internal_uuid, hardware_identity, fallback_target, identity_source,
-             first_seen_at_ms, last_seen_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            hardware_identity,
-            fallback_target,
-            identity_source,
-            observed_at_ms,
-        ],
-    )?;
-    Ok(conn.last_insert_rowid())
-}
-
-fn router_by_hardware_identity(
-    conn: &rusqlite::Connection,
-    hardware_identity: &str,
-) -> DatabaseResult<Option<RouterRecord>> {
+fn imported_router_on_connection(conn: &Connection) -> DatabaseResult<Option<RouterRecord>> {
     router_query(
         conn,
-        "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
-                first_seen_at_ms, last_seen_at_ms
-         FROM routers WHERE hardware_identity = ?1",
-        [hardware_identity],
-    )
-}
-
-fn router_by_fallback_only(
-    conn: &rusqlite::Connection,
-    fallback_target: &str,
-) -> DatabaseResult<Option<RouterRecord>> {
-    router_query(
-        conn,
-        "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
-                first_seen_at_ms, last_seen_at_ms
-         FROM routers
-         WHERE fallback_target = ?1 AND hardware_identity IS NULL
-         ORDER BY id LIMIT 1",
-        [fallback_target],
-    )
-}
-
-fn router_by_fallback_target(
-    conn: &rusqlite::Connection,
-    fallback_target: &str,
-) -> DatabaseResult<Option<RouterRecord>> {
-    router_query(
-        conn,
-        "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
-                first_seen_at_ms, last_seen_at_ms
-         FROM routers
-         WHERE fallback_target = ?1
-         ORDER BY last_seen_at_ms DESC, id DESC LIMIT 1",
-        [fallback_target],
-    )
-}
-
-fn current_router_for_target_on_connection(
-    conn: &Connection,
-    fallback_target: &str,
-) -> DatabaseResult<Option<RouterRecord>> {
-    let fallback_target = fallback_target.trim();
-    if fallback_target.is_empty() {
-        return Err(DatabaseError::InvalidCommand(
-            "router fallback target must not be empty".into(),
-        ));
-    }
-    if let Some(router) = router_by_fallback_target(conn, fallback_target)? {
-        return Ok(Some(router));
-    }
-    router_query(
-        conn,
-        "SELECT id, internal_uuid, hardware_identity, fallback_target, identity_source,
+        "SELECT router.id, internal_uuid, hardware_identity, fallback_target, identity_source,
                 first_seen_at_ms, last_seen_at_ms
          FROM routers AS router
-         WHERE EXISTS(
-                   SELECT 1 FROM traffic_samples AS sample
-                   WHERE sample.router_id = router.id
-               )
-            OR EXISTS(
-                   SELECT 1 FROM traffic_rollups AS rollup
-                   WHERE rollup.router_id = router.id
-               )
-         ORDER BY last_seen_at_ms DESC, id DESC
-         LIMIT 1",
-        params![],
+         JOIN managed_import_completion AS completion ON completion.router_id = router.id
+         WHERE completion.id = 1 AND router.management_state = 'managed'",
+        [],
     )
 }
 
@@ -2366,9 +2194,176 @@ mod tests {
     }
 
     #[test]
+    fn bound_resolution_rejects_archived_stale_unknown_and_conflicting_identity() {
+        let db = database();
+        let a = db.create_test_router(None, "192.0.2.1", 100).unwrap();
+        let b = db
+            .create_test_router(Some("serial-b"), "192.0.2.1", 200)
+            .unwrap();
+        let binding = ManagedRouterBinding {
+            router_id: a.id,
+            runtime_generation: 0,
+        };
+        let learned = db
+            .resolve_router(binding, Some("serial-a"), "192.0.2.2", 300)
+            .unwrap();
+        assert_eq!(learned.internal_uuid, a.internal_uuid);
+        assert_eq!(learned.hardware_identity.as_deref(), Some("serial-a"));
+        assert_eq!(learned.fallback_target, "192.0.2.2");
+        assert!(db
+            .resolve_router(binding, Some("replacement"), "192.0.2.3", 400)
+            .is_err());
+        assert!(db
+            .resolve_router(
+                ManagedRouterBinding {
+                    router_id: b.id,
+                    runtime_generation: 0
+                },
+                Some("serial-a"),
+                "192.0.2.2",
+                400,
+            )
+            .is_err());
+        let unclaimed = db.create_test_router(None, "192.0.2.2", 300).unwrap();
+        assert!(db
+            .resolve_router(
+                ManagedRouterBinding {
+                    router_id: unclaimed.id,
+                    runtime_generation: 0
+                },
+                Some("serial-a"),
+                "192.0.2.2",
+                400,
+            )
+            .is_err());
+        assert!(db
+            .resolve_router(
+                ManagedRouterBinding {
+                    router_id: a.id,
+                    runtime_generation: 1
+                },
+                None,
+                "192.0.2.2",
+                400,
+            )
+            .is_err());
+        assert!(db
+            .resolve_router(
+                ManagedRouterBinding {
+                    router_id: i64::MAX,
+                    runtime_generation: 0
+                },
+                None,
+                "192.0.2.2",
+                400,
+            )
+            .is_err());
+        let conn = db.conn.lock().expect("database lock");
+        let before = router_by_id(&conn, a.id).unwrap().unwrap();
+        assert_eq!(before.fallback_target, "192.0.2.2");
+        assert_eq!(before.last_seen_at_ms, 300);
+        conn.execute(
+            "UPDATE routers SET management_state = 'history_only' WHERE id = ?1",
+            [a.id],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(db
+            .resolve_router(binding, Some("serial-a"), "192.0.2.2", 500)
+            .is_err());
+        let conn = db.conn.lock().expect("database lock");
+        conn.execute(
+            "UPDATE routers SET management_state = 'deleted', deleted_at_ms = 600,
+             runtime_generation = 1 WHERE id = ?1",
+            [a.id],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(db
+            .resolve_router(
+                ManagedRouterBinding {
+                    router_id: a.id,
+                    runtime_generation: 1
+                },
+                Some("serial-a"),
+                "192.0.2.2",
+                700,
+            )
+            .is_err());
+        let readded = db
+            .create_test_router(Some("serial-a"), "192.0.2.2", 800)
+            .unwrap();
+        assert_ne!(readded.id, a.id);
+        assert_ne!(readded.internal_uuid, a.internal_uuid);
+    }
+
+    #[test]
+    fn polling_never_adopts_unidentified_history_and_tombstone_history_stays_readable() {
+        let db = database();
+        let legacy = db
+            .create_test_router(None, "legacy://unidentified", 100)
+            .unwrap();
+        let interface = db
+            .upsert_router_interface(legacy.id, "ether1", "WAN", "wan", None, 100)
+            .unwrap();
+        insert_sample(&db, legacy.id, interface.id, 0, TrafficQuality::Exact);
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "UPDATE routers SET management_state = 'history_only' WHERE id = ?1",
+                [legacy.id],
+            )
+            .unwrap();
+        let managed = db.create_test_router(None, "192.0.2.1", 200).unwrap();
+        db.resolve_router(
+            ManagedRouterBinding {
+                router_id: managed.id,
+                runtime_generation: 0,
+            },
+            Some("serial-a"),
+            "192.0.2.1",
+            300,
+        )
+        .unwrap();
+        let control = || TrafficQueryControl::cancellable(Arc::new(AtomicBool::new(false)));
+        assert!(db
+            .traffic_interface_for_query(managed.id, Some("WAN"))
+            .unwrap()
+            .is_none());
+        assert!(db
+            .traffic_router_sources_cancellable(control())
+            .unwrap()
+            .current_router_id
+            .is_none());
+        db.conn.lock().expect("database lock").execute(
+            "UPDATE routers SET management_state = 'deleted', deleted_at_ms = 400 WHERE id = ?1",
+            [legacy.id],
+        ).unwrap();
+        let lookup = db
+            .query_traffic_history_cancellable(
+                &TrafficHistoryRequest {
+                    router_id: Some(&legacy.internal_uuid),
+                    selector: TrafficInterfaceSelector::InterfaceKey("ether1"),
+                    from_ms: 0,
+                    to_ms: 5_000,
+                    max_points: 10,
+                },
+                control(),
+            )
+            .unwrap();
+        let TrafficHistoryLookup::Found(snapshot) = lookup else {
+            panic!("archived history missing")
+        };
+        assert_eq!(snapshot.router.id, legacy.id);
+        assert_eq!(snapshot.interface.id, interface.id);
+        assert_eq!(snapshot.result.totals.exact_download_bytes, "1000");
+    }
+
+    #[test]
     fn history_lookup_reads_metadata_and_totals_from_one_snapshot() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2377,8 +2372,7 @@ mod tests {
         let lookup = db
             .query_traffic_history_cancellable(
                 &TrafficHistoryRequest {
-                    fallback_target: "192.0.2.1",
-                    router_id: None,
+                    router_id: Some(&router.internal_uuid),
                     selector: TrafficInterfaceSelector::InterfaceKey("ether1"),
                     from_ms: 0,
                     to_ms: 5_000,
@@ -2415,7 +2409,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("routerview.db");
         let db = Arc::new(TrafficDb::open(&path).unwrap());
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2484,7 +2478,7 @@ mod tests {
     }
 
     fn seed_retention_history(db: &TrafficDb, ended_at_values: &[i64]) -> (i64, i64) {
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2535,13 +2529,21 @@ mod tests {
     fn router_identity_sample_checkpoint_rollup_and_query_are_consistent() {
         let db = database();
         let router = db
-            .resolve_router(Some("serial-a"), "192.0.2.1", 1_000)
+            .create_test_router(Some("serial-a"), "192.0.2.1", 1_000)
             .unwrap();
         let same_router = db
-            .resolve_router(Some("serial-a"), "192.0.2.2", 2_000)
+            .resolve_router(
+                ManagedRouterBinding {
+                    router_id: router.id,
+                    runtime_generation: 0,
+                },
+                Some("serial-a"),
+                "192.0.2.2",
+                2_000,
+            )
             .unwrap();
         let replacement = db
-            .resolve_router(Some("serial-b"), "192.0.2.2", 3_000)
+            .create_test_router(Some("serial-b"), "192.0.2.2", 3_000)
             .unwrap();
         assert_eq!(router.id, same_router.id);
         assert_ne!(router.id, replacement.id);
@@ -2585,7 +2587,7 @@ mod tests {
     #[test]
     fn rollup_splits_cutoff_and_bucket_boundaries_without_overlap_or_byte_loss() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2648,7 +2650,7 @@ mod tests {
     #[test]
     fn rollup_batches_bound_work_without_losing_bucket_precision() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2693,8 +2695,8 @@ mod tests {
     #[test]
     fn rollup_batches_isolate_interleaved_router_interfaces() {
         let db = database();
-        let first_router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
-        let second_router = db.resolve_router(None, "192.0.2.2", 1_000).unwrap();
+        let first_router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
+        let second_router = db.create_test_router(None, "192.0.2.2", 1_000).unwrap();
         let streams = [
             (
                 first_router.id,
@@ -2782,7 +2784,7 @@ mod tests {
     #[test]
     fn rollup_batches_reject_overlaps_even_below_bucket_coverage() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2857,7 +2859,7 @@ mod tests {
     #[test]
     fn rollup_batches_reject_cumulative_sqlite_integer_overflow() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -2916,7 +2918,7 @@ mod tests {
     #[test]
     fn rollup_segment_budget_splits_long_samples_without_byte_loss() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3124,11 +3126,17 @@ mod tests {
     fn transiently_missing_hardware_identity_reuses_router_history() {
         let db = database();
         let identified = db
-            .resolve_router(Some("serial-a"), "192.0.2.1", 1_000)
+            .create_test_router(Some("serial-a"), "192.0.2.1", 1_000)
             .unwrap();
-        let unavailable = db.resolve_router(None, "192.0.2.1", 2_000).unwrap();
+        let binding = ManagedRouterBinding {
+            router_id: identified.id,
+            runtime_generation: 0,
+        };
+        let unavailable = db
+            .resolve_router(binding, None, "192.0.2.1", 2_000)
+            .unwrap();
         let restored = db
-            .resolve_router(Some("serial-a"), "192.0.2.1", 3_000)
+            .resolve_router(binding, Some("serial-a"), "192.0.2.1", 3_000)
             .unwrap();
 
         assert_eq!(unavailable.id, identified.id);
@@ -3139,7 +3147,7 @@ mod tests {
     #[test]
     fn partial_range_is_proportioned_and_marked_estimated() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3169,7 +3177,7 @@ mod tests {
     #[test]
     fn downsampling_does_not_change_exact_totals_or_coverage() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3220,7 +3228,7 @@ mod tests {
     #[test]
     fn source_row_budget_rejects_instead_of_truncating_exact_totals() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3267,7 +3275,7 @@ mod tests {
     #[test]
     fn cancelled_query_stops_waiting_for_the_database_lock() {
         let db = Arc::new(database());
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3309,7 +3317,6 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let result = worker_db.query_traffic_history_cancellable(
                 &TrafficHistoryRequest {
-                    fallback_target: "192.0.2.1",
                     router_id: None,
                     selector: TrafficInterfaceSelector::Aggregate,
                     from_ms: 0,
@@ -3367,7 +3374,7 @@ mod tests {
     #[test]
     fn duplicate_sample_is_idempotent_but_conflicting_checkpoint_is_rejected() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3418,7 +3425,7 @@ mod tests {
     #[test]
     fn gap_and_checkpoint_commit_atomically_and_retry_idempotently() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3456,7 +3463,7 @@ mod tests {
     #[test]
     fn overlapping_sources_are_rejected_instead_of_double_counted() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3489,7 +3496,7 @@ mod tests {
     #[test]
     fn failed_rollup_keeps_raw_samples() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let interface = db
             .upsert_router_interface(router.id, "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
@@ -3514,59 +3521,13 @@ mod tests {
     }
 
     #[test]
-    fn traffic_router_selection_prefers_configured_target_and_falls_back_to_history() {
-        let db = database();
-        let legacy = db
-            .resolve_router(None, "legacy://unidentified", 2_000)
-            .unwrap();
-        let legacy_aggregate = db
-            .upsert_router_interface(
-                legacy.id,
-                "__aggregate__",
-                "Aggregate",
-                "aggregate",
-                None,
-                2_000,
-            )
-            .unwrap();
-        insert_sample(
-            &db,
-            legacy.id,
-            legacy_aggregate.id,
-            10_000,
-            TrafficQuality::Estimated,
-        );
-
-        let fallback = db.current_router_for_target("192.0.2.1").unwrap().unwrap();
-        assert_eq!(fallback.id, legacy.id);
-
-        let configured = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
-        let selected = db.current_router_for_target("192.0.2.1").unwrap().unwrap();
-        assert_eq!(selected.id, configured.id);
-        let adopted_aggregate = db
-            .traffic_interface_for_query(configured.id, None)
-            .unwrap()
-            .unwrap();
-        let adopted_history = db
-            .query_traffic_v4(&TrafficQuery {
-                router_id: configured.id,
-                interface_id: adopted_aggregate.id,
-                from_ms: 10_000,
-                to_ms: 15_000,
-                max_points: 10,
-            })
-            .unwrap();
-        assert_eq!(adopted_history.totals.estimated_download_bytes, "1000");
-        assert_eq!(adopted_history.coverage.estimated_duration_ms, 5_000);
-    }
-    #[test]
     fn router_sources_and_explicit_history_queries_are_isolated() {
         let db = database();
         let first = db
-            .resolve_router(Some("serial-a"), "192.0.2.1", 100)
+            .create_test_router(Some("serial-a"), "192.0.2.1", 100)
             .unwrap();
         let second = db
-            .resolve_router(Some("serial-b"), "192.0.2.2", 200)
+            .create_test_router(Some("serial-b"), "192.0.2.2", 200)
             .unwrap();
         let first_wan = db
             .upsert_router_interface(first.id, "wan-a", "pppoe-a", "wan", None, 100)
@@ -3602,15 +3563,21 @@ mod tests {
             0,
             TrafficQuality::Exact,
         );
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "INSERT INTO managed_import_completion(id, router_id, no_device, completed_at_ms)
+             VALUES (1, ?1, 0, 100)",
+                [first.id],
+            )
+            .unwrap();
 
         let sources = db
-            .traffic_router_sources_cancellable(
-                "192.0.2.1",
-                TrafficQueryControl::with_deadline(
-                    Arc::new(AtomicBool::new(false)),
-                    Instant::now() + Duration::from_secs(1),
-                ),
-            )
+            .traffic_router_sources_cancellable(TrafficQueryControl::with_deadline(
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1),
+            ))
             .unwrap();
         assert_eq!(
             sources.current_router_id.as_deref(),
@@ -3625,7 +3592,6 @@ mod tests {
         let lookup = db
             .query_traffic_history_cancellable(
                 &TrafficHistoryRequest {
-                    fallback_target: "192.0.2.1",
                     router_id: Some(&second.internal_uuid),
                     selector: TrafficInterfaceSelector::InterfaceKey("wan-b"),
                     from_ms: 0,
@@ -3647,7 +3613,6 @@ mod tests {
         let unknown = db
             .query_traffic_history_cancellable(
                 &TrafficHistoryRequest {
-                    fallback_target: "192.0.2.1",
                     router_id: Some("missing-router"),
                     selector: TrafficInterfaceSelector::Aggregate,
                     from_ms: 0,
@@ -3666,7 +3631,7 @@ mod tests {
     #[test]
     fn traffic_interface_selection_never_conflates_wan_and_aggregate() {
         let db = database();
-        let router = db.resolve_router(None, "192.0.2.1", 1_000).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
         let aggregate = db
             .upsert_router_interface(
                 router.id,

@@ -545,6 +545,7 @@ async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
         broadcast_tx.clone(),
         last_snapshot.clone(),
         traffic_db.clone(),
+        None,
         probe_targets.clone(),
     )
     .await;

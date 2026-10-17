@@ -8,6 +8,19 @@ pub struct LegacyCounts {
     pub traffic_1m: u64,
 }
 
+pub(crate) fn require_rv004_completion(version: i64) -> DatabaseResult<()> {
+    #[cfg(not(test))]
+    if version <= CURRENT_SCHEMA_VERSION {
+        return Err(DatabaseError::Verification(
+            "database upgrades are blocked pending RV004 atomic configuration/secret/MAC importer"
+                .into(),
+        ));
+    }
+    #[cfg(test)]
+    let _ = version;
+    Ok(())
+}
+
 pub fn user_version(conn: &Connection) -> DatabaseResult<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
@@ -31,6 +44,7 @@ pub fn has_user_tables(conn: &Connection) -> DatabaseResult<bool> {
 }
 
 pub fn bootstrap_security_schema(conn: &mut Connection) -> DatabaseResult<()> {
+    require_rv004_completion(user_version(conn)?)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS config (
@@ -48,16 +62,27 @@ pub fn apply_migrations(
     original_version: i64,
     backup: Option<&BackupArtifact>,
 ) -> DatabaseResult<()> {
+    require_rv004_completion(original_version)?;
+    apply_migrations_with_import(conn, original_version, backup, |_| Ok(()))
+}
+
+pub(crate) fn apply_migrations_with_import(
+    conn: &mut Connection,
+    original_version: i64,
+    backup: Option<&BackupArtifact>,
+    import: impl FnOnce(&rusqlite::Transaction<'_>) -> DatabaseResult<()>,
+) -> DatabaseResult<()> {
     if original_version > CURRENT_SCHEMA_VERSION {
         return Err(DatabaseError::UnsupportedVersion {
             found: original_version,
             supported: CURRENT_SCHEMA_VERSION,
         });
     }
+    require_rv004_completion(original_version)?;
     if original_version == CURRENT_SCHEMA_VERSION {
         return Ok(());
     }
-
+    let mut import = Some(import);
     let before = legacy_counts(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = (|| -> DatabaseResult<()> {
@@ -143,6 +168,18 @@ pub fn apply_migrations(
                 before,
             )?;
         }
+        if original_version < 8 {
+            migrate_v8_managed_registry(&tx)?;
+            import.take().expect("import callback consumed once")(&tx)?;
+            record_migration(
+                &tx,
+                8,
+                "managed_router_registry",
+                original_version,
+                backup,
+                before,
+            )?;
+        }
 
         let after = legacy_counts(&tx)?;
         if before != after {
@@ -173,6 +210,28 @@ pub fn apply_migrations(
             Err(error)
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn create_pre_registry_fixture(conn: &Connection, version: i64) -> DatabaseResult<()> {
+    assert!((3..=7).contains(&version));
+    migrate_v1_core(conn)?;
+    migrate_v2_legacy_composite_keys(conn)?;
+    migrate_v3_security(conn)?;
+    if version >= 4 {
+        migrate_v4_exact_traffic(conn, LegacyCounts::default())?;
+    }
+    if version >= 5 {
+        migrate_v5_rollup_cutoff_index(conn)?;
+    }
+    if version >= 6 {
+        migrate_v6_retention_cutoff_indexes(conn)?;
+    }
+    if version >= 7 {
+        migrate_v7_oidc_sessions(conn)?;
+    }
+    conn.pragma_update(None, "user_version", version)?;
+    Ok(())
 }
 
 fn migrate_v1_core(conn: &Connection) -> DatabaseResult<()> {
@@ -349,6 +408,65 @@ fn migrate_v7_oidc_sessions(conn: &Connection) -> DatabaseResult<()> {
          CREATE INDEX IF NOT EXISTS idx_auth_sessions_oidc_identity
              ON auth_sessions(identity_issuer, identity_subject)
              WHERE auth_method = 'oidc';",
+    )?;
+    Ok(())
+}
+
+fn migrate_v8_managed_registry(conn: &Connection) -> DatabaseResult<()> {
+    conn.execute_batch(
+        "ALTER TABLE routers ADD COLUMN management_state TEXT NOT NULL DEFAULT 'history_only'
+             CHECK (management_state IN ('history_only', 'managed', 'deleted'));
+         ALTER TABLE routers ADD COLUMN deleted_at_ms INTEGER;
+         ALTER TABLE routers ADD COLUMN runtime_generation INTEGER NOT NULL DEFAULT 0
+             CHECK (runtime_generation >= 0);
+         ALTER TABLE routers ADD COLUMN display_name TEXT;
+         DROP INDEX IF EXISTS idx_routers_hardware_identity;
+         CREATE UNIQUE INDEX idx_routers_managed_hardware_identity
+             ON routers(hardware_identity)
+             WHERE management_state = 'managed' AND hardware_identity IS NOT NULL;
+         CREATE TRIGGER routers_lifecycle_consistency_insert
+             BEFORE INSERT ON routers
+             WHEN (NEW.management_state = 'deleted' AND NEW.deleted_at_ms IS NULL)
+               OR (NEW.management_state <> 'deleted' AND NEW.deleted_at_ms IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT, 'router management_state/deleted_at_ms mismatch'); END;
+         CREATE TRIGGER routers_lifecycle_consistency_update
+             BEFORE UPDATE OF management_state, deleted_at_ms ON routers
+             WHEN (NEW.management_state = 'deleted' AND NEW.deleted_at_ms IS NULL)
+               OR (NEW.management_state <> 'deleted' AND NEW.deleted_at_ms IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT, 'router management_state/deleted_at_ms mismatch'); END;
+         CREATE TRIGGER routers_tombstone_permanent
+             BEFORE UPDATE OF management_state ON routers
+             WHEN OLD.management_state = 'deleted' AND NEW.management_state <> 'deleted'
+             BEGIN SELECT RAISE(ABORT, 'deleted router tombstone is permanent'); END;
+         CREATE TRIGGER routers_generation_monotonic
+             BEFORE UPDATE OF runtime_generation ON routers
+             WHEN NEW.runtime_generation < OLD.runtime_generation
+             BEGIN SELECT RAISE(ABORT, 'runtime_generation cannot decrease'); END;
+         CREATE TABLE managed_device_config (
+             router_id INTEGER PRIMARY KEY,
+            router_type TEXT NOT NULL CHECK (router_type = 'routeros'),
+            host TEXT NOT NULL CHECK (length(trim(host)) <= 253),
+            port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+            scheme TEXT NOT NULL CHECK (scheme IN ('http', 'https')),
+            username TEXT NOT NULL CHECK (length(username) <= 256),
+            accept_invalid_certs INTEGER NOT NULL CHECK (accept_invalid_certs IN (0, 1)),
+             poll_interval_secs INTEGER NOT NULL CHECK (poll_interval_secs > 0),
+             onboarding_state TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (onboarding_state IN ('pending', 'complete')),
+             revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+             CHECK ((onboarding_state = 'pending') OR
+                    (length(trim(host)) > 0 AND length(username) > 0)),
+             FOREIGN KEY(router_id) REFERENCES routers(id) ON DELETE CASCADE
+         );
+         CREATE TABLE managed_import_completion (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             router_id INTEGER UNIQUE,
+             no_device INTEGER NOT NULL CHECK (no_device IN (0, 1)),
+             completed_at_ms INTEGER NOT NULL,
+             CHECK ((no_device = 1 AND router_id IS NULL) OR
+                    (no_device = 0 AND router_id IS NOT NULL)),
+             FOREIGN KEY(router_id) REFERENCES routers(id)
+         );",
     )?;
     Ok(())
 }
@@ -831,9 +949,10 @@ mod tests {
         )
         .unwrap();
 
+        migrate_v4_exact_traffic(&conn, LegacyCounts::default()).unwrap();
         apply_migrations(&mut conn, 6, None).unwrap();
 
-        assert_eq!(user_version(&conn).unwrap(), 7);
+        assert_eq!(user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         let sessions = conn
             .prepare(
                 "SELECT id, auth_method, display_name, provider_name, identity_issuer,
@@ -966,6 +1085,348 @@ mod tests {
                 "SELECT COUNT(*) FROM database_migrations WHERE version = 7",
                 [],
                 |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn v8_managed_router_invariants_and_partial_hardware_uniqueness() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrate_v4_exact_traffic(&conn, LegacyCounts::default()).unwrap();
+        migrate_v8_managed_registry(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO routers(internal_uuid, hardware_identity, fallback_target,
+                identity_source, first_seen_at_ms, last_seen_at_ms)
+             VALUES ('history', 'same-mac', 'old-target', 'hardware', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO routers(internal_uuid, hardware_identity, fallback_target,
+                identity_source, first_seen_at_ms, last_seen_at_ms)
+             VALUES ('managed-a', 'same-mac', 'target-a', 'hardware', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE routers SET management_state='managed' WHERE internal_uuid='managed-a'",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE routers SET management_state='managed' WHERE internal_uuid='history'",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "UPDATE routers SET management_state='deleted', deleted_at_ms=10
+             WHERE internal_uuid='managed-a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE routers SET management_state='managed', deleted_at_ms=NULL WHERE internal_uuid='history'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO routers(internal_uuid, hardware_identity, fallback_target,
+                identity_source, first_seen_at_ms, last_seen_at_ms)
+             VALUES ('managed-b', 'other-mac', 'target-b', 'hardware', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE routers SET runtime_generation=4 WHERE internal_uuid='managed-b'",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE routers SET runtime_generation=3 WHERE internal_uuid='managed-b'",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "UPDATE routers SET management_state='deleted' WHERE internal_uuid='managed-b'",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "UPDATE routers SET management_state='deleted', deleted_at_ms=10 WHERE internal_uuid='managed-b'",
+            [],
+        ).unwrap();
+        assert!(conn.execute(
+            "UPDATE routers SET management_state='managed', deleted_at_ms=NULL WHERE internal_uuid='managed-b'",
+            [],
+        ).is_err());
+        assert!(conn
+            .execute(
+                "UPDATE routers SET runtime_generation=-1 WHERE internal_uuid='managed-b'",
+                [],
+            )
+            .is_err());
+        assert_eq!(
+            conn.query_row(
+                "SELECT runtime_generation FROM routers WHERE internal_uuid='managed-b'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn v8_migration_failure_rolls_back_schema_version_and_record() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE routers(id INTEGER PRIMARY KEY, internal_uuid TEXT NOT NULL UNIQUE,
+             hardware_identity TEXT, fallback_target TEXT NOT NULL, identity_source TEXT NOT NULL,
+             first_seen_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL);
+             PRAGMA user_version=7;",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE INDEX idx_routers_managed_hardware_identity ON routers(fallback_target);",
+        )
+        .unwrap();
+        // The index name collision fails after lifecycle columns are added.
+        let tx = conn.transaction().unwrap();
+        let result = migrate_v8_managed_registry(&tx);
+        assert!(result.is_err());
+        tx.rollback().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 7);
+        assert!(!conn
+            .prepare("SELECT 1 FROM pragma_table_info('routers') WHERE name='management_state'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name='managed_device_config'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn v8_config_and_import_constraints_are_enforced() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        migrate_v4_exact_traffic(&conn, LegacyCounts::default()).unwrap();
+        migrate_v8_managed_registry(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO routers(internal_uuid, hardware_identity, fallback_target,
+             identity_source, first_seen_at_ms, last_seen_at_ms)
+             VALUES ('one', NULL, 'target', 'fallback', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO managed_device_config(router_id, router_type, host, port, scheme,
+             username, accept_invalid_certs, poll_interval_secs)
+             SELECT id, 'routeros', 'host', 0, 'https', 'user', 0, 30 FROM routers",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "INSERT INTO managed_device_config(router_id, router_type, host, port, scheme,
+             username, accept_invalid_certs, poll_interval_secs)
+             SELECT id, 'routeros', 'host', 443, 'https', 'user', 0, 30 FROM routers",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO managed_import_completion(id, router_id, no_device, completed_at_ms)
+             VALUES (1, NULL, 0, 10)",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO managed_import_completion(id, router_id, no_device, completed_at_ms)
+             VALUES (1, 999, 0, 10)",
+                [],
+            )
+            .is_err());
+    }
+    #[test]
+    fn v7_registry_upgrade_preserves_traffic_ids_ownership_and_totals() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        migrate_v4_exact_traffic(&conn, LegacyCounts::default()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO routers(id, internal_uuid, hardware_identity, fallback_target,
+             identity_source, first_seen_at_ms, last_seen_at_ms)
+             VALUES(42, 'opaque-router-uuid', NULL, 'fallback-opaque', 'fallback', 10, 20);
+             INSERT INTO router_interfaces(id, router_id, interface_key, name, kind,
+             hardware_id, first_seen_at_ms, last_seen_at_ms)
+             VALUES(77, 42, 'wan:opaque', 'opaque-wan', 'wan', NULL, 11, 19);
+             INSERT INTO traffic_samples(id, router_id, interface_id, started_at_ms, ended_at_ms,
+             duration_ms, download_bytes, upload_bytes, download_bps, upload_bps, quality, source,
+             created_at_ms)
+             VALUES(101, 42, 77, 100, 200, 100, 1234, 567, 987.5, 453.6, 'exact', 'fixture', 201);
+             INSERT INTO traffic_rollups(id, router_id, interface_id, bucket_start_ms, bucket_end_ms,
+             bucket_size_ms, exact_download_bytes, exact_upload_bytes, estimated_download_bytes,
+             estimated_upload_bytes, exact_duration_ms, estimated_duration_ms, sample_count,
+             download_avg_bps, upload_avg_bps, source, created_at_ms)
+             VALUES(202, 42, 77, 0, 1000, 1000, 1234, 567, 8, 9, 100, 2, 1, 10.5, 20.5, 'fixture-rollup', 201);
+             INSERT INTO traffic_gaps(id, router_id, interface_id, started_at_ms, ended_at_ms,
+             reason, details, created_at_ms)
+             VALUES(303, 42, 77, 200, 300, 'fixture-gap', 'opaque', 301);
+             INSERT INTO counter_checkpoints(router_id, interface_id, rx_counter, tx_counter,
+             observed_at_ms, reboot_marker)
+             VALUES(42, 77, '18446744073709551610', '9007199254740993', 400, 'boot-opaque');
+             PRAGMA user_version=7;",
+        ).unwrap();
+        let snapshot = |c: &Connection| {
+            c.query_row(
+            "SELECT (SELECT id FROM routers WHERE id=42),
+                    (SELECT internal_uuid FROM routers WHERE id=42),
+                    (SELECT id FROM router_interfaces WHERE id=77),
+                    (SELECT id FROM traffic_samples WHERE id=101),
+                    (SELECT download_bytes FROM traffic_samples WHERE id=101),
+                    (SELECT id FROM traffic_rollups WHERE id=202),
+                    (SELECT exact_download_bytes + exact_upload_bytes FROM traffic_rollups WHERE id=202),
+                    (SELECT id FROM traffic_gaps WHERE id=303),
+                    (SELECT details FROM traffic_gaps WHERE id=303),
+                    (SELECT rx_counter FROM counter_checkpoints WHERE router_id=42 AND interface_id=77)",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, String>(8)?, r.get::<_, String>(9)?))
+        ).unwrap()
+        };
+        let before = snapshot(&conn);
+        apply_migrations(&mut conn, 7, None).unwrap();
+        assert_eq!(snapshot(&conn), before);
+        for table in ["traffic_samples", "traffic_rollups", "traffic_gaps"] {
+            let sql =
+                format!("SELECT COUNT(*) FROM {table} WHERE router_id=42 AND interface_id=77");
+            assert_eq!(conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn v8_migration_record_failure_rolls_back_all_schema_and_version_changes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        migrate_v4_exact_traffic(&conn, LegacyCounts::default()).unwrap();
+        migrate_v5_rollup_cutoff_index(&conn).unwrap();
+        migrate_v6_retention_cutoff_indexes(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE database_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+             source_version INTEGER NOT NULL, applied_at INTEGER NOT NULL DEFAULT 0, backup_path TEXT,
+             backup_sha256 TEXT, legacy_points_count INTEGER NOT NULL, legacy_rollups_count INTEGER NOT NULL);
+             CREATE TRIGGER fail_v8_record BEFORE INSERT ON database_migrations WHEN NEW.version=8
+             BEGIN SELECT RAISE(ABORT, 'forced v8 record failure'); END;
+             PRAGMA user_version=7;",
+        ).unwrap();
+        let failed = apply_migrations(&mut conn, 7, None);
+        assert!(failed
+            .unwrap_err()
+            .to_string()
+            .contains("forced v8 record failure"));
+        assert_eq!(user_version(&conn).unwrap(), 7);
+        assert!(!conn
+            .prepare("SELECT 1 FROM pragma_table_info('routers') WHERE name='management_state'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('managed_device_config','managed_import_completion')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM database_migrations WHERE version=8",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn ownership_import_failure_rolls_back_v7_upgrade_and_binding() {
+        use super::super::managed_registry::{import_once, LegacyImportInput};
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        migrate_v4_exact_traffic(&conn, LegacyCounts::default()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO routers(id, internal_uuid, fallback_target, identity_source,
+             first_seen_at_ms, last_seen_at_ms) VALUES(42, 'opaque-id', 'router.local',
+             'fallback', 1, 2); PRAGMA user_version=7;",
+        )
+        .unwrap();
+        let input = LegacyImportInput {
+            connection_configured: true,
+            has_legacy_intent: true,
+            has_mac_overrides: true,
+            router_type: "routeros".into(),
+            host: "router.local".into(),
+            port: 443,
+            scheme: "https".into(),
+            username: "admin".into(),
+            accept_invalid_certs: false,
+            poll_interval_secs: 5,
+            hardware_identity: None,
+            observed_at_ms: 10,
+        };
+        let result = apply_migrations_with_import(&mut conn, 7, None, |tx| {
+            import_once::<()>(tx, &input, |tx, owner, intent, overrides| {
+                assert_eq!(owner, Some(42));
+                assert!(intent && overrides);
+                assert_eq!(
+                    tx.query_row("SELECT COUNT(*) FROM managed_device_config", [], |r| r
+                        .get::<_, i64>(0))?,
+                    1
+                );
+                Err(DatabaseError::Verification(
+                    "ownership import failed".into(),
+                ))
+            })?;
+            Ok(())
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("ownership import failed"));
+        assert_eq!(user_version(&conn).unwrap(), 7);
+        assert_eq!(
+            conn.query_row("SELECT internal_uuid FROM routers WHERE id=42", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "opaque-id"
+        );
+        assert!(!conn
+            .prepare("SELECT 1 FROM pragma_table_info('routers') WHERE name='management_state'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name IN
+            ('managed_device_config', 'managed_import_completion', 'database_migrations')",
+                [],
+                |r| r.get::<_, i64>(0)
             )
             .unwrap(),
             0

@@ -9,6 +9,9 @@ use crate::secrets::EncryptedSecret;
 
 mod key_management;
 mod maintenance;
+// Foundation is intentionally uncalled until RV004 activates its atomic importer.
+#[allow(dead_code)]
+pub(crate) mod managed_registry;
 mod schema;
 mod traffic_v4;
 mod types;
@@ -20,6 +23,7 @@ pub use key_management::{
 pub use maintenance::{
     backup_database, check_database, export_legacy, migrate_database, restore_database,
 };
+pub(crate) use traffic_v4::ManagedRouterBinding;
 #[allow(unused_imports)]
 pub use traffic_v4::{
     CounterCheckpoint, CounterCheckpointInput, RouterInterfaceRecord, RouterRecord, TrafficBucket,

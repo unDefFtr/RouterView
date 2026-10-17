@@ -475,6 +475,17 @@ restored instance passes readiness and traffic sampling checks.
 
 ## Upgrade and migration
 
+**RV-003 development gate:** schema v8 and the managed-registry persistence
+interfaces are not a deployable upgrade. This development build refuses daemon
+bootstrap and offline `db migrate` before schema/configuration writes, including
+when a v8 database is supplied. RV-004 must integrate effective singleton config,
+device-bound credential reencryption, MAC ownership, singleton-key removal and
+the completion record into the schema migration's single transaction before
+removing this gate. Do not manually advance `user_version`, insert a completion
+record, or start singleton writers against these tables. Continue operating the
+previous matching release and database until the coordinated cutover is ready.
+The v8 test fixtures do not indicate multi-device runtime support.
+
 1. Read the release notes, record the current output of
    `docker compose config --images`, and back up the master key separately.
 2. Update the checkout to the target Git release so its `compose.yaml` matches

@@ -170,6 +170,7 @@ mod tests {
             broadcast_tx.clone(),
             last_snapshot.clone(),
             traffic_db.clone(),
+            None,
             probe_targets.clone(),
         )
         .await;

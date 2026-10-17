@@ -140,7 +140,6 @@ pub struct TrafficResponse {
 pub async fn list_traffic_routers(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TrafficRouterSourcesResponse>, AppError> {
-    let fallback_target = { state.config.read().await.router_host.clone() };
     let permit = state
         .traffic_query_limit
         .clone()
@@ -156,10 +155,10 @@ pub async fn list_traffic_routers(
     let shutdown_rx = state.shutdown_tx.subscribe();
     let query_task = spawn_blocking_with_permit(permit, move || {
         traffic_db
-            .traffic_router_sources_cancellable(
-                &fallback_target,
-                TrafficQueryControl::with_deadline(query_cancellation, query_deadline_at),
-            )
+            .traffic_router_sources_cancellable(TrafficQueryControl::with_deadline(
+                query_cancellation,
+                query_deadline_at,
+            ))
             .map(build_traffic_router_sources_response)
             .map_err(map_database_error)
     });
@@ -234,7 +233,6 @@ pub async fn query_traffic(
         ));
     }
 
-    let fallback_target = { state.config.read().await.router_host.clone() };
     let permit = state
         .traffic_query_limit
         .clone()
@@ -265,7 +263,6 @@ pub async fn query_traffic(
             match traffic_db
                 .query_traffic_history_cancellable(
                     &TrafficHistoryRequest {
-                        fallback_target: &fallback_target,
                         router_id: router_id.as_deref(),
                         selector,
                         from_ms: start,

@@ -109,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         broadcast_tx.clone(),
         snapshot_cache.clone(),
         traffic_db.clone(),
+        None, // RV-004/005 must complete import and acquire a generation before worker admission.
         probe_targets_arc.clone(),
     )
     .await;

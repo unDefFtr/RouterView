@@ -537,6 +537,7 @@ fn migrate_connection(
         });
     }
     check_connection(path, conn)?;
+    schema::require_rv004_completion(from_version)?;
     if from_version == CURRENT_SCHEMA_VERSION {
         return Ok(MigrationReport {
             path: path.to_path_buf(),
@@ -1230,8 +1231,8 @@ mod tests {
     fn migrates_v4_rollup_index_with_a_verified_backup() {
         let directory = TestDirectory::new("v4-rollup-index-migration");
         let database = directory.join("v4.db");
-        create_current_database(&database, &directory.0);
         let conn = Connection::open(&database).unwrap();
+        schema::create_pre_registry_fixture(&conn, 4).unwrap();
         conn.execute_batch(
             "INSERT INTO routers(
                  id, internal_uuid, fallback_target, first_seen_at_ms, last_seen_at_ms
@@ -1245,13 +1246,7 @@ mod tests {
                  quality, source, created_at_ms
              ) VALUES
                  (1, 1, 0, 5000, 5000, 100, 50, 160, 80, 'exact', 'fixture', 5000),
-                 (1, 1, 5000, 10000, 5000, 200, 100, 320, 160, 'exact', 'fixture', 10000);
-             DROP INDEX idx_traffic_samples_rollup_cutoff;
-             DROP INDEX idx_traffic_samples_retention;
-             DROP INDEX idx_traffic_rollups_retention;
-             DROP INDEX idx_traffic_gaps_retention;
-             DELETE FROM database_migrations WHERE version >= 5;
-             PRAGMA user_version = 4;",
+                 (1, 1, 5000, 10000, 5000, 200, 100, 320, 160, 'exact', 'fixture', 10000);",
         )
         .unwrap();
         drop(conn);
@@ -1295,8 +1290,8 @@ mod tests {
     fn migrates_v5_retention_indexes_with_a_verified_backup() {
         let directory = TestDirectory::new("v5-retention-index-migration");
         let database = directory.join("v5.db");
-        create_current_database(&database, &directory.0);
         let conn = Connection::open(&database).unwrap();
+        schema::create_pre_registry_fixture(&conn, 5).unwrap();
         conn.execute_batch(
             "INSERT INTO routers(
                  id, internal_uuid, fallback_target, first_seen_at_ms, last_seen_at_ms
@@ -1320,12 +1315,7 @@ mod tests {
                  router_id, interface_id, started_at_ms, ended_at_ms,
                  reason, details, created_at_ms
              ) VALUES
-                 (1, 1, 5000, 10000, 'fixture-gap', 'preserve-me', 10000);
-             DROP INDEX idx_traffic_samples_retention;
-             DROP INDEX idx_traffic_rollups_retention;
-             DROP INDEX idx_traffic_gaps_retention;
-             DELETE FROM database_migrations WHERE version = 6;
-             PRAGMA user_version = 5;",
+                 (1, 1, 5000, 10000, 'fixture-gap', 'preserve-me', 10000);",
         )
         .unwrap();
         drop(conn);
@@ -1556,19 +1546,11 @@ mod tests {
     fn migrates_current_security_schema_without_losing_admin_data() {
         let directory = TestDirectory::new("v3-security-migration");
         let database = directory.join("v3.db");
-        create_current_database(&database, &directory.0);
         let conn = Connection::open(&database).unwrap();
+        schema::create_pre_registry_fixture(&conn, 3).unwrap();
         conn.execute_batch(
-            "DELETE FROM database_migrations WHERE version >= 4;
-             DROP TABLE traffic_gaps;
-             DROP TABLE counter_checkpoints;
-             DROP TABLE traffic_rollups;
-             DROP TABLE traffic_samples;
-             DROP TABLE router_interfaces;
-             DROP TABLE routers;
-             INSERT INTO admins(id, username, password_hash)
-                 VALUES (1, 'existing-admin', 'argon2-fixture');
-             PRAGMA user_version=3;",
+            "INSERT INTO admins(id, username, password_hash)
+                 VALUES (1, 'existing-admin', 'argon2-fixture');",
         )
         .unwrap();
         drop(conn);

@@ -17,8 +17,8 @@ use crate::backends::{
 };
 use crate::config_store::MergedConfig;
 use crate::db::{
-    CounterCheckpointInput, DatabaseError, TrafficDb, TrafficGapInput, TrafficQuality,
-    TrafficQuery, TrafficSampleInput,
+    CounterCheckpointInput, DatabaseError, ManagedRouterBinding, TrafficDb, TrafficGapInput,
+    TrafficQuality, TrafficQuery, TrafficSampleInput,
 };
 use crate::error::AppError;
 use crate::ws::protocol::*;
@@ -169,6 +169,7 @@ pub struct PollEngine {
     last_successful_sample_at: Option<Instant>,
     /// Router identity that owns the in-memory dashboard and counter state.
     active_router_id: Option<i64>,
+    bound_identity: Option<ManagedRouterBinding>,
     /// Per-interface durable counter baselines. Entries advance only after the
     /// corresponding sample/gap and checkpoint transaction succeeds.
     exact_counter_baselines: HashMap<i64, CounterBaseline>,
@@ -211,6 +212,7 @@ impl PollEngine {
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
         traffic_db: Arc<TrafficDb>,
+        bound_identity: Option<ManagedRouterBinding>,
         probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
     ) -> Self {
         let (conn_params, latency_good_ms, latency_poor_ms) = {
@@ -258,6 +260,7 @@ impl PollEngine {
             prev_uptime_seconds: None,
             last_successful_sample_at: None,
             active_router_id: None,
+            bound_identity,
             exact_counter_baselines: HashMap::new(),
             prev_snapshot: None,
             first_poll: true,
@@ -388,6 +391,10 @@ impl PollEngine {
     /// Attempt to rebuild the router client from current config.
     /// Returns true if a new client was created.
     async fn try_reconnect(&mut self) -> bool {
+        if self.bound_identity.is_none() {
+            self.client = None;
+            return false;
+        }
         let current_params = {
             let cfg = self.config.read().await;
             (
@@ -759,7 +766,11 @@ impl PollEngine {
         let mut storage_errors = Vec::new();
         let mut monthly_usage_gb = 0.0;
         let fallback_target = self.last_conn_params.1.clone();
+        let binding = self.bound_identity.ok_or_else(|| {
+            AppError::InvalidData("poller has no pre-bound managed identity".into())
+        })?;
         match self.traffic_db.resolve_router(
+            binding,
             data.system.hardware_identity.as_deref(),
             &fallback_target,
             sampled_at_ms,
@@ -1849,7 +1860,7 @@ mod tests {
     fn exact_traffic_fixture() -> (TrafficDb, i64, i64) {
         let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
         let router = db
-            .resolve_router(Some("serial-1"), "192.0.2.1", 1_000)
+            .create_test_router(Some("serial-1"), "192.0.2.1", 1_000)
             .unwrap();
         let interface = db
             .upsert_router_interface(
@@ -2287,7 +2298,7 @@ mod tests {
     fn aggregate_gaps_when_one_member_reset_is_masked_by_another_member() {
         let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
         let router = db
-            .resolve_router(Some("serial-1"), "192.0.2.1", 1_000)
+            .create_test_router(Some("serial-1"), "192.0.2.1", 1_000)
             .unwrap();
         let started = Instant::now();
         let mut baselines = HashMap::new();
