@@ -727,7 +727,7 @@ address, row count and device lifecycle.
 | Import failure and migration rollback | Failing ownership callback and migration-record fixtures roll back binding/config/completion/schema/version | RV-004 wrong-key/corrupt-secret/MAC collision failures |
 | History-only/tombstone admission, duplicate live hardware, target reuse and hardware replacement | Explicit ID/generation resolver rejects archived/stale/unknown/conflicting rows; re-add allocates a new ID; archived history remains explicitly readable | RV-006 delete/fence/drain orchestration and live cleanup |
 | Startup generations | Durable managed-only increment and overflow rejection | RV-005 worker allocation; RV-006 generation checks at every side-effect boundary |
-| Delete during connect/fetch/checkpoint/backoff; no post-fence writes/cache resurrection; B unaffected | Not enabled or claimed | RV-006, after RV-004 scoped secret/override cleanup and RV-005 workers |
+| Delete during connect/fetch/checkpoint/backoff; no post-fence writes/cache resurrection; B unaffected | RV-006 owns the internal tombstones, fence and drain boundaries and covers the races with deterministic barrier/job-hook tests; no public delete route is exposed | RV-007/RV-008 expose `DELETE /api/managed-devices/{device_id}`; RV-009 owns device-scoped subscription eviction |
 | B never inherits A credentials/defaults | Registration foundation does not copy another row's config/history | RV-004 scoped credentials; RV-007 registration integration |
 
 The old polling identity resolver and automatic legacy-history adoption are
@@ -803,25 +803,25 @@ owner (180 seconds) and reports failure as service health, not as a device
 failure. Workers no longer schedule probes, maintenance or per-poll counters.
 
 `DeviceRuntimeSpec` carries the public device ID, pre-bound integer identity,
-durable `runtime_generation`, connection tuple and poll interval. Connection or
-generation changes enqueue an in-place Adapter replacement that preserves
-durable counter baselines; interval-only changes enqueue a timer update. The
+durable `runtime_generation`, connection tuple and poll interval. The
 coordinator holds only a per-device lifecycle gate for those commands and does
-not acquire it across DB or network work. It rejects an in-memory command whose
-durable generation is older than the installed runtime; this is command
-ordering, not the full RV-006 fence. `CoordinatorControl` exposes
-idempotent `upsert_device`, `remove_device` with cancellation/drain, aggregate
-readiness, process shutdown and unexpected-exit reporting for RV-006 wiring.
+not acquire it across DB or network work. As delivered, RV-005 enqueued an
+in-place Adapter replacement for connection or generation changes; RV-006
+removed that command, so a replaced connection now drains the runtime and starts
+a new worker (see the RV-006 section). RV-005 rejected an in-memory command whose
+durable generation was older than the installed runtime; that was command
+ordering, not the full RV-006 fence. `CoordinatorControl` exposes idempotent
+`upsert_device`, aggregate readiness, process shutdown and unexpected-exit
+reporting.
 
 This remains a single-device activation. Bootstrap admits only the durable
 singleton owner; there is no managed-device CRUD, deletion endpoint, scoped WS
 subscription, scoped history selection or frontend selection. `update_config`
 reconciles that one worker after the committed config/revision/secret
-transaction. Per-device snapshot diff caches and buffers are isolated, while the
-legacy global snapshot cache and unscoped broadcast remain the only publication
-surface until RV-008/RV-009. RV-006 still owns durable generation checks at every
-side-effect boundary, blocking-job drain, tombstone deletion, stale result/cache
-fencing and crash reconciliation.
+transaction. Per-device snapshot diff caches and buffers are isolated. At RV-005
+acceptance the legacy global snapshot cache and unscoped broadcast were the only
+publication surface; RV-006 replaced that cache with per-device entries and left
+the unscoped broadcast until RV-009.
 
 | B1 acceptance | RV-005 coverage | Remaining gate |
 | --- | --- | --- |
@@ -839,6 +839,103 @@ RV-005 verification used the pinned Nix development shell (`rustc` 1.91.1):
 --locked` (265 passed) and `cargo clippy --workspace --all-targets
 --all-features --locked -- -D warnings`. No live RouterOS, browser, container or
 multi-installation deployment was exercised.
+
+## RV-006 implementation status
+
+RV-006 makes the managed-device lifecycle boundary durable and race-safe without
+adding a schema migration, a public route or frontend work.
+
+**Durable fence.** `resolve_router`, `upsert_router_interface`,
+`initialize_checkpoint_if_absent`, `commit_sample_and_checkpoint` and
+`commit_gap_and_checkpoint` take a `ManagedRouterBinding` and validate
+`(router_id, runtime_generation)` against a live managed row inside their own
+Immediate transaction. A stale, demoted or tombstoned binding fails closed with
+`DatabaseError::FenceRejected`, and no row is written.
+`TrafficDb::managed_binding_is_current` exposes the same predicate for the
+publication recheck. `counter_checkpoint` and history reads stay unfenced so
+retention and archived queries keep working.
+
+**Tombstone.** `TrafficDb::tombstone_managed_device` retires one row and removes
+`managed_device_config`, the scoped `encrypted_secrets` slot,
+`device_overrides` and `counter_checkpoints` in one transaction. Samples,
+rollups, gaps, interfaces and the tombstone row stay readable by the old
+identity. The outcome distinguishes `Tombstoned`, `AlreadyDeleted`, `NotManaged`
+and `NotFound`; `i64::MAX` fails before any update or cleanup.
+`save_managed_device_config` rejects the same overflow before writing
+configuration, credential or revision rows. v8 triggers remain the permanent
+tombstone and monotonic-generation enforcement.
+
+**Apply gate and drain.** `poller::lifecycle::DeviceLifecycle` holds the short
+result-application/publication gate; `BlockingJobTracker` counts in-flight
+blocking observation jobs. A worker acquires the gate before enqueueing a
+`spawn_blocking` observation job, releases it while the job runs, and reacquires
+it to recheck `managed_binding_is_current` before applying traffic history,
+overrides, the cache entry, diffs, broadcasts and readiness. Reader-socket
+writes and network awaits never happen under the gate. `RuntimeEntry::drain`
+stops the worker, joins it, and waits for every tracked blocking job under a
+single `CoordinatorOptions::drain_timeout` deadline.
+
+**Commands.** `CoordinatorControl` serializes per-device lifecycle commands
+through a command queue and exposes `begin_device_command`, `lock_device_apply`
+and `delete_device`. `reconcile` requires the installed spec's durable binding to
+be current before starting, replacing or updating a runtime, never constructs an
+Adapter while shutting down, and turns a drain failure into a stopped readiness
+value without starting a replacement. `delete_device` commits the tombstone, then
+signals stop, drains, and only then clears the device's cache entry, removes its
+readiness and drops the slot; a drain failure keeps the slot so a repeated
+deletion retries.
+
+**Cache.** `poller::snapshot_cache::SnapshotCache` keeps one entry per device and
+replaces only that device's entry for a newer generation. `read()` returns the
+highest-sequence publication so the legacy single WebSocket stream keeps its most
+recent dashboard. Deletion clears only its own device.
+
+### Behavior changes against RV-005
+
+- A connection or generation change drains and restarts the worker instead of
+  replacing the Adapter in place. In-process counter baselines do not survive the
+  restart, so the reconnect window is recorded as a `poller_discontinuity` gap
+  instead of claimed as exact traffic. Durable checkpoints, exact history and B's
+  runtime are unaffected.
+- An interval-only change keeps the same worker and still requires the durable
+  binding to be current.
+- `update_config` holds the device command queue and apply gate for its commit
+  and cache publication. A committed configuration whose reconciliation fails is
+  reported as an internal error and is not rolled back, so the next read shows
+  the committed revision.
+
+### Not enabled
+
+`CoordinatorControl::delete_device` remains internal: there is no
+`DELETE /api/managed-devices/{device_id}` route and no managed CRUD UI. The
+singleton runtime still admits only the import owner, so a re-registered device
+with the same hardware can be stored but is not activated until multi-device
+activation. Device-scoped WebSocket subscriptions and queued-envelope filtering
+remain RV-009.
+
+| RV-006 acceptance | Coverage |
+| --- | --- |
+| Every observation write is fenced by the durable generation | Database tests advance the generation and tombstone the row, then require `FenceRejected` and unchanged row counts from all five writers; ownership checks stay independent |
+| Tombstone cleans live state and keeps history | One transaction removes config, scoped secret, two MAC overrides and checkpoints while samples, rollups, gaps and interfaces stay readable; repeat is `AlreadyDeleted`, `history_only` is `NotManaged`, overflow fails closed, and re-registration allocates a new empty identity |
+| Delete during connect | Gated connect test deletes while the connector is parked, then asserts no live Adapter, no samples for the tombstoned identity and an advanced generation |
+| Delete during fetch | Gated fetch test asserts the resolved fetch writes no observation, no cache entry and no readiness |
+| Delete before the sample transaction | `before_sample_write` hook parks the blocking job; tombstoning then release yields `FenceRejected`, no new sample, no cache, readiness or broadcast change |
+| Delete during the sample commit | `before_sample_commit` hook proves the tombstone waits on the database mutex, the in-flight sample may remain, and no later observation commits |
+| Delete before publication | `before_publish` hook proves the worker exits fenced with no cache entry, no readiness and no dashboard broadcast, and that a later `delete_device` reports `AlreadyDeleted` |
+| Undrainable job | A permanently blocked job produces `DrainFailed` with a committed tombstone, stopped readiness and a retained slot; releasing the job and repeating the deletion succeeds |
+| Crash after tombstone | A tombstoned singleton yields no runtime binding, a stale-spec `upsert_device` fails before any Adapter construction, and a coordinator with no specs starts no worker |
+| Update/delete interleaving | Holding the command queue delays deletion deterministically; a later `upsert_device` of the deleted spec fails with the generation error and constructs nothing |
+| A unaffected by B's deletion and vice versa | Deleting A while B keeps polling leaves B ready with exact samples and no gaps, and keeps A's tombstone generation |
+| Adapter uniqueness | A blocked replacement connect observes zero live Adapters before the new one is created, and the connector asserts it never coexists with a drained instance |
+| Interval-only update | Existing test keeps the Adapter, connect count and zero gaps, and adds an unchanged durable generation plus a rejected stale-generation write |
+
+RV-006 verification used the pinned Nix toolchain (`rustc`/`clippy`/`rustfmt`
+1.91.1): `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+--all-features --locked -- -D warnings`, `cargo test --workspace --all-targets
+--all-features --locked` (285 passed) and `cargo build --workspace --all-targets
+--all-features --locked`. No live RouterOS, container, frontend or
+multi-installation deployment was exercised, and the deletion route is not
+reachable from HTTP yet.
 
 ## Verification of the original RV-002 ADR
 
