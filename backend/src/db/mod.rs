@@ -118,6 +118,7 @@ pub struct PairingRecord {
 pub(crate) struct TestHooks {
     pub(crate) before_sample_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) before_sample_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) before_runtime_binding: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(test)]
@@ -142,6 +143,17 @@ impl TestHooks {
 
     pub(crate) fn run_before_sample_commit(&self) {
         run_hook(&self.before_sample_commit);
+    }
+
+    pub(crate) fn set_before_runtime_binding(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_runtime_binding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn run_before_runtime_binding(&self) {
+        run_hook(&self.before_runtime_binding);
     }
 }
 

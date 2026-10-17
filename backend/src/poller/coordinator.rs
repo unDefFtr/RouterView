@@ -677,6 +677,40 @@ impl CoordinatorControl {
         self.inner.readiness_for(device_id)
     }
 
+    /// Test-only observation of the installed runtime connection without
+    /// creating a slot or disturbing the lifecycle.
+    #[cfg(test)]
+    pub(crate) fn runtime_connection_for(&self, device_id: &str) -> Option<RouterConnectionConfig> {
+        let slot = {
+            let slots = self
+                .inner
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.get(device_id).cloned()
+        }?;
+        let runtime = slot
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runtime.as_ref().map(|entry| entry.spec.connection.clone())
+    }
+
+    /// Test-only probe for whether a lifecycle command currently owns this
+    /// device's command queue. Never creates a slot.
+    #[cfg(test)]
+    pub(crate) fn device_command_is_locked(&self, device_id: &str) -> bool {
+        let slot = {
+            let slots = self
+                .inner
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.get(device_id).cloned()
+        };
+        slot.is_some_and(|slot| slot.command.try_lock().is_err())
+    }
+
     pub fn request_shutdown(&self) {
         self.inner.shutdown_tx.send_replace(true);
     }

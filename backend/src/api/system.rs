@@ -253,18 +253,15 @@ pub async fn update_config(
         Some((id, public_id)) => (Some(id), public_id),
         None => (None, uuid::Uuid::new_v4().to_string()),
     };
-    // An existing device serializes this command with its runtime lifecycle; the
-    // first-device create path has no identity to race yet.
-    let command = match router_id {
-        Some(_) => Some(
-            state
-                .device_coordinator
-                .begin_device_command(&device_id)
-                .await
-                .map_err(AppError::Internal)?,
-        ),
-        None => None,
-    };
+    // Every configuration command, including first-device creation, owns the
+    // device command queue until its runtime is reconciled. Otherwise a later
+    // password clear can commit between this command's durable write and its
+    // runtime install, and a stale credentialed spec would replace the cleared one.
+    let command = state
+        .device_coordinator
+        .begin_device_command(&device_id)
+        .await
+        .map_err(AppError::Internal)?;
     let mut encrypted_password = None;
     let mut delete_password = false;
     match password_mode {
@@ -362,10 +359,7 @@ pub async fn update_config(
     let revision = {
         // Hold the result-application gate only for the commit and publication
         // window so no worker result is applied against the pre-commit state.
-        let gate = match &command {
-            Some(command) => Some(command.apply().await),
-            None => None,
-        };
+        let gate = command.apply().await;
         let revision = state
             .traffic_db
             .save_managed_device_config(
@@ -402,10 +396,12 @@ pub async fn update_config(
     // The configuration and revision are committed at this point; a failed
     // reconciliation is reported but never rolled back, so the next read shows the
     // committed revision.
-    let reconciled = match (command, runtime_spec) {
-        (Some(command), Some(spec)) => command.reconcile(spec).await,
-        (None, Some(spec)) => state.device_coordinator.upsert_device(spec).await,
-        (_, None) => Ok(()),
+    let reconciled = match runtime_spec {
+        Some(spec) => command.reconcile(spec).await,
+        None => {
+            drop(command);
+            Ok(())
+        }
     };
     if let Err(error) = reconciled {
         tracing::error!(%error, "Committed device configuration could not be reconciled");
@@ -607,5 +603,245 @@ mod tests {
             "allow_insecure_router_http": false
         }))
         .is_err());
+    }
+
+    fn race_test_config() -> MergedConfig {
+        MergedConfig {
+            revision: 0,
+            router_type: RouterType::RouterOs,
+            router_host: "192.168.88.1".into(),
+            router_port: 443,
+            router_scheme: "https".into(),
+            router_username: "admin".into(),
+            router_password: String::new(),
+            accept_invalid_certs: false,
+            poll_interval_secs: 3,
+            probe_interval_secs: 60,
+            server_port: 3001,
+            db_raw_retention_days: 7,
+            db_total_retention_days: 90,
+            theme: "system".into(),
+            latency_good_ms: 30,
+            latency_poor_ms: 100,
+            allow_insecure_router_http: false,
+        }
+    }
+
+    /// Blocks the first caller until the test observes it and opens the gate.
+    #[derive(Default)]
+    struct BindingGate {
+        open: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+        reached: std::sync::atomic::AtomicBool,
+    }
+
+    impl BindingGate {
+        fn signal_and_wait(&self) {
+            self.reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*open {
+                open = self
+                    .changed
+                    .wait(open)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn reached(&self) -> bool {
+            self.reached.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn open(&self) {
+            *self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.changed.notify_all();
+        }
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn first_device_creation_does_not_reactivate_cleared_credentials() {
+        use crate::auth::AuthSecurity;
+        use crate::db::TrafficDb;
+        use crate::oidc::OidcManager;
+        use crate::poller::coordinator::{CoordinatorOptions, DeviceCoordinator};
+        use crate::poller::snapshot_cache::SnapshotCache;
+        use crate::secrets::SecretCipher;
+        use crate::ws::limits::{
+            WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
+            MAX_CONNECTIONS_PER_SOURCE,
+        };
+        use crate::ws::protocol::ServerMessage;
+        use crate::ws::tracker::WsSessionTracker;
+
+        let db = Arc::new(TrafficDb::open(std::path::Path::new(":memory:")).unwrap());
+        let instance_id = db.instance_id().unwrap();
+        db.test_connection()
+            .execute(
+                "INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)",
+                [],
+            )
+            .unwrap();
+
+        let config = Arc::new(tokio::sync::RwLock::new(race_test_config()));
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<Arc<ServerMessage>>(8);
+        let last_snapshot = SnapshotCache::new();
+        let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let connector: crate::poller::worker::BackendConnector =
+            Arc::new(|_| Box::pin(async { Err(AppError::RouterUnreachable) }));
+        let coordinator = DeviceCoordinator::new_with_connector(
+            config.clone(),
+            broadcast_tx.clone(),
+            last_snapshot.clone(),
+            db.clone(),
+            probe_targets.clone(),
+            connector,
+            CoordinatorOptions {
+                drain_timeout: Duration::from_secs(2),
+                ..CoordinatorOptions::default()
+            },
+        );
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (setup_shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(AppState {
+            config,
+            broadcast_tx,
+            ws_connections: Arc::new(WsConnectionLimiter::new(
+                MAX_CONNECTIONS_GLOBAL,
+                MAX_CONNECTIONS_PER_SESSION,
+                MAX_CONNECTIONS_PER_SOURCE,
+            )),
+            ws_sessions: Arc::new(WsSessionTracker::new()),
+            last_snapshot,
+            traffic_db: db.clone(),
+            probe_targets,
+            secret_cipher: Arc::new(SecretCipher::from_bytes([7; 32])),
+            instance_id,
+            public_origin: "https://routerview.test".into(),
+            auth_security: Arc::new(AuthSecurity::new(Vec::new()).unwrap()),
+            oidc: Arc::new(OidcManager::new(None).unwrap()),
+            setup_token_path: std::env::temp_dir()
+                .join(format!("routerview-rv006-{}", uuid::Uuid::new_v4()))
+                .join("setup-token"),
+            setup_token_lock: std::sync::Mutex::new(()),
+            setup_shutdown_tx,
+            device_coordinator: coordinator.control(),
+            shutdown_tx,
+            traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+        });
+
+        let gate = Arc::new(BindingGate::default());
+        let hook_gate = gate.clone();
+        db.hooks
+            .set_before_runtime_binding(Some(Arc::new(move || hook_gate.signal_and_wait())));
+
+        let create = tokio::spawn({
+            let state = state.clone();
+            async move {
+                update_config(
+                    State(state),
+                    ApiJson(
+                        serde_json::from_value(json!({
+                            "expected_revision": 0,
+                            "password_mode": "replace",
+                            "router_password": "stale-secret"
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .await
+            }
+        });
+
+        wait_until(|| gate.reached()).await;
+        let (_, device_id) = state
+            .traffic_db
+            .singleton_device_for_update()
+            .unwrap()
+            .unwrap();
+        let creation_holds_command = state
+            .device_coordinator
+            .device_command_is_locked(&device_id);
+
+        let clear = tokio::spawn({
+            let state = state.clone();
+            async move {
+                update_config(
+                    State(state),
+                    ApiJson(
+                        serde_json::from_value(json!({
+                            "expected_revision": 1,
+                            "password_mode": "clear"
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .await
+            }
+        });
+
+        // The branch is chosen by the observed command-guard ownership, never by
+        // timing: when creation owns the queue the clear cannot interleave.
+        let ordering = async {
+            if creation_holds_command {
+                gate.open();
+                let created = create.await.unwrap().unwrap();
+                assert_eq!(created.0, StatusCode::OK);
+                let cleared = clear.await.unwrap().unwrap();
+                assert_eq!(cleared.0, StatusCode::OK);
+            } else {
+                let cleared = clear.await.unwrap().unwrap();
+                assert_eq!(cleared.0, StatusCode::OK);
+                gate.open();
+                let created = create.await.unwrap().unwrap();
+                assert_eq!(created.0, StatusCode::OK);
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), ordering)
+            .await
+            .is_err()
+        {
+            gate.open();
+            panic!("creation/clear interleaving deadlocked");
+        }
+
+        let runtime = state
+            .device_coordinator
+            .runtime_connection_for(&device_id)
+            .expect("runtime must be installed");
+        assert!(
+            runtime.password.is_empty(),
+            "password clear must not be undone by the stale creation spec"
+        );
+        assert!(state
+            .traffic_db
+            .load_secret(&crate::secrets::device_password_slot(&device_id))
+            .unwrap()
+            .is_none());
+        let generation: i64 = state
+            .traffic_db
+            .test_connection()
+            .query_row(
+                "SELECT runtime_generation FROM routers WHERE internal_uuid=?1",
+                [&device_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, 2);
     }
 }

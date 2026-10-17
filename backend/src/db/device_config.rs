@@ -81,6 +81,10 @@ impl TrafficDb {
         &self,
         acquire_generation: bool,
     ) -> Result<Option<ManagedRouterBinding>, rusqlite::Error> {
+        // Observation seam: the first-device creation path reaches this call after
+        // releasing its config write guard and before reading the binding.
+        #[cfg(test)]
+        self.hooks.run_before_runtime_binding();
         let mut conn = self
             .conn
             .lock()
