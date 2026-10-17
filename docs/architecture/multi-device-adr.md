@@ -785,6 +785,61 @@ fencing, CRUD, scoped clients and operational rollback rehearsal.
 | Failure leaves prior schema/data unchanged; replay idempotent | Whole-database snapshot comparison covers key, alias, revision, collision, late-commit and wrong-key failures |
 | Existing router/interface IDs, traffic totals, rollups, gaps and checkpoints | Integrated v7 fixture compares every traffic row before/after and verifies another history-only identity is untouched |
 
+## RV-005 implementation status
+
+RV-005 extracts B1 ownership. `poller::coordinator::DeviceCoordinator` owns the
+runtime registry and lifecycle control. `poller::worker::DeviceWorker` owns one
+immutable connection version, at most one `RouterBackend`, reconnect/backoff,
+poll timer, dashboard and durable counter baselines, snapshot/diff state, live
+traffic buffers and readiness. Workers execute connect -> fetch -> transform ->
+persist -> publish independently; no registry, DB or config lock spans a network
+await.
+
+`poller::services::ProbeService` is the single host-level ICMP scheduler with
+targets/results/stability shared through a read-only handle. It runs with zero,
+one or many devices and never probes a router's egress.
+`poller::services::MaintenanceService` is the single wall-clock rollup/prune
+owner (180 seconds) and reports failure as service health, not as a device
+failure. Workers no longer schedule probes, maintenance or per-poll counters.
+
+`DeviceRuntimeSpec` carries the public device ID, pre-bound integer identity,
+durable `runtime_generation`, connection tuple and poll interval. Connection or
+generation changes enqueue an in-place Adapter replacement that preserves
+durable counter baselines; interval-only changes enqueue a timer update. The
+coordinator holds only a per-device lifecycle gate for those commands and does
+not acquire it across DB or network work. It rejects an in-memory command whose
+durable generation is older than the installed runtime; this is command
+ordering, not the full RV-006 fence. `CoordinatorControl` exposes
+idempotent `upsert_device`, `remove_device` with cancellation/drain, aggregate
+readiness, process shutdown and unexpected-exit reporting for RV-006 wiring.
+
+This remains a single-device activation. Bootstrap admits only the durable
+singleton owner; there is no managed-device CRUD, deletion endpoint, scoped WS
+subscription, scoped history selection or frontend selection. `update_config`
+reconciles that one worker after the committed config/revision/secret
+transaction. Per-device snapshot diff caches and buffers are isolated, while the
+legacy global snapshot cache and unscoped broadcast remain the only publication
+surface until RV-008/RV-009. RV-006 still owns durable generation checks at every
+side-effect boundary, blocking-job drain, tombstone deletion, stale result/cache
+fencing and crash reconciliation.
+
+| B1 acceptance | RV-005 coverage | Remaining gate |
+| --- | --- | --- |
+| One-device behavior equivalent to the previous runtime | Coordinator fixture polls one fake Adapter through the real transform/persist/publication path; exact totals grow without gaps and readiness is `ready`; all existing counter/reset/reboot/gap/checkpoint tests remain | Live RouterOS parity remains deployment verification |
+| A stalled connect or fetch does not block B | Separate tests stall A's connector and A's `fetch_all`; B reaches ready and persists samples | No router-level fault injection was run |
+| A/B independent counter baselines and readiness | Two-device test observes separate exact aggregates, then fails A and requires B to keep polling ready; baselines are worker-local | Crash/restart isolation remains RV-006 |
+| Editing A's connection does not replace B's Adapter | Connection edit test counts Adapter constructions and confirms B's instance and polling are unchanged, while A records no gap | Durable generation fencing and deletion races remain RV-006 |
+| Interval-only A update keeps Adapter and counters | Interval edit test observes no new connection construction and zero new gaps | Timer update during an in-flight fetch is applied at the next lifecycle boundary |
+| Zero/one/many devices share one probe and one maintenance schedule | Loop over 0/1/2 devices asserts one service instance of each type, probe cycles without any connected router and maintenance cycles | Probe scheduling uses a test runner; real ICMP is unchanged |
+| Existing backend tests and strict Clippy | `cargo fmt --all --check`, all-target/all-feature locked tests (265 passed), warning-denying Clippy and a locked check pass under Rust 1.91.1 | Full frontend, container and live deployment matrices were not run |
+
+RV-005 verification used the pinned Nix development shell (`rustc` 1.91.1):
+`cargo fmt --all --check`, `cargo check --workspace --all-targets
+--all-features --locked`, `cargo test --workspace --all-targets --all-features
+--locked` (265 passed) and `cargo clippy --workspace --all-targets
+--all-features --locked -- -D warnings`. No live RouterOS, browser, container or
+multi-installation deployment was exercised.
+
 ## Verification of the original RV-002 ADR
 
 The RV-002 delivery was documentation-only. Source paths/symbols and behavior
