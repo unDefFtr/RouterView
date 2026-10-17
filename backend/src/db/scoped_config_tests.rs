@@ -177,7 +177,7 @@ fn generation_overflow_rolls_back_config_revision_and_secret_together() {
             b"password-a",
         )
         .unwrap();
-    assert!(db
+    let error = db
         .save_managed_device_config(
             Some(1),
             "device/A",
@@ -186,9 +186,10 @@ fn generation_overflow_rolls_back_config_revision_and_secret_together() {
             &[("theme".into(), "dark".into())],
             Some(&secret),
             false,
-            true
+            true,
         )
-        .is_err());
+        .expect_err("generation overflow must fail before writing");
+    assert!(matches!(error, rusqlite::Error::InvalidQuery));
     let config = db
         .load_managed_device_config(1, "device/A", &db.instance_id().unwrap(), &cipher)
         .unwrap()

@@ -1641,8 +1641,14 @@ mod tests {
         let mut baselines = HashMap::new();
         let first = router_data(1_000, started, Some(100), (1_000, 1_000), (1_000, 1_000));
         let wan_names = crate::poller::transform::wan_interface_names(&first);
-        let first_result =
-            persist_exact_traffic(&db, &mut baselines, test_binding(router.id), &first, &wan_names).unwrap();
+        let first_result = persist_exact_traffic(
+            &db,
+            &mut baselines,
+            test_binding(router.id),
+            &first,
+            &wan_names,
+        )
+        .unwrap();
 
         let second = router_data(
             6_000,
@@ -1652,7 +1658,14 @@ mod tests {
             (3_000, 3_000),
         );
         let second_wans = crate::poller::transform::wan_interface_names(&second);
-        persist_exact_traffic(&db, &mut baselines, test_binding(router.id), &second, &second_wans).unwrap();
+        persist_exact_traffic(
+            &db,
+            &mut baselines,
+            test_binding(router.id),
+            &second,
+            &second_wans,
+        )
+        .unwrap();
 
         let aggregate = db
             .query_traffic_v4(&TrafficQuery {

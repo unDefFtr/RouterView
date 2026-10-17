@@ -84,6 +84,24 @@ pub(crate) struct ManagedRouterBinding {
     pub runtime_generation: i64,
 }
 
+/// Result of a terminal managed-device deletion attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // RV-006 wires the coordinator deletion path.
+pub(crate) enum TombstoneOutcome {
+    Tombstoned {
+        router_id: i64,
+        runtime_generation: i64,
+    },
+    AlreadyDeleted {
+        router_id: i64,
+        runtime_generation: i64,
+    },
+    NotManaged {
+        router_id: i64,
+    },
+    NotFound,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RouterInterfaceRecord {
     pub id: i64,
@@ -325,6 +343,73 @@ impl TrafficDb {
             Ok(()) => Ok(true),
             Err(DatabaseError::FenceRejected { .. }) => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Terminal lifecycle transition of one managed device. One transaction
+    /// retires the row and removes the configuration, scoped credential, MAC
+    /// overrides, and counter checkpoints that only made sense for the live
+    /// device. Traffic history, gaps, and interfaces stay readable by the old
+    /// identity for the retention window.
+    #[cfg_attr(not(test), allow(dead_code))] // RV-006 wires the coordinator deletion path.
+    pub(crate) fn tombstone_managed_device(
+        &self,
+        device_id: &str,
+        now_ms: i64,
+    ) -> DatabaseResult<TombstoneOutcome> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT id, management_state, runtime_generation FROM routers
+                 WHERE internal_uuid = ?1",
+                [device_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((router_id, management_state, runtime_generation)) = row else {
+            return Ok(TombstoneOutcome::NotFound);
+        };
+        match management_state.as_str() {
+            "history_only" => Ok(TombstoneOutcome::NotManaged { router_id }),
+            "deleted" => {
+                cleanup_tombstoned_device(&tx, router_id, device_id)?;
+                tx.commit()?;
+                Ok(TombstoneOutcome::AlreadyDeleted {
+                    router_id,
+                    runtime_generation,
+                })
+            }
+            "managed" => {
+                if runtime_generation == i64::MAX {
+                    return Err(DatabaseError::Verification(
+                        "runtime generation overflow".into(),
+                    ));
+                }
+                let updated = tx.execute(
+                    "UPDATE routers SET management_state = 'deleted', deleted_at_ms = ?2,
+                         runtime_generation = runtime_generation + 1
+                     WHERE id = ?1 AND management_state = 'managed' AND deleted_at_ms IS NULL",
+                    params![router_id, now_ms],
+                )?;
+                if updated != 1 {
+                    return Err(DatabaseError::Verification(
+                        "managed device changed during tombstone".into(),
+                    ));
+                }
+                cleanup_tombstoned_device(&tx, router_id, device_id)?;
+                tx.commit()?;
+                Ok(TombstoneOutcome::Tombstoned {
+                    router_id,
+                    runtime_generation: runtime_generation + 1,
+                })
+            }
+            other => Err(DatabaseError::Verification(format!(
+                "unknown router management state: {other}"
+            ))),
         }
     }
 
@@ -1974,6 +2059,33 @@ fn require_managed_binding(
     }
 }
 
+/// Live-device state that cannot outlive the managed row. Traffic history and
+/// the interfaces that name it are deliberately preserved.
+#[cfg_attr(not(test), allow(dead_code))] // RV-006 wires the coordinator deletion path.
+fn cleanup_tombstoned_device(
+    tx: &rusqlite::Transaction<'_>,
+    router_id: i64,
+    device_id: &str,
+) -> DatabaseResult<()> {
+    tx.execute(
+        "DELETE FROM managed_device_config WHERE router_id = ?1",
+        [router_id],
+    )?;
+    tx.execute(
+        "DELETE FROM encrypted_secrets WHERE name = ?1",
+        [crate::secrets::device_password_slot(device_id)],
+    )?;
+    tx.execute(
+        "DELETE FROM device_overrides WHERE router_id = ?1",
+        [router_id],
+    )?;
+    tx.execute(
+        "DELETE FROM counter_checkpoints WHERE router_id = ?1",
+        [router_id],
+    )?;
+    Ok(())
+}
+
 fn ensure_interface_owner(
     conn: &rusqlite::Connection,
     router_id: i64,
@@ -2368,7 +2480,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(legacy.id), "ether1", "WAN", "wan", None, 100)
             .unwrap();
-        insert_sample(&db, binding(legacy.id), interface.id, 0, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(legacy.id),
+            interface.id,
+            0,
+            TrafficQuality::Exact,
+        );
         db.conn
             .lock()
             .expect("database lock")
@@ -2429,7 +2547,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 0, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            0,
+            TrafficQuality::Exact,
+        );
 
         let lookup = db
             .query_traffic_history_cancellable(
@@ -2475,7 +2599,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 0, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            0,
+            TrafficQuality::Exact,
+        );
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2501,7 +2631,14 @@ mod tests {
         let writer_db = db.clone();
         let writer = std::thread::spawn(move || {
             writer_db
-                .upsert_router_interface(binding(router.id), "ether1", "WAN updated", "wan", None, 10_000)
+                .upsert_router_interface(
+                    binding(router.id),
+                    "ether1",
+                    "WAN updated",
+                    "wan",
+                    None,
+                    10_000,
+                )
                 .unwrap();
             insert_sample(
                 &writer_db,
@@ -2611,9 +2748,22 @@ mod tests {
         assert_ne!(router.id, replacement.id);
 
         let interface = db
-            .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", Some("*1"), 1_000)
+            .upsert_router_interface(
+                binding(router.id),
+                "ether1",
+                "WAN",
+                "wan",
+                Some("*1"),
+                1_000,
+            )
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            10_000,
+            TrafficQuality::Exact,
+        );
         insert_sample(
             &db,
             binding(router.id),
@@ -2762,27 +2912,55 @@ mod tests {
         let streams = [
             (
                 first_router.id,
-                db.upsert_router_interface(binding(first_router.id), "ether1", "WAN 1", "wan", None, 1_000)
-                    .unwrap()
-                    .id,
+                db.upsert_router_interface(
+                    binding(first_router.id),
+                    "ether1",
+                    "WAN 1",
+                    "wan",
+                    None,
+                    1_000,
+                )
+                .unwrap()
+                .id,
             ),
             (
                 first_router.id,
-                db.upsert_router_interface(binding(first_router.id), "ether2", "WAN 2", "wan", None, 1_000)
-                    .unwrap()
-                    .id,
+                db.upsert_router_interface(
+                    binding(first_router.id),
+                    "ether2",
+                    "WAN 2",
+                    "wan",
+                    None,
+                    1_000,
+                )
+                .unwrap()
+                .id,
             ),
             (
                 second_router.id,
-                db.upsert_router_interface(binding(second_router.id), "ether1", "WAN 1", "wan", None, 1_000)
-                    .unwrap()
-                    .id,
+                db.upsert_router_interface(
+                    binding(second_router.id),
+                    "ether1",
+                    "WAN 1",
+                    "wan",
+                    None,
+                    1_000,
+                )
+                .unwrap()
+                .id,
             ),
             (
                 second_router.id,
-                db.upsert_router_interface(binding(second_router.id), "ether2", "WAN 2", "wan", None, 1_000)
-                    .unwrap()
-                    .id,
+                db.upsert_router_interface(
+                    binding(second_router.id),
+                    "ether2",
+                    "WAN 2",
+                    "wan",
+                    None,
+                    1_000,
+                )
+                .unwrap()
+                .id,
             ),
         ];
         for started_at_ms in [0, 5_000] {
@@ -3216,7 +3394,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            10_000,
+            TrafficQuality::Exact,
+        );
 
         let result = db
             .query_traffic_v4(&TrafficQuery {
@@ -3494,7 +3678,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            10_000,
+            TrafficQuality::Exact,
+        );
         let gap = TrafficGapInput {
             router_id: router.id,
             interface_id: Some(interface.id),
@@ -3512,8 +3702,12 @@ mod tests {
             reboot_marker: Some("boot-a"),
         };
 
-        assert!(db.commit_gap_and_checkpoint(binding(router.id), &gap, &checkpoint).unwrap());
-        assert!(!db.commit_gap_and_checkpoint(binding(router.id), &gap, &checkpoint).unwrap());
+        assert!(db
+            .commit_gap_and_checkpoint(binding(router.id), &gap, &checkpoint)
+            .unwrap());
+        assert!(!db
+            .commit_gap_and_checkpoint(binding(router.id), &gap, &checkpoint)
+            .unwrap());
         assert_eq!(
             db.conn
                 .lock()
@@ -3532,7 +3726,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            10_000,
+            TrafficQuality::Exact,
+        );
         db.conn
             .lock()
             .unwrap()
@@ -3565,7 +3765,13 @@ mod tests {
         let interface = db
             .upsert_router_interface(binding(router.id), "ether1", "WAN", "wan", None, 1_000)
             .unwrap();
-        insert_sample(&db, binding(router.id), interface.id, 10_000, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(router.id),
+            interface.id,
+            10_000,
+            TrafficQuality::Exact,
+        );
         db.conn
             .lock()
             .unwrap()
@@ -3620,7 +3826,13 @@ mod tests {
                 200,
             )
             .unwrap();
-        insert_sample(&db, binding(first.id), first_aggregate.id, 0, TrafficQuality::Exact);
+        insert_sample(
+            &db,
+            binding(first.id),
+            first_aggregate.id,
+            0,
+            TrafficQuality::Exact,
+        );
         insert_sample(
             &db,
             binding(second.id),
@@ -3742,6 +3954,364 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Backup", "WAN", "WAN"]
         );
+    }
+
+    fn table_counts(db: &TrafficDb, tables: &[&str]) -> Vec<i64> {
+        let conn = db.conn.lock().expect("database lock");
+        tables
+            .iter()
+            .map(|table| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn router_lifecycle(db: &TrafficDb, router_id: i64) -> (String, Option<i64>, i64) {
+        let conn = db.conn.lock().expect("database lock");
+        conn.query_row(
+            "SELECT management_state, deleted_at_ms, runtime_generation FROM routers WHERE id = ?1",
+            [router_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tombstone_retires_live_state_and_keeps_history_readable() {
+        let db = database();
+        let device = db
+            .create_test_router(Some("serial-a"), "192.0.2.1", 1_000)
+            .unwrap();
+        let device_id = device.internal_uuid.clone();
+        let binding = binding(device.id);
+        let interface = db
+            .upsert_router_interface(
+                binding,
+                "ether1",
+                "WAN",
+                "wan",
+                Some("00:11:22:33:44:55"),
+                1_000,
+            )
+            .unwrap();
+        insert_sample(&db, binding, interface.id, 0, TrafficQuality::Exact);
+        assert!(db
+            .commit_gap_and_checkpoint(
+                binding,
+                &TrafficGapInput {
+                    router_id: device.id,
+                    interface_id: Some(interface.id),
+                    started_at_ms: 5_000,
+                    ended_at_ms: 10_000,
+                    reason: "poller_discontinuity",
+                    details: None,
+                },
+                &CounterCheckpointInput {
+                    router_id: device.id,
+                    interface_id: interface.id,
+                    rx_counter: "3000",
+                    tx_counter: "6000",
+                    observed_at_ms: 10_000,
+                    reboot_marker: Some("boot-a"),
+                },
+            )
+            .unwrap());
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "INSERT INTO traffic_rollups(router_id, interface_id, bucket_start_ms,
+                     bucket_end_ms, bucket_size_ms, exact_download_bytes, exact_upload_bytes,
+                     exact_duration_ms, sample_count, source, created_at_ms)
+                 VALUES(?1, ?2, 100_000, 105_000, 5_000, 1_000, 500, 5_000, 1, 'fixture', 105_000)",
+                params![device.id, interface.id],
+            )
+            .unwrap();
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "INSERT INTO managed_device_config(router_id, router_type, host, port, scheme,
+                     username, accept_invalid_certs, poll_interval_secs, onboarding_state, revision)
+                 VALUES(?1, 'routeros', '192.0.2.1', 443, 'https', 'admin', 0, 3, 'pending', 0)",
+                [device.id],
+            )
+            .unwrap();
+        let cipher = crate::secrets::SecretCipher::from_bytes([9; 32]);
+        let secret = cipher
+            .encrypt(
+                &db.instance_id().unwrap(),
+                &crate::secrets::device_password_slot(&device_id),
+                b"password-a",
+            )
+            .unwrap();
+        assert_eq!(
+            db.save_managed_device_config(
+                Some(device.id),
+                &device_id,
+                0,
+                &[("host", "192.0.2.1")],
+                &[],
+                Some(&secret),
+                false,
+                false,
+            )
+            .unwrap(),
+            Some(1)
+        );
+        db.upsert_device_override(device.id, "AA:BB:CC:DD:EE:01", Some("first"), None)
+            .unwrap();
+        db.upsert_device_override(device.id, "AA:BB:CC:DD:EE:02", None, Some("printer"))
+            .unwrap();
+
+        let history_before = table_counts(
+            &db,
+            &[
+                "traffic_samples",
+                "traffic_rollups",
+                "traffic_gaps",
+                "router_interfaces",
+            ],
+        );
+        assert_eq!(history_before, vec![1, 1, 1, 1]);
+        assert_eq!(
+            table_counts(
+                &db,
+                &[
+                    "managed_device_config",
+                    "encrypted_secrets",
+                    "device_overrides",
+                    "counter_checkpoints"
+                ]
+            ),
+            vec![1, 1, 2, 1]
+        );
+
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, 20_000).unwrap(),
+            TombstoneOutcome::Tombstoned {
+                router_id: device.id,
+                runtime_generation: 2,
+            }
+        );
+        assert_eq!(
+            router_lifecycle(&db, device.id),
+            ("deleted".into(), Some(20_000), 2)
+        );
+        assert_eq!(
+            table_counts(
+                &db,
+                &[
+                    "managed_device_config",
+                    "encrypted_secrets",
+                    "device_overrides",
+                    "counter_checkpoints"
+                ]
+            ),
+            vec![0, 0, 0, 0],
+            "live-device state must not outlive the tombstone"
+        );
+        assert_eq!(
+            table_counts(
+                &db,
+                &[
+                    "traffic_samples",
+                    "traffic_rollups",
+                    "traffic_gaps",
+                    "router_interfaces"
+                ]
+            ),
+            history_before,
+            "traffic history must survive deletion"
+        );
+
+        let lookup = db
+            .query_traffic_history_cancellable(
+                &TrafficHistoryRequest {
+                    router_id: Some(&device_id),
+                    selector: TrafficInterfaceSelector::InterfaceKey("ether1"),
+                    from_ms: 0,
+                    to_ms: 15_000,
+                    max_points: 10,
+                },
+                TrafficQueryControl::cancellable(Arc::new(AtomicBool::new(false))),
+            )
+            .unwrap();
+        let TrafficHistoryLookup::Found(snapshot) = lookup else {
+            panic!("tombstoned history must stay readable by the old identity");
+        };
+        assert_eq!(snapshot.router.id, device.id);
+        assert_eq!(snapshot.interface.id, interface.id);
+        assert_eq!(snapshot.result.totals.exact_download_bytes, "1000");
+
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, 30_000).unwrap(),
+            TombstoneOutcome::AlreadyDeleted {
+                router_id: device.id,
+                runtime_generation: 2,
+            }
+        );
+        assert_eq!(
+            router_lifecycle(&db, device.id),
+            ("deleted".into(), Some(20_000), 2),
+            "repeated deletion must not move the tombstone or generation"
+        );
+
+        assert_eq!(
+            db.tombstone_managed_device("unknown-device", 40_000)
+                .unwrap(),
+            TombstoneOutcome::NotFound
+        );
+        let archive = db.create_test_router(None, "192.0.2.9", 1_000).unwrap();
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "UPDATE routers SET management_state = 'history_only' WHERE id = ?1",
+                [archive.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.tombstone_managed_device(&archive.internal_uuid, 40_000)
+                .unwrap(),
+            TombstoneOutcome::NotManaged {
+                router_id: archive.id,
+            }
+        );
+        assert_eq!(
+            router_lifecycle(&db, archive.id),
+            ("history_only".into(), None, 0),
+            "history-only rows are never promoted or deleted"
+        );
+    }
+
+    #[test]
+    fn tombstone_generation_overflow_fails_closed_before_any_cleanup() {
+        let db = database();
+        let device = db
+            .create_test_router(Some("serial-c"), "192.0.2.3", 1_000)
+            .unwrap();
+        let device_id = device.internal_uuid.clone();
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "INSERT INTO managed_device_config(router_id, router_type, host, port, scheme,
+                     username, accept_invalid_certs, poll_interval_secs, onboarding_state, revision)
+                 VALUES(?1, 'routeros', '192.0.2.1', 443, 'https', 'admin', 0, 3, 'pending', 0)",
+                [device.id],
+            )
+            .unwrap();
+        let cipher = crate::secrets::SecretCipher::from_bytes([9; 32]);
+        let secret = cipher
+            .encrypt(
+                &db.instance_id().unwrap(),
+                &crate::secrets::device_password_slot(&device_id),
+                b"password-c",
+            )
+            .unwrap();
+        assert_eq!(
+            db.save_managed_device_config(
+                Some(device.id),
+                &device_id,
+                0,
+                &[],
+                &[],
+                Some(&secret),
+                false,
+                false,
+            )
+            .unwrap(),
+            Some(1)
+        );
+        db.conn
+            .lock()
+            .expect("database lock")
+            .execute(
+                "UPDATE routers SET runtime_generation = ?1 WHERE id = ?2",
+                params![i64::MAX, device.id],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            db.tombstone_managed_device(&device_id, 20_000),
+            Err(DatabaseError::Verification(message)) if message.contains("overflow")
+        ));
+        assert_eq!(
+            router_lifecycle(&db, device.id),
+            ("managed".into(), None, i64::MAX)
+        );
+        assert_eq!(
+            table_counts(
+                &db,
+                &[
+                    "managed_device_config",
+                    "encrypted_secrets",
+                    "device_overrides",
+                    "counter_checkpoints"
+                ]
+            ),
+            vec![1, 1, 0, 0],
+            "a refused tombstone must not clean up live state"
+        );
+    }
+
+    #[test]
+    fn reregistering_a_tombstoned_device_starts_a_new_identity() {
+        use crate::db::managed_registry::register_managed_router;
+
+        let db = database();
+        let device = db
+            .create_test_router(Some("serial-a"), "192.0.2.1", 1_000)
+            .unwrap();
+        let device_id = device.internal_uuid.clone();
+        let binding = binding(device.id);
+        let interface = db
+            .upsert_router_interface(binding, "ether1", "WAN", "wan", None, 1_000)
+            .unwrap();
+        insert_sample(&db, binding, interface.id, 0, TrafficQuality::Exact);
+        assert_eq!(
+            db.tombstone_managed_device(&device_id, 2_000).unwrap(),
+            TombstoneOutcome::Tombstoned {
+                router_id: device.id,
+                runtime_generation: 1,
+            }
+        );
+
+        let readded = {
+            let mut conn = db.conn.lock().expect("database lock");
+            let tx = conn.transaction().unwrap();
+            let readded =
+                register_managed_router(&tx, Some("serial-a"), "192.0.2.1", 3_000).unwrap();
+            tx.commit().unwrap();
+            readded
+        };
+        assert_ne!(readded.router_id, device.id);
+        assert_eq!(readded.runtime_generation, 1);
+        assert_eq!(
+            router_lifecycle(&db, device.id),
+            ("deleted".into(), Some(2_000), 1)
+        );
+        let conn = db.conn.lock().expect("database lock");
+        let inherited: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM traffic_samples WHERE router_id = ?1",
+                [readded.router_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let original: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM traffic_samples WHERE router_id = ?1",
+                [device.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(inherited, 0, "a replacement identity starts empty");
+        assert_eq!(original, 1, "the tombstoned identity keeps its history");
     }
 
     fn write_counts(db: &TrafficDb) -> (i64, i64, i64, i64) {

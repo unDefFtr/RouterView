@@ -224,6 +224,23 @@ impl TrafficDb {
         let next = current
             .checked_add(1)
             .ok_or(rusqlite::Error::InvalidQuery)?;
+        let slot = device_password_slot(device_id);
+        let had_secret: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM encrypted_secrets WHERE name=?1)",
+            [&slot],
+            |r| r.get(0),
+        )?;
+        // A durable generation update that cannot be represented must fail here,
+        // before any configuration, credential, or revision row is written.
+        if (connection_changed || secret.is_some() || (clear_secret && had_secret))
+            && tx.query_row(
+                "SELECT runtime_generation FROM routers WHERE id=?1",
+                [router_id],
+                |r| r.get::<_, i64>(0),
+            )? == i64::MAX
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         if creating {
             tx.execute("INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs,onboarding_state,revision) VALUES(?1,'routeros','192.168.88.1',443,'https','admin',0,3,'pending',0)",[router_id])?;
         }
@@ -250,11 +267,6 @@ impl TrafficDb {
             tx.execute(sql, params![value, router_id])?;
         }
         let slot = device_password_slot(device_id);
-        let had_secret: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM encrypted_secrets WHERE name=?1)",
-            [&slot],
-            |r| r.get(0),
-        )?;
         if let Some(secret) = secret {
             tx.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id,updated_at) VALUES(?1,?2,?3,?4,unixepoch()) ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext,nonce=excluded.nonce,key_id=excluded.key_id,updated_at=excluded.updated_at",params![slot,secret.ciphertext,secret.nonce,secret.key_id])?;
         }

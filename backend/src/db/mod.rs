@@ -29,13 +29,14 @@ pub use key_management::{
 pub use maintenance::{
     backup_database, check_database, export_legacy, migrate_database, restore_database,
 };
-pub(crate) use traffic_v4::ManagedRouterBinding;
 #[allow(unused_imports)]
 pub use traffic_v4::{
     CounterCheckpoint, CounterCheckpointInput, RouterInterfaceRecord, RouterRecord, TrafficBucket,
     TrafficCoverage, TrafficGapInput, TrafficQuality, TrafficQuery, TrafficQueryResult,
     TrafficSampleInput, TrafficTotals,
 };
+#[allow(unused_imports)] // RV-006 wires the coordinator deletion path.
+pub(crate) use traffic_v4::{ManagedRouterBinding, TombstoneOutcome};
 pub(crate) use traffic_v4::{
     TrafficHistoryLookup, TrafficHistoryRequest, TrafficHistorySnapshot, TrafficInterfaceSelector,
     TrafficQueryControl, TrafficRouterSources,
