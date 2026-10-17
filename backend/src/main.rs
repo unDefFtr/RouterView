@@ -102,18 +102,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot_cache: Arc<tokio::sync::RwLock<Option<Arc<ws::protocol::DashboardSnapshot>>>> =
         Arc::new(tokio::sync::RwLock::new(None));
 
-    // Construct the poller before spawning it so process supervision owns its
-    // control handle and can expose readiness immediately.
-    let poll_engine = poller::engine::PollEngine::new(
+    // Start one worker for the durable singleton owner. A fresh installation
+    // with no managed device still starts the global service tasks.
+    let initial_specs = {
+        let cfg = config.read().await;
+        match bound_identity {
+            Some(binding) => {
+                let device_id = traffic_db.managed_device_id(binding.router_id)?;
+                vec![poller::coordinator::DeviceRuntimeSpec::from_merged(
+                    device_id, binding, &cfg,
+                )]
+            }
+            None => Vec::new(),
+        }
+    };
+    let coordinator = poller::coordinator::DeviceCoordinator::new(
         config.clone(),
         broadcast_tx.clone(),
         snapshot_cache.clone(),
         traffic_db.clone(),
-        bound_identity,
         probe_targets_arc.clone(),
-    )
-    .await;
-    let poller_control = poll_engine.control();
+        poller::coordinator::CoordinatorOptions::default(),
+    );
+    let coordinator_control = coordinator.control();
+    for spec in initial_specs {
+        if let Err(error) = coordinator_control.upsert_device(spec).await {
+            tracing::warn!(%error, "Failed to start initial device worker");
+        }
+    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (setup_shutdown_tx, setup_shutdown_rx) = watch::channel(false);
 
@@ -142,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         setup_token_path: std::path::PathBuf::from(&env_config.setup_token_file),
         setup_token_lock: std::sync::Mutex::new(()),
         setup_shutdown_tx: setup_shutdown_tx.clone(),
-        poller_control: poller_control.clone(),
+        device_coordinator: coordinator_control.clone(),
         shutdown_tx: shutdown_tx.clone(),
         traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
     });
@@ -176,18 +192,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth::issue_setup_token(&app_state.traffic_db, &app_state.setup_token_path)?;
     }
 
-    let poller_supervisor = poller_control.clone();
-    let mut poller_handle = tokio::spawn(async move {
-        match AssertUnwindSafe(poll_engine.run()).catch_unwind().await {
-            Ok(()) if poller_supervisor.shutdown_requested() => Ok(()),
+    let coordinator_supervisor = coordinator_control.clone();
+    let mut coordinator_handle = tokio::spawn(async move {
+        match AssertUnwindSafe(coordinator.run(Vec::new()))
+            .catch_unwind()
+            .await
+        {
+            Ok(()) if coordinator_supervisor.shutdown_requested() => Ok(()),
             Ok(()) => {
-                let message = "poller task exited unexpectedly".to_string();
-                poller_supervisor.report_unexpected_exit(message.clone());
+                let message = "device coordinator exited unexpectedly".to_string();
+                coordinator_supervisor.report_unexpected_exit(message.clone());
                 Err(message)
             }
             Err(_) => {
-                let message = "poller task panicked outside an isolated tick".to_string();
-                poller_supervisor.report_unexpected_exit(message.clone());
+                let message = "device coordinator panicked".to_string();
+                coordinator_supervisor.report_unexpected_exit(message.clone());
                 Err(message)
             }
         }
@@ -243,11 +262,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let signal_shutdown = shutdown_tx.clone();
-    let signal_poller = poller_control.clone();
+    let signal_coordinator = coordinator_control.clone();
     let mut signal_handle = tokio::spawn(async move {
         shutdown_signal().await;
         tracing::info!("Shutdown signal received");
-        signal_poller.request_shutdown();
+        signal_coordinator.request_shutdown();
         signal_shutdown.send_replace(true);
     });
 
@@ -260,24 +279,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .into_future();
     tokio::pin!(server);
 
-    let mut poller_finished = false;
+    let mut coordinator_finished = false;
     let mut signal_finished = false;
     let mut supervision_error = None;
     let server_result = tokio::select! {
         result = &mut server => result,
-        result = &mut poller_handle => {
-            poller_finished = true;
+        result = &mut coordinator_handle => {
+            coordinator_finished = true;
             match result {
-                Ok(Ok(())) if poller_control.shutdown_requested() => {}
-                Ok(Ok(())) => supervision_error = Some("poller task stopped unexpectedly".to_string()),
+                Ok(Ok(())) if coordinator_control.shutdown_requested() => {}
+                Ok(Ok(())) => supervision_error = Some("device coordinator task stopped unexpectedly".to_string()),
                 Ok(Err(error)) => supervision_error = Some(error),
                 Err(error) => {
-                    poller_control.report_unexpected_exit(format!("poller supervisor failed: {error}"));
-                    supervision_error = Some(format!("poller supervisor failed: {error}"));
+                    coordinator_control.report_unexpected_exit(format!("device coordinator supervisor failed: {error}"));
+                    supervision_error = Some(format!("device coordinator supervisor failed: {error}"));
                 }
             }
             shutdown_tx.send_replace(true);
-            poller_control.request_shutdown();
+            coordinator_control.request_shutdown();
             match tokio::time::timeout(Duration::from_secs(30), server.as_mut()).await {
                 Ok(result) => result,
                 Err(_) => {
@@ -293,20 +312,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             shutdown_tx.send_replace(true);
             setup_shutdown_tx.send_replace(true);
-            poller_control.request_shutdown();
+            coordinator_control.request_shutdown();
             match tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::join!(server.as_mut(), &mut poller_handle)
+                tokio::join!(server.as_mut(), &mut coordinator_handle)
             }).await {
-                Ok((server_result, poller_result)) => {
-                    poller_finished = true;
-                    match poller_result {
+                Ok((server_result, coordinator_result)) => {
+                    coordinator_finished = true;
+                    match coordinator_result {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             supervision_error.get_or_insert(error);
                         }
                         Err(error) => {
                             supervision_error
-                                .get_or_insert_with(|| format!("poller join failed: {error}"));
+                                .get_or_insert_with(|| format!("device coordinator join failed: {error}"));
                         }
                     }
                     server_result
@@ -314,8 +333,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => {
                     supervision_error
                         .get_or_insert_with(|| "graceful shutdown exceeded 30 seconds".to_string());
-                    let _ = abort_and_wait(&mut poller_handle).await;
-                    poller_finished = true;
+                    let _ = abort_and_wait(&mut coordinator_handle).await;
+                    coordinator_finished = true;
                     Ok(())
                 }
             }
@@ -324,7 +343,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     shutdown_tx.send_replace(true);
     setup_shutdown_tx.send_replace(true);
-    poller_control.request_shutdown();
+    coordinator_control.request_shutdown();
     if let Err(active) =
         shutdown_websocket_sessions(&app_state.ws_sessions, WS_SESSION_SHUTDOWN_TIMEOUT).await
     {
@@ -341,20 +360,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = abort_and_wait(&mut signal_handle).await;
     }
 
-    if !poller_finished {
-        match tokio::time::timeout(Duration::from_secs(10), &mut poller_handle).await {
+    if !coordinator_finished {
+        match tokio::time::timeout(Duration::from_secs(10), &mut coordinator_handle).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(error))) => {
                 supervision_error.get_or_insert(error);
             }
             Ok(Err(error)) => {
-                supervision_error.get_or_insert_with(|| format!("poller join failed: {error}"));
+                supervision_error
+                    .get_or_insert_with(|| format!("device coordinator join failed: {error}"));
             }
             Err(_) => {
-                tracing::error!("Poller did not stop within 10 seconds; aborting task");
-                let _ = abort_and_wait(&mut poller_handle).await;
-                supervision_error
-                    .get_or_insert_with(|| "poller shutdown exceeded 10 seconds".to_string());
+                tracing::error!("Device coordinator did not stop within 10 seconds; aborting task");
+                let _ = abort_and_wait(&mut coordinator_handle).await;
+                supervision_error.get_or_insert_with(|| {
+                    "device coordinator shutdown exceeded 10 seconds".to_string()
+                });
             }
         }
     }

@@ -8,18 +8,18 @@ use serde_json::{json, Value};
 use crate::backends::{RouterBackend, RouterConnectionConfig, RouterType};
 use crate::config_store::MergedConfig;
 use crate::error::{ApiJson, AppError};
-use crate::poller::engine::PollReadinessState;
+use crate::poller::PollReadinessState;
 use crate::state::AppState;
 
 pub async fn readiness_check(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
-    let readiness = state.poller_control.readiness();
+    let readiness = state.device_coordinator.readiness();
     let poll_interval_secs = state.config.read().await.poll_interval_secs;
     let (status, body) = readiness_response(&readiness, poll_interval_secs, Instant::now());
     (status, Json(body))
 }
 
 fn readiness_response(
-    readiness: &crate::poller::engine::PollReadiness,
+    readiness: &crate::poller::PollReadiness,
     poll_interval_secs: u64,
     now: Instant,
 ) -> (StatusCode, Value) {
@@ -366,7 +366,22 @@ pub async fn update_config(
     if delete_password {
         *state.last_snapshot.write().await = None;
     }
+    let runtime_spec = match state.traffic_db.singleton_runtime_binding(false)? {
+        Some(binding) => {
+            let device_id = state.traffic_db.managed_device_id(binding.router_id)?;
+            Some(crate::poller::coordinator::DeviceRuntimeSpec::from_merged(
+                device_id, binding, &next,
+            ))
+        }
+        None => None,
+    };
     *config_guard = next;
+    drop(config_guard);
+    if let Some(spec) = runtime_spec {
+        if let Err(error) = state.device_coordinator.upsert_device(spec).await {
+            tracing::warn!(%error, "Failed to reconcile managed device worker");
+        }
+    }
 
     saved.sort_unstable();
     saved.dedup();
@@ -467,8 +482,8 @@ mod tests {
     fn readiness(
         state: PollReadinessState,
         last_successful_at: Option<Instant>,
-    ) -> crate::poller::engine::PollReadiness {
-        crate::poller::engine::PollReadiness {
+    ) -> crate::poller::PollReadiness {
+        crate::poller::PollReadiness {
             state,
             router_connected: state == PollReadinessState::Ready,
             consecutive_failures: 0,

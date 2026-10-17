@@ -2,7 +2,7 @@ use crate::auth::AuthSecurity;
 use crate::config_store::MergedConfig;
 use crate::db::TrafficDb;
 use crate::oidc::OidcManager;
-use crate::poller::engine::PollEngineControl;
+use crate::poller::CoordinatorControl;
 use crate::secrets::SecretCipher;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,7 @@ pub struct AppState {
     pub last_snapshot: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
     /// SQLite traffic history database.
     pub traffic_db: Arc<TrafficDb>,
-    /// Shared probe target list — hot-reloaded on API changes, read by PollEngine.
+    /// Shared probe target list — hot-reloaded on API changes, read by the probe service.
     pub probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
     /// Credential encryption context loaded from the deployment secret.
     pub secret_cipher: Arc<SecretCipher>,
@@ -44,8 +44,8 @@ pub struct AppState {
     pub setup_token_lock: Mutex<()>,
     /// Stops the loopback setup listener after initial setup succeeds.
     pub setup_shutdown_tx: watch::Sender<bool>,
-    /// Poller readiness and shutdown control owned by the process supervisor.
-    pub poller_control: PollEngineControl,
+    /// Device coordinator readiness and shutdown control owned by the process supervisor.
+    pub device_coordinator: CoordinatorControl,
     /// Process-wide shutdown notification used by upgraded WebSocket sessions.
     pub shutdown_tx: watch::Sender<bool>,
     /// Bounds expensive historical traffic queries independently of request count.

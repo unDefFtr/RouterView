@@ -1,46 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Timelike};
-use futures_util::{stream, FutureExt, StreamExt};
+use futures_util::FutureExt;
 use serde::Serialize;
-use tokio::sync::{broadcast, watch, RwLock};
-use tokio::task::JoinSet;
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tracing::{debug, error, info, warn};
 
+use super::coordinator::DeviceRuntimeSpec;
+use super::services::ProbeServiceHandle;
 use crate::backends::{
     InterfaceEntry, RouterBackend, RouterConnectionConfig, RouterData, RouterType,
 };
-use crate::config_store::MergedConfig;
 use crate::db::{
-    CounterCheckpointInput, DatabaseError, ManagedRouterBinding, TrafficDb, TrafficGapInput,
-    TrafficQuality, TrafficQuery, TrafficSampleInput,
+    CounterCheckpointInput, DatabaseError, TrafficDb, TrafficGapInput, TrafficQuality,
+    TrafficQuery, TrafficSampleInput,
 };
 use crate::error::AppError;
 use crate::ws::protocol::*;
 
-/// Per-round network quality assessment derived from all probe results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeQuality {
-    /// All or majority of targets reachable with acceptable latency.
-    Good,
-    /// A significant fraction of targets show poor latency or are unreachable,
-    /// but the network is still functional.
-    Degraded,
-    /// Majority of targets unreachable — likely a link-down or ISP outage.
-    Down,
-}
-
-/// Parameters for multi-ping probing.
-const PING_COUNT: usize = 3;
-const PING_GAP_MS: u64 = 200;
-const PING_TIMEOUT_SECS: u64 = 2;
-pub(crate) const MAX_PROBE_TARGETS: usize = 32;
-const MAX_CONCURRENT_PROBES: usize = 4;
 const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 const AGGREGATE_INTERFACE_KEY: &str = "__aggregate__";
 const EXACT_TRAFFIC_SOURCE: &str = "routeros-counter";
@@ -97,7 +79,7 @@ pub enum PollReadinessState {
     Stopped,
 }
 
-/// Observable poller health for a future readiness endpoint or supervisor.
+/// Observable health of one device worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PollReadiness {
     pub state: PollReadinessState,
@@ -109,67 +91,50 @@ pub struct PollReadiness {
     pub last_error: Option<String>,
 }
 
-/// Handle used by the process supervisor to inspect and stop the poller.
-#[derive(Clone)]
-pub struct PollEngineControl {
-    readiness_tx: watch::Sender<PollReadiness>,
-    shutdown_tx: watch::Sender<bool>,
-}
-
-impl PollEngineControl {
-    pub fn readiness(&self) -> PollReadiness {
-        self.readiness_tx.borrow().clone()
-    }
-
-    #[cfg(test)]
-    pub fn subscribe_readiness(&self) -> watch::Receiver<PollReadiness> {
-        self.readiness_tx.subscribe()
-    }
-
-    pub fn request_shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
-    }
-
-    pub fn shutdown_requested(&self) -> bool {
-        *self.shutdown_tx.borrow()
-    }
-
-    pub fn report_unexpected_exit(&self, message: impl Into<String>) {
-        let previous = self.readiness_tx.borrow().clone();
-        self.readiness_tx.send_replace(PollReadiness {
-            state: PollReadinessState::Stopped,
+impl PollReadiness {
+    pub(crate) fn starting() -> Self {
+        Self {
+            state: PollReadinessState::Starting,
             router_connected: false,
-            consecutive_failures: previous.consecutive_failures.saturating_add(1),
-            last_successful_poll: previous.last_successful_poll,
-            last_successful_at: previous.last_successful_at,
-            last_error: Some(message.into()),
-        });
+            consecutive_failures: 0,
+            last_successful_poll: None,
+            last_successful_at: None,
+            last_error: None,
+        }
+    }
+
+    pub(crate) fn stopped(message: impl Into<String>) -> Self {
+        let mut readiness = Self::starting();
+        readiness.state = PollReadinessState::Stopped;
+        readiness.last_error = Some(message.into());
+        readiness
     }
 }
 
-/// The poll engine runs on a configurable interval, fetches data from
-/// the router backend, transforms it into dashboard structures,
-/// diffs against the previous snapshot, and broadcasts changes to
-/// all connected WebSocket clients.
-pub struct PollEngine {
-    /// Router backend — None when unconfigured or unreachable.
-    client: Option<Box<dyn RouterBackend>>,
-    /// Last connection params that produced a working client.
-    /// Includes transport policy so connection parameter changes rebuild the client.
-    last_conn_params: (RouterType, String, u16, String, String, String, bool, bool),
-    config: Arc<RwLock<MergedConfig>>,
+#[derive(Debug)]
+pub(crate) enum WorkerCommand {
+    SetPollInterval(Duration),
+    ReplaceRuntime(DeviceRuntimeSpec),
+    Stop,
+}
+
+/// One independent device runtime. It owns the Adapter instance, connection
+/// version, reconnect/backoff state, polling timer, counter baselines, snapshot
+/// diff cache, live traffic buffers and readiness.
+pub(crate) struct DeviceWorker {
+    spec: DeviceRuntimeSpec,
+    connector: BackendConnector,
+    traffic_db: Arc<TrafficDb>,
     broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
-    /// Shared snapshot cache — written after every poll, read by new WS clients.
     snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
+    probe_state: ProbeServiceHandle,
+    client: Option<Box<dyn RouterBackend>>,
     /// Previous poll's interface byte counters, keyed by interface name.
     prev_counters: HashMap<String, (u64, u64)>,
     /// Router uptime paired with `prev_counters` for reboot detection.
     prev_uptime_seconds: Option<u64>,
     /// Completion time of the previous successful sample.
     last_successful_sample_at: Option<Instant>,
-    /// Router identity that owns the in-memory dashboard and counter state.
-    active_router_id: Option<i64>,
-    bound_identity: Option<ManagedRouterBinding>,
     /// Per-interface durable counter baselines. Entries advance only after the
     /// corresponding sample/gap and checkpoint transaction succeeds.
     exact_counter_baselines: HashMap<i64, CounterBaseline>,
@@ -181,21 +146,6 @@ pub struct PollEngine {
     traffic_history: Vec<TrafficPoint>,
     /// Per-WAN traffic history buffers, keyed by WAN interface name.
     wan_traffic_history: HashMap<String, Vec<TrafficPoint>>,
-    /// Latency probe targets — shared with API handlers for hot-reload.
-    probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
-    /// Latency classification thresholds from config.
-    latency_good_ms: f64,
-    latency_poor_ms: f64,
-    /// Latency probe results from last probe cycle.
-    last_probe_results: Vec<LatencyProbe>,
-    /// Stability tracking: rolling window of probe quality assessments.
-    stability_history: Vec<ProbeQuality>,
-    /// SQLite traffic history database.
-    traffic_db: Arc<TrafficDb>,
-    /// Poll count for periodic DB maintenance.
-    poll_count: u64,
-    /// Latched until the next successful rollup and retention cycle.
-    maintenance_error: Option<String>,
     /// Consecutive failed reconnect attempts.
     reconnect_failures: u32,
     /// Earliest time another reconnect may be attempted.
@@ -203,89 +153,45 @@ pub struct PollEngine {
     /// Consecutive fetch/poll failures exposed through readiness.
     consecutive_poll_failures: u32,
     readiness_tx: watch::Sender<PollReadiness>,
-    shutdown_tx: watch::Sender<bool>,
+    command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
+    stop_rx: watch::Receiver<bool>,
 }
 
-impl PollEngine {
-    pub async fn new(
-        config: Arc<RwLock<MergedConfig>>,
+impl DeviceWorker {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        spec: DeviceRuntimeSpec,
+        connector: BackendConnector,
+        traffic_db: Arc<TrafficDb>,
         broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<RwLock<Option<Arc<DashboardSnapshot>>>>,
-        traffic_db: Arc<TrafficDb>,
-        bound_identity: Option<ManagedRouterBinding>,
-        probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
+        probe_state: ProbeServiceHandle,
+        readiness_tx: watch::Sender<PollReadiness>,
+        command_rx: mpsc::UnboundedReceiver<WorkerCommand>,
+        stop_rx: watch::Receiver<bool>,
     ) -> Self {
-        let (conn_params, latency_good_ms, latency_poor_ms) = {
-            let cfg = config.read().await;
-            (
-                (
-                    cfg.router_type,
-                    cfg.router_host.clone(),
-                    cfg.router_port,
-                    cfg.router_scheme.clone(),
-                    cfg.router_username.clone(),
-                    cfg.router_password.clone(),
-                    cfg.accept_invalid_certs,
-                    cfg.allow_insecure_router_http,
-                ),
-                cfg.latency_good_ms as f64,
-                cfg.latency_poor_ms as f64,
-            )
-        };
-
-        let msg = Arc::new(ServerMessage::ConnectionStatus {
-            connected: false,
-            last_poll: None,
-        });
-        let _ = broadcast_tx.send(msg);
-
-        let initial_readiness = PollReadiness {
-            state: PollReadinessState::Starting,
-            router_connected: false,
-            consecutive_failures: 0,
-            last_successful_poll: None,
-            last_successful_at: None,
-            last_error: None,
-        };
-        let (readiness_tx, _) = watch::channel(initial_readiness);
-        let (shutdown_tx, _) = watch::channel(false);
-
         Self {
-            client: None,
-            last_conn_params: conn_params,
-            config,
+            spec,
+            connector,
+            traffic_db,
             broadcast_tx,
             snapshot_cache,
+            probe_state,
+            client: None,
             prev_counters: HashMap::new(),
             prev_uptime_seconds: None,
             last_successful_sample_at: None,
-            active_router_id: None,
-            bound_identity,
             exact_counter_baselines: HashMap::new(),
             prev_snapshot: None,
             first_poll: true,
             traffic_history: Vec::with_capacity(7200),
             wan_traffic_history: HashMap::new(),
-            probe_targets,
-            last_probe_results: Vec::new(),
-            stability_history: Vec::with_capacity(60),
-            traffic_db,
-            poll_count: 0,
-            maintenance_error: None,
-            latency_good_ms,
-            latency_poor_ms,
             reconnect_failures: 0,
             reconnect_not_before: Instant::now(),
             consecutive_poll_failures: 0,
             readiness_tx,
-            shutdown_tx,
-        }
-    }
-
-    pub fn control(&self) -> PollEngineControl {
-        PollEngineControl {
-            readiness_tx: self.readiness_tx.clone(),
-            shutdown_tx: self.shutdown_tx.clone(),
+            command_rx,
+            stop_rx,
         }
     }
 
@@ -293,27 +199,6 @@ impl PollEngine {
         self.prev_counters.clear();
         self.prev_uptime_seconds = None;
         self.last_successful_sample_at = None;
-    }
-
-    async fn switch_router_scope(&mut self, router_id: i64) {
-        if self.active_router_id == Some(router_id) {
-            return;
-        }
-
-        if let Some(previous) = self.active_router_id {
-            info!(
-                previous_router_id = previous,
-                router_id, "Router identity changed; clearing router-scoped state"
-            );
-        }
-        self.active_router_id = Some(router_id);
-        self.clear_counter_baseline();
-        self.exact_counter_baselines.clear();
-        self.prev_snapshot = None;
-        self.first_poll = true;
-        self.traffic_history.clear();
-        self.wan_traffic_history.clear();
-        *self.snapshot_cache.write().await = None;
     }
 
     fn schedule_reconnect(&mut self) {
@@ -388,105 +273,38 @@ impl PollEngine {
         });
     }
 
-    /// Attempt to rebuild the router client from current config.
-    /// Returns true if a new client was created.
-    async fn try_reconnect(&mut self, cfg: &MergedConfig) -> bool {
-        if self.bound_identity.is_none() || !cfg.has_connection_config() {
-            self.client = None;
-            self.clear_counter_baseline();
-            self.mark_connection_failure("router credentials are not configured".into());
-            return false;
-        }
-        let current_params = (
-            cfg.router_type,
-            cfg.router_host.clone(),
-            cfg.router_port,
-            cfg.router_scheme.clone(),
-            cfg.router_username.clone(),
-            cfg.router_password.clone(),
-            cfg.accept_invalid_certs,
-            cfg.allow_insecure_router_http,
+    fn apply_runtime_replacement(&mut self, spec: DeviceRuntimeSpec) {
+        info!(
+            device_id = %spec.device_id,
+            host = %spec.connection.host,
+            port = spec.connection.port,
+            scheme = %spec.connection.scheme,
+            "Device worker: connection configuration changed; replacing Adapter"
         );
-
-        // Only reconnect if connection params actually changed or we have no client
-        let params_changed = self.last_conn_params != current_params;
-        if !params_changed && self.client.is_some() {
-            return false;
-        }
-
-        if params_changed {
-            self.client = None;
-            self.clear_counter_baseline();
-            self.reconnect_failures = 0;
-            self.reconnect_not_before = Instant::now();
-        } else if Instant::now() < self.reconnect_not_before {
-            debug!(
-                "Poll engine: reconnect deferred for {:?}",
-                self.reconnect_not_before
-                    .saturating_duration_since(Instant::now())
-            );
-            return false;
-        }
-
-        if params_changed {
-            let host = &current_params.1;
-            let port = current_params.2;
-            let scheme = &current_params.3;
-            info!("Poll engine: config changed, reconnecting to {host}:{port} ({scheme})");
-        }
-
-        let conn_config = RouterConnectionConfig {
-            router_type: cfg.router_type,
-            host: cfg.router_host.clone(),
-            port: cfg.router_port,
-            scheme: cfg.router_scheme.clone(),
-            username: cfg.router_username.clone(),
-            password: cfg.router_password.clone(),
-            accept_invalid_certs: cfg.accept_invalid_certs,
-            allow_insecure_http: cfg.allow_insecure_router_http,
-        };
-        match connect_backend(&conn_config).await {
-            Ok(c) => {
-                info!("Poll engine: reconnected to router successfully");
-                self.client = Some(c);
-                self.last_conn_params = current_params;
-                self.first_poll = true; // force full snapshot
-                self.reconnect_failures = 0;
-                self.reconnect_not_before = Instant::now();
-                true
-            }
-            Err(e) => {
-                self.schedule_reconnect();
-                warn!(
-                    "Poll engine: reconnect failed ({e}); next attempt in {:?}",
-                    self.reconnect_not_before
-                        .saturating_duration_since(Instant::now())
-                );
-                if params_changed {
-                    self.last_conn_params = current_params; // don't retry same params on every tick
-                }
-                self.mark_connection_failure(e.to_string());
-                false
-            }
-        }
+        self.spec = spec;
+        self.client = None;
+        self.clear_counter_baseline();
+        self.reconnect_failures = 0;
+        self.reconnect_not_before = Instant::now();
+        self.first_poll = true;
     }
 
-    /// Run the poll loop indefinitely. Reads config intervals on each
-    /// iteration so changes take effect without restart.
-    pub async fn run(mut self) {
-        let (poll_secs, probe_secs) = {
-            let cfg = self.config.read().await;
-            (cfg.poll_interval_secs, cfg.probe_interval_secs)
-        };
+    pub(crate) async fn run(mut self) {
+        let msg = Arc::new(ServerMessage::ConnectionStatus {
+            connected: false,
+            last_poll: None,
+        });
+        let _ = self.broadcast_tx.send(msg);
 
-        info!("Poll engine started: poll={poll_secs}s, probe={probe_secs}s");
+        info!(
+            device_id = %self.spec.device_id,
+            router_id = self.spec.binding.router_id,
+            poll_secs = self.spec.poll_interval.as_secs_f64(),
+            "Device worker started"
+        );
 
-        // Use sleep-based polling so interval changes hot-reload
         let mut next_poll = tokio::time::Instant::now();
-        let mut next_probe = tokio::time::Instant::now();
-        let mut probe_tasks = JoinSet::new();
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
-        if *shutdown_rx.borrow() {
+        if *self.stop_rx.borrow() {
             self.mark_stopped();
             return;
         }
@@ -494,114 +312,52 @@ impl PollEngine {
         loop {
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(next_poll) => {
-                    if AssertUnwindSafe(self.poll_tick()).catch_unwind().await.is_err() {
-                        error!("Poll tick panicked; isolating failure and rebuilding the router client");
-                        self.mark_poll_failure("poll tick panicked".to_string());
-                    }
-                    let secs = {
-                        let cfg = self.config.read().await;
-                        cfg.poll_interval_secs
-                    };
-                    next_poll = tokio::time::Instant::now() + Duration::from_secs(secs);
-                }
-                result = probe_tasks.join_next(), if !probe_tasks.is_empty() => {
-                    match result {
-                        Some(Ok(results)) => {
-                            if AssertUnwindSafe(self.record_probe_results(results))
-                                .catch_unwind()
-                                .await
-                                .is_err()
-                            {
-                                error!("Probe result processing panicked; continuing poll supervision");
-                            }
-                        }
-                        Some(Err(error)) if error.is_cancelled() => {
-                            debug!("Probe batch was cancelled");
-                        }
-                        Some(Err(error)) => {
-                            error!("Probe batch task failed: {error}");
-                        }
-                        None => {}
-                    }
-                }
-                _ = tokio::time::sleep_until(next_probe) => {
-                    let (targets, configured_targets) = {
-                        let targets = self.probe_targets.read().await;
-                        (
-                            targets.iter().take(MAX_PROBE_TARGETS).cloned().collect(),
-                            targets.len(),
-                        )
-                    };
-                    let (good_ms, poor_ms, secs) = {
-                        let cfg = self.config.read().await;
-                        (
-                            cfg.latency_good_ms as f64,
-                            cfg.latency_poor_ms as f64,
-                            cfg.probe_interval_secs,
-                        )
-                    };
-                    self.latency_good_ms = good_ms;
-                    self.latency_poor_ms = poor_ms;
-                    if configured_targets > MAX_PROBE_TARGETS {
-                        warn!(
-                            configured = configured_targets,
-                            limit = MAX_PROBE_TARGETS,
-                            "Probe target limit exceeded; probing only the first targets"
-                        );
-                    }
-                    if start_probe_batch(
-                        &mut probe_tasks,
-                        targets,
-                        self.latency_good_ms,
-                        self.latency_poor_ms,
-                    ) {
-                        debug!("Started latency probe batch");
-                    } else {
-                        debug!("Probe batch still running; skipped overlapping cycle");
-                    }
-                    next_probe = tokio::time::Instant::now() + Duration::from_secs(secs);
-                }
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        info!("Poll engine shutdown requested");
+                changed = self.stop_rx.changed() => {
+                    if changed.is_err() || *self.stop_rx.borrow() {
+                        info!(device_id = %self.spec.device_id, "Device worker shutdown requested");
                         break;
                     }
                 }
+                command = self.command_rx.recv() => {
+                    match command {
+                        Some(WorkerCommand::SetPollInterval(interval)) => {
+                            self.spec.poll_interval = interval;
+                            next_poll = tokio::time::Instant::now() + interval;
+                        }
+                        Some(WorkerCommand::ReplaceRuntime(spec)) => {
+                            self.apply_runtime_replacement(spec);
+                            next_poll = tokio::time::Instant::now();
+                        }
+                        Some(WorkerCommand::Stop) | None => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(next_poll) => {
+                    if AssertUnwindSafe(self.poll_tick())
+                        .catch_unwind()
+                        .await
+                        .is_err()
+                    {
+                        error!(
+                            device_id = %self.spec.device_id,
+                            "Poll tick panicked; isolating failure and rebuilding the router client"
+                        );
+                        self.mark_poll_failure("poll tick panicked".to_string());
+                    }
+                    next_poll = tokio::time::Instant::now() + self.spec.poll_interval;
+                }
             }
         }
 
-        shutdown_probe_tasks(&mut probe_tasks).await;
         self.mark_stopped();
     }
 
-    /// Execute one poll cycle: fetch, transform, diff, broadcast.
-    /// If no router backend is available, try reconnecting and broadcast
-    /// disconnected status until the user configures connection params.
+    /// Execute one poll cycle: fetch, transform, persist, diff and broadcast.
     async fn poll_tick(&mut self) {
-        // Serialize singleton config replacement with fetch, persistence and
-        // publication. The future multi-worker coordinator owns finer fencing.
-        let config = self.config.clone();
-        let cfg = config.read().await;
-        match self.traffic_db.singleton_runtime_binding(false) {
-            Ok(binding) => {
-                if binding != self.bound_identity {
-                    self.client = None;
-                    self.clear_counter_baseline();
-                    self.exact_counter_baselines.clear();
-                    self.bound_identity = binding;
-                }
-            }
-            Err(error) => {
-                self.client = None;
-                self.mark_storage_failure(format!("managed binding unavailable: {error}"));
+        if !self.try_connect().await {
+            if *self.stop_rx.borrow() {
                 return;
             }
-        }
-        self.try_reconnect(&cfg).await;
-
-        if self.client.is_none() {
-            debug!("Poll tick skipped — no router connection");
+            debug!(device_id = %self.spec.device_id, "Poll tick skipped - no router connection");
             let msg = Arc::new(ServerMessage::ConnectionStatus {
                 connected: false,
                 last_poll: Some(chrono::Utc::now().to_rfc3339()),
@@ -611,22 +367,18 @@ impl PollEngine {
         }
 
         match self.fetch_and_transform().await {
-            Ok(PollSnapshot {
+            Ok(Some(PollSnapshot {
                 snapshot,
-                mut storage_errors,
-            }) => {
-                // Update latency probes with latest results
+                storage_errors,
+            })) => {
                 let mut snapshot = snapshot;
-                snapshot.latency_probes = self.last_probe_results.clone();
+                let probe_snapshot = self.probe_state.snapshot().await;
+                snapshot.latency_probes = probe_snapshot.results;
+                snapshot.stability = probe_snapshot.stability;
 
-                // Build ISP stability from history
-                snapshot.stability = self.build_stability(cfg.probe_interval_secs);
-
-                // ── Traffic history: push latest point, prune to 6h window ──
-                // Clone out the point first to release the immutable borrow on
-                // snapshot.traffic.points before we overwrite it below.
+                // Traffic history: push the latest point and prune to the 6h window.
                 let latest_pt = { snapshot.traffic.points.first().cloned() };
-                if let Some(ref pt) = latest_pt {
+                if let Some(pt) = &latest_pt {
                     self.traffic_history.push(pt.clone());
                     let cutoff = chrono::Utc::now() - chrono::Duration::hours(6);
                     self.traffic_history.retain(|p| {
@@ -637,9 +389,8 @@ impl PollEngine {
                     snapshot.traffic.points = self.traffic_history.clone();
                 }
 
-                // ── Per-WAN traffic history ──────────────────────
                 for wan_pt in &snapshot.wan_traffic_points {
-                    if let Some(ref wan_name) = wan_pt.wan_name {
+                    if let Some(wan_name) = &wan_pt.wan_name {
                         let buffer = self
                             .wan_traffic_history
                             .entry(wan_name.clone())
@@ -654,55 +405,23 @@ impl PollEngine {
                     }
                 }
 
-                // Periodic DB maintenance: transactional exact-byte rollup and retention.
-                self.poll_count += 1;
-                if self.poll_count.is_multiple_of(60) {
-                    let (raw_days, total_days) = (
-                        cfg.db_raw_retention_days as i64,
-                        cfg.db_total_retention_days as i64,
-                    );
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    let raw_cutoff = now_ms.saturating_sub(raw_days.saturating_mul(86_400_000));
-                    let total_cutoff = now_ms.saturating_sub(total_days.saturating_mul(86_400_000));
-                    let mut maintenance_errors = Vec::new();
-                    match self.traffic_db.rollup_exact_samples(raw_cutoff, 60_000) {
-                        Ok(deleted) if deleted > 0 => {
-                            info!(
-                                deleted,
-                                "Rolled exact traffic samples into one-minute buckets"
-                            )
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            maintenance_errors.push(format!("traffic rollup failed: {error}"))
-                        }
-                    }
-                    if let Err(error) = self.traffic_db.prune_exact_history(total_cutoff) {
-                        maintenance_errors.push(format!("traffic retention failed: {error}"));
-                    }
-                    self.maintenance_error =
-                        (!maintenance_errors.is_empty()).then(|| maintenance_errors.join("; "));
-                }
-                if let Some(error) = &self.maintenance_error {
-                    storage_errors.push(error.clone());
-                }
-
                 // Apply the authoritative overrides under the same publication
                 // lock used by override mutations, so an older poll cannot undo them.
                 let cache = self.snapshot_cache.clone();
                 let mut cached_snapshot = cache.write().await;
-                if let Some(binding) = self.bound_identity {
-                    crate::db::apply_device_overrides(
-                        &mut snapshot.wifi,
-                        &self.traffic_db,
-                        binding.router_id,
-                    );
-                }
+                crate::db::apply_device_overrides(
+                    &mut snapshot.wifi,
+                    &self.traffic_db,
+                    self.spec.binding.router_id,
+                );
                 *cached_snapshot = Some(Arc::new(snapshot.clone()));
+                drop(cached_snapshot);
 
                 if self.first_poll {
-                    // First poll: send full snapshot
-                    info!("First poll successful — sending snapshot");
+                    info!(
+                        device_id = %self.spec.device_id,
+                        "First poll successful - sending snapshot"
+                    );
                     let msg = Arc::new(ServerMessage::Snapshot {
                         data: snapshot.clone(),
                     });
@@ -710,10 +429,9 @@ impl PollEngine {
                     self.first_poll = false;
                     self.prev_snapshot = Some(snapshot);
                 } else {
-                    // Subsequent poll: diff and send update
                     if let Some(prev) = &self.prev_snapshot {
-                        let update = self.diff_snapshots(prev, &snapshot);
-                        if self.has_changes(&update) {
+                        let update = diff_snapshots(prev, &snapshot);
+                        if has_changes(&update) {
                             let msg = Arc::new(ServerMessage::Update { data: update });
                             let _ = self.broadcast_tx.send(msg);
                         }
@@ -727,8 +445,9 @@ impl PollEngine {
                     self.mark_storage_failure(storage_errors.join("; "));
                 }
             }
+            Ok(None) => {}
             Err(e) => {
-                warn!("Poll failed: {e}");
+                warn!(device_id = %self.spec.device_id, "Poll failed: {e}");
                 self.mark_poll_failure(e.to_string());
                 let msg = Arc::new(ServerMessage::ConnectionStatus {
                     connected: false,
@@ -739,58 +458,96 @@ impl PollEngine {
         }
     }
 
-    async fn record_probe_results(&mut self, results: Vec<LatencyProbe>) {
-        // ── Three-state quality classification ──
-        let quality = classify_probe_quality(&results);
-        self.stability_history.push(quality);
-
-        // ── Dynamic window: keep ~30 min worth of history ──
-        let probe_interval = {
-            let cfg = self.config.read().await;
-            cfg.probe_interval_secs
-        };
-        let max_entries = (30 * 60 / probe_interval as usize).clamp(10, 120);
-        while self.stability_history.len() > max_entries {
-            self.stability_history.remove(0);
+    /// Attempt to connect using this worker's immutable connection version.
+    async fn try_connect(&mut self) -> bool {
+        if self.client.is_some() {
+            return true;
+        }
+        if self.spec.connection.password.is_empty() {
+            self.mark_connection_failure("router credentials are not configured".into());
+            return false;
+        }
+        if *self.stop_rx.borrow() {
+            return false;
+        }
+        if Instant::now() < self.reconnect_not_before {
+            debug!(
+                device_id = %self.spec.device_id,
+                "Device worker: reconnect deferred for {:?}",
+                self.reconnect_not_before
+                    .saturating_duration_since(Instant::now())
+            );
+            return false;
         }
 
-        let ok = results.iter().filter(|r| r.latency_ms.is_some()).count();
-        let total = results.len();
-        debug!(
-            "Probe complete: {}/{} reachable, quality={:?}",
-            ok, total, quality,
-        );
+        let connector = self.connector.clone();
+        let connection = self.spec.connection.clone();
+        let connect = connector(connection);
+        let result = tokio::select! {
+            biased;
+            _ = self.stop_rx.changed() => {
+                return false;
+            }
+            result = connect => result,
+        };
 
-        self.last_probe_results = results;
+        match result {
+            Ok(client) => {
+                info!(
+                    device_id = %self.spec.device_id,
+                    host = %self.spec.connection.host,
+                    port = self.spec.connection.port,
+                    scheme = %self.spec.connection.scheme,
+                    "Device worker connected to router"
+                );
+                self.client = Some(client);
+                self.first_poll = true;
+                self.reconnect_failures = 0;
+                self.reconnect_not_before = Instant::now();
+                true
+            }
+            Err(error) => {
+                self.schedule_reconnect();
+                warn!(
+                    device_id = %self.spec.device_id,
+                    "Device worker reconnect failed ({error}); next attempt in {:?}",
+                    self.reconnect_not_before
+                        .saturating_duration_since(Instant::now())
+                );
+                self.mark_connection_failure(error.to_string());
+                false
+            }
+        }
     }
 
-    /// Fetch all router data and transform into a snapshot.
-    /// Only called when `self.client` is `Some`.
-    async fn fetch_and_transform(&mut self) -> Result<PollSnapshot, AppError> {
-        // Fetch all data via the backend trait — parallelization is internal
-        let data = self
+    /// Fetch all router data and transform it into a snapshot.
+    /// `Ok(None)` means cancellation, not a router failure.
+    async fn fetch_and_transform(&mut self) -> Result<Option<PollSnapshot>, AppError> {
+        let fetch = self
             .client
             .as_ref()
             .expect("client must be Some when fetch_and_transform is called")
-            .fetch_all()
-            .await?;
+            .fetch_all();
+        let data = tokio::select! {
+            biased;
+            _ = self.stop_rx.changed() => {
+                return Ok(None);
+            }
+            result = fetch => result?,
+        };
         let sampled_at = data.counter_sample_time.monotonic;
         let sampled_at_ms = data.counter_sample_time.unix_ms;
 
         let mut storage_errors = Vec::new();
         let mut monthly_usage_gb = 0.0;
-        let fallback_target = self.last_conn_params.1.clone();
-        let binding = self.bound_identity.ok_or_else(|| {
-            AppError::InvalidData("poller has no pre-bound managed identity".into())
-        })?;
         match self.traffic_db.resolve_router(
-            binding,
+            self.spec.binding,
             data.system.hardware_identity.as_deref(),
-            &fallback_target,
+            &self.spec.connection.host,
             sampled_at_ms,
         ) {
             Ok(router) => {
-                self.switch_router_scope(router.id).await;
+                debug_assert_eq!(router.id, self.spec.binding.router_id);
                 let wan_names = crate::poller::transform::wan_interface_names(&data);
                 match persist_exact_traffic(
                     &self.traffic_db,
@@ -820,15 +577,12 @@ impl PollEngine {
             }
             Err(error) => {
                 storage_errors.push(format!("router identity persistence failed: {error}"));
-                if self.active_router_id.take().is_some() {
-                    self.clear_counter_baseline();
-                    self.exact_counter_baselines.clear();
-                    self.prev_snapshot = None;
-                    self.first_poll = true;
-                    self.traffic_history.clear();
-                    self.wan_traffic_history.clear();
-                    *self.snapshot_cache.write().await = None;
-                }
+                self.clear_counter_baseline();
+                self.exact_counter_baselines.clear();
+                self.prev_snapshot = None;
+                self.first_poll = true;
+                self.traffic_history.clear();
+                self.wan_traffic_history.clear();
             }
         }
 
@@ -836,7 +590,6 @@ impl PollEngine {
             .last_successful_sample_at
             .map(|previous| sampled_at.saturating_duration_since(previous).as_secs_f64());
 
-        // ── Snapshot current byte counters for next tick's rate calculation ──
         let current_counters: HashMap<String, (u64, u64)> = data
             .interfaces
             .iter()
@@ -844,7 +597,6 @@ impl PollEngine {
             .collect();
         let current_uptime_seconds = data.system.uptime_seconds;
 
-        // Count DHCP leases for IP allocations
         let ip_allocations = data
             .dhcp_leases
             .iter()
@@ -862,7 +614,7 @@ impl PollEngine {
         let mut snapshot = crate::poller::transform::to_dashboard_snapshot(
             data,
             previous_sample,
-            Vec::new(), // Will be filled in poll_tick
+            Vec::new(),
             IspStability {
                 online_rate: 100.0,
                 segments: vec![],
@@ -877,173 +629,94 @@ impl PollEngine {
         self.prev_uptime_seconds = current_uptime_seconds;
         self.last_successful_sample_at = Some(sampled_at);
 
-        // Update IP allocations in gateway info
         snapshot.gateway.ip_allocations = ip_allocations;
 
-        Ok(PollSnapshot {
+        Ok(Some(PollSnapshot {
             snapshot,
             storage_errors,
-        })
+        }))
     }
+}
 
-    /// Compute a shallow diff between two snapshots.
-    ///
-    /// Only fields that changed are included in the update.
-    fn diff_snapshots(
-        &self,
-        prev: &DashboardSnapshot,
-        current: &DashboardSnapshot,
-    ) -> DashboardUpdate {
-        let traffic = current.traffic.points.last().cloned();
+/// Compute a shallow diff between two snapshots.
+fn diff_snapshots(prev: &DashboardSnapshot, current: &DashboardSnapshot) -> DashboardUpdate {
+    let traffic = current.traffic.points.last().cloned();
 
-        DashboardUpdate {
-            system: if prev.system != current.system {
-                Some(current.system.clone())
-            } else {
-                None
-            },
-            gateway: if prev.gateway != current.gateway {
-                Some(current.gateway.clone())
-            } else {
-                None
-            },
-            interfaces: if prev.interfaces != current.interfaces {
-                Some(current.interfaces.clone())
-            } else {
-                None
-            },
-            isp: if prev.isp != current.isp {
-                Some(current.isp.clone())
-            } else {
-                None
-            },
-            traffic,
-            latency_probes: if prev.latency_probes != current.latency_probes {
-                Some(current.latency_probes.clone())
-            } else {
-                None
-            },
-            wifi: if prev.wifi != current.wifi {
-                Some(current.wifi.clone())
-            } else {
-                None
-            },
-            stability: if prev.stability != current.stability {
-                Some(current.stability.clone())
-            } else {
-                None
-            },
-            interface_statuses: if prev.interface_statuses != current.interface_statuses {
-                Some(current.interface_statuses.clone())
-            } else {
-                None
-            },
-            timestamp: current.timestamp.clone(),
-            wans: if prev.wans != current.wans {
-                Some(current.wans.clone())
-            } else {
-                None
-            },
-            wans_isp: if prev.wans_isp != current.wans_isp {
-                Some(current.wans_isp.clone())
-            } else {
-                None
-            },
-            wan_traffic_points: if !current.wan_traffic_points.is_empty() {
-                Some(current.wan_traffic_points.clone())
-            } else {
-                None
-            },
-        }
+    DashboardUpdate {
+        system: if prev.system != current.system {
+            Some(current.system.clone())
+        } else {
+            None
+        },
+        gateway: if prev.gateway != current.gateway {
+            Some(current.gateway.clone())
+        } else {
+            None
+        },
+        interfaces: if prev.interfaces != current.interfaces {
+            Some(current.interfaces.clone())
+        } else {
+            None
+        },
+        isp: if prev.isp != current.isp {
+            Some(current.isp.clone())
+        } else {
+            None
+        },
+        traffic,
+        latency_probes: if prev.latency_probes != current.latency_probes {
+            Some(current.latency_probes.clone())
+        } else {
+            None
+        },
+        wifi: if prev.wifi != current.wifi {
+            Some(current.wifi.clone())
+        } else {
+            None
+        },
+        stability: if prev.stability != current.stability {
+            Some(current.stability.clone())
+        } else {
+            None
+        },
+        interface_statuses: if prev.interface_statuses != current.interface_statuses {
+            Some(current.interface_statuses.clone())
+        } else {
+            None
+        },
+        timestamp: current.timestamp.clone(),
+        wans: if prev.wans != current.wans {
+            Some(current.wans.clone())
+        } else {
+            None
+        },
+        wans_isp: if prev.wans_isp != current.wans_isp {
+            Some(current.wans_isp.clone())
+        } else {
+            None
+        },
+        wan_traffic_points: if !current.wan_traffic_points.is_empty() {
+            Some(current.wan_traffic_points.clone())
+        } else {
+            None
+        },
     }
+}
 
-    /// Check if a differential update has any actual changes.
-    fn has_changes(&self, update: &DashboardUpdate) -> bool {
-        update.system.is_some()
-            || update.gateway.is_some()
-            || update.interfaces.is_some()
-            || update.isp.is_some()
-            || update.traffic.is_some()
-            || update.latency_probes.is_some()
-            || update.wifi.is_some()
-            || update.stability.is_some()
-            || update.interface_statuses.is_some()
-            || update.wans.is_some()
-            || update.wans_isp.is_some()
-            || update.wan_traffic_points.is_some()
-    }
-
-    /// Build ISP stability from rolling probe quality history.
-    ///
-    /// Produces three segments: Good (green), Degraded (amber), Down (gray).
-    /// Online rate counts Good + Degraded as "online" (degraded is still usable).
-    ///
-    /// `probe_interval_secs` is used to calculate the real time window.
-    fn build_stability(&self, probe_interval_secs: u64) -> IspStability {
-        let total = self.stability_history.len() as f64;
-        if total == 0.0 {
-            return IspStability {
-                online_rate: 100.0,
-                segments: vec![StabilitySegment {
-                    color: "#22c55e".into(),
-                    value: 30.0,
-                    label: Some("100%".into()),
-                }],
-                window_minutes: 30,
-            };
-        }
-
-        let good = self
-            .stability_history
-            .iter()
-            .filter(|s| matches!(s, ProbeQuality::Good))
-            .count() as f64;
-        let degraded = self
-            .stability_history
-            .iter()
-            .filter(|s| matches!(s, ProbeQuality::Degraded))
-            .count() as f64;
-        let down = self
-            .stability_history
-            .iter()
-            .filter(|s| matches!(s, ProbeQuality::Down))
-            .count() as f64;
-
-        // Online rate = Good + Degraded (degraded is still online, just degraded quality)
-        let online_rate = ((good + degraded) / total) * 100.0;
-
-        // Actual time window = history_entries × probe_interval
-        let window_minutes =
-            ((self.stability_history.len() as u64 * probe_interval_secs) / 60).max(1) as u32;
-
-        let segments = vec![
-            StabilitySegment {
-                color: "#22c55e".into(),
-                value: good,
-                label: Some(format!("{:.1}%", online_rate)),
-            },
-            StabilitySegment {
-                color: "#f59e0b".into(),
-                value: degraded,
-                label: if degraded > 0.0 {
-                    Some(format!("{:.0}", degraded))
-                } else {
-                    None
-                },
-            },
-            StabilitySegment {
-                color: "#6b7280".into(),
-                value: down,
-                label: None,
-            },
-        ];
-
-        IspStability {
-            online_rate,
-            segments,
-            window_minutes,
-        }
-    }
+/// Check if a differential update has any actual changes.
+fn has_changes(update: &DashboardUpdate) -> bool {
+    update.system.is_some()
+        || update.gateway.is_some()
+        || update.interfaces.is_some()
+        || update.isp.is_some()
+        || update.traffic.is_some()
+        || update.latency_probes.is_some()
+        || update.wifi.is_some()
+        || update.stability.is_some()
+        || update.interface_statuses.is_some()
+        || update.wans.is_some()
+        || update.wans_isp.is_some()
+        || update.wan_traffic_points.is_some()
 }
 
 fn persist_exact_traffic(
@@ -1501,281 +1174,29 @@ fn monthly_usage_gb_v4(
     Ok((download + upload) / 1_000_000_000.0)
 }
 
-// ═══════════════════════════════════════════════════════════════════
-// Backend Dispatch
-// ═══════════════════════════════════════════════════════════════════
-
 /// Create a backend instance based on the router type in the connection config.
-async fn connect_backend(
-    config: &RouterConnectionConfig,
+pub(crate) async fn connect_backend(
+    config: RouterConnectionConfig,
 ) -> Result<Box<dyn RouterBackend>, AppError> {
     use crate::backends::routeros::client::RouterOsClient;
 
     match config.router_type {
         RouterType::RouterOs => {
-            let client = RouterOsClient::connect(config).await?;
+            let client = RouterOsClient::connect(&config).await?;
             Ok(Box::new(client))
-        } // Future backends: add a match arm here
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// ICMP Latency Probe — real ping via surge-ping
-// ═══════════════════════════════════════════════════════════════════
-
-fn start_probe_batch(
-    tasks: &mut JoinSet<Vec<LatencyProbe>>,
-    mut targets: Vec<(String, String, String)>,
-    latency_good_ms: f64,
-    latency_poor_ms: f64,
-) -> bool {
-    if !tasks.is_empty() {
-        return false;
-    }
-    targets.truncate(MAX_PROBE_TARGETS);
-    tasks.spawn(async move {
-        debug!("Probe batch pinging {} targets", targets.len());
-        run_icmp_probes(&targets, latency_good_ms, latency_poor_ms).await
-    });
-    true
-}
-
-async fn shutdown_probe_tasks(tasks: &mut JoinSet<Vec<LatencyProbe>>) {
-    tasks.abort_all();
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            if !error.is_cancelled() {
-                error!("Probe batch failed during shutdown: {error}");
-            }
         }
     }
 }
 
-/// Run ICMP pings with a fixed socket/future concurrency limit.
-async fn run_icmp_probes(
-    targets: &[(String, String, String)],
-    latency_good_ms: f64,
-    latency_poor_ms: f64,
-) -> Vec<LatencyProbe> {
-    run_probe_futures(
-        targets,
-        latency_good_ms,
-        latency_poor_ms,
-        |name, host, category, good_ms, poor_ms| async move {
-            probe_one(&name, &host, &category, good_ms, poor_ms).await
-        },
-    )
-    .await
-}
+pub(crate) type BackendFuture =
+    Pin<Box<dyn Future<Output = Result<Box<dyn RouterBackend>, AppError>> + Send>>;
 
-async fn run_probe_futures<F, Fut>(
-    targets: &[(String, String, String)],
-    latency_good_ms: f64,
-    latency_poor_ms: f64,
-    probe: F,
-) -> Vec<LatencyProbe>
-where
-    F: Fn(String, String, String, f64, f64) -> Fut + Clone,
-    Fut: Future<Output = LatencyProbe>,
-{
-    let mut results = stream::iter(targets.iter().take(MAX_PROBE_TARGETS).cloned().enumerate())
-        .map(move |(index, (name, host, category))| {
-            let probe = probe.clone();
-            async move {
-                (
-                    index,
-                    probe(name, host, category, latency_good_ms, latency_poor_ms).await,
-                )
-            }
-        })
-        .buffer_unordered(MAX_CONCURRENT_PROBES)
-        .collect::<Vec<_>>()
-        .await;
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
-}
+/// Function used to construct one worker's Adapter. This is a construction seam,
+/// not a replacement for `RouterBackend`.
+pub type BackendConnector = Arc<dyn Fn(RouterConnectionConfig) -> BackendFuture + Send + Sync>;
 
-/// Send N ICMP pings to a host, collecting individual RTTs.
-///
-/// Returns a vector of latencies (in ms) for successful pings.
-/// Failed or timed-out pings are omitted.
-async fn send_n_pings(pinger: &mut surge_ping::Pinger, host: &str) -> Vec<f64> {
-    let mut latencies = Vec::with_capacity(PING_COUNT);
-    for seq in 0..PING_COUNT {
-        // First ping fires immediately; subsequent pings are spaced by PING_GAP_MS.
-        if seq > 0 {
-            tokio::time::sleep(Duration::from_millis(PING_GAP_MS)).await;
-        }
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(PING_TIMEOUT_SECS),
-            pinger.ping(surge_ping::PingSequence(seq as u16), &[0u8; 56]),
-        )
-        .await;
-
-        match result {
-            Ok(Ok((_packet, rtt))) => {
-                latencies.push(rtt.as_secs_f64() * 1000.0);
-            }
-            Ok(Err(ref e)) => {
-                debug!("Ping #{seq} to {host} failed: {e}");
-            }
-            Err(_) => {
-                debug!("Ping #{seq} to {host} timed out");
-            }
-        }
-    }
-    latencies
-}
-
-/// Ping a single target: resolve hostname → send N ICMP pings → majority-vote decision.
-async fn probe_one(
-    name: &str,
-    host: &str,
-    category: &str,
-    latency_good_ms: f64,
-    latency_poor_ms: f64,
-) -> LatencyProbe {
-    let down = || LatencyProbe {
-        target: name.to_string(),
-        host: host.to_string(),
-        latency_ms: None,
-        status: "down".to_string(),
-        category: category.to_string(),
-    };
-
-    let unknown = || LatencyProbe {
-        target: name.to_string(),
-        host: host.to_string(),
-        latency_ms: None,
-        status: "unknown".to_string(),
-        category: category.to_string(),
-    };
-
-    // Resolve hostname → IP
-    let ip = match resolve_host(host).await {
-        Some(ip) => ip,
-        None => return down(),
-    };
-
-    // Create ICMP client + pinger — choose ICMP kind based on resolved IP family
-    let config = match ip {
-        IpAddr::V4(_) => surge_ping::Config::new(),
-        IpAddr::V6(_) => surge_ping::Config::builder()
-            .kind(surge_ping::ICMP::V6)
-            .build(),
-    };
-    let client = match surge_ping::Client::new(&config) {
-        Ok(c) => c,
-        Err(e) => {
-            debug!("ICMP client failed for {host}: {e}");
-            return unknown();
-        }
-    };
-
-    let mut pinger = client.pinger(ip, surge_ping::PingIdentifier(0)).await;
-
-    let latencies = send_n_pings(&mut pinger, host).await;
-    let success = latencies.len();
-
-    // ── Majority-vote decision ──
-    if success > PING_COUNT / 2 {
-        // Majority succeeded: use average RTT
-        let avg_ms = latencies.iter().sum::<f64>() / success as f64;
-        LatencyProbe {
-            target: name.to_string(),
-            host: host.to_string(),
-            latency_ms: Some(avg_ms),
-            status: classify_latency(avg_ms, latency_good_ms, latency_poor_ms),
-            category: category.to_string(),
-        }
-    } else if success > 0 {
-        // Minority succeeded — unreliable, treat as down
-        debug!(
-            "{name} ({host}): only {}/{} pings succeeded, marking down",
-            success, PING_COUNT,
-        );
-        down()
-    } else {
-        // All failed or timed out
-        down()
-    }
-}
-
-/// Classify the overall network quality from this round's probe results.
-///
-/// Rules (evaluated in order):
-/// 1. All targets unreachable → Down
-/// 2. Majority (>50%) unreachable → Down (likely ISP outage)
-/// 3. Over 1/3 of targets are poor-latency or unreachable → Degraded
-/// 4. Otherwise → Good
-fn classify_probe_quality(results: &[LatencyProbe]) -> ProbeQuality {
-    let total = results.len();
-    if total == 0 {
-        return ProbeQuality::Good;
-    }
-
-    let reachable = results.iter().filter(|r| r.latency_ms.is_some()).count();
-    let down_count = total - reachable;
-    let poor_count = results.iter().filter(|r| r.status == "poor").count();
-    let problem_count = poor_count + down_count;
-
-    // All or majority unreachable → likely link-down / ISP outage
-    if reachable == 0 || down_count > total / 2 {
-        return ProbeQuality::Down;
-    }
-
-    // More than 1/3 of targets problematic → degraded quality
-    if problem_count > total / 3 {
-        return ProbeQuality::Degraded;
-    }
-
-    ProbeQuality::Good
-}
-
-/// Resolve a hostname to an IP address.
-/// Returns immediately if the input is already an IP.
-async fn resolve_host(host: &str) -> Option<IpAddr> {
-    // Already an IP?
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
-    }
-
-    // DNS lookup with a 3-second timeout
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::lookup_host(format!("{}:0", host)),
-    )
-    .await;
-
-    match result {
-        Ok(Ok(addrs)) => {
-            let mut v6 = None;
-            for a in addrs {
-                match a.ip() {
-                    IpAddr::V4(_) => return Some(a.ip()),
-                    IpAddr::V6(_) if v6.is_none() => v6 = Some(a.ip()),
-                    _ => {}
-                }
-            }
-            v6
-        }
-        _ => {
-            debug!("DNS lookup failed for: {}", host);
-            None
-        }
-    }
-}
-
-/// Classify RTT into a status label for the frontend's color coding.
-fn classify_latency(ms: f64, good_ms: f64, poor_ms: f64) -> String {
-    if ms < good_ms {
-        "good".to_string()
-    } else if ms < poor_ms {
-        "moderate".to_string()
-    } else {
-        "poor".to_string()
-    }
+pub(crate) fn routeros_connector() -> BackendConnector {
+    Arc::new(|config| Box::pin(connect_backend(config)))
 }
 
 fn reconnect_delay(failures: u32) -> Duration {
@@ -1787,89 +1208,6 @@ fn reconnect_delay(failures: u32) -> Duration {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-    #[tokio::test]
-    async fn probe_futures_bound_concurrency_and_target_count() {
-        let targets = (0..(MAX_PROBE_TARGETS + 8))
-            .map(|index| {
-                (
-                    format!("target-{index}"),
-                    format!("192.0.2.{index}"),
-                    "test".to_string(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let results = run_probe_futures(&targets, 20.0, 100.0, {
-            let active = active.clone();
-            let peak = peak.clone();
-            let started = started.clone();
-            move |name, host, category, _, _| {
-                let active = active.clone();
-                let peak = peak.clone();
-                let started = started.clone();
-                async move {
-                    started.fetch_add(1, AtomicOrdering::SeqCst);
-                    let current = active.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                    peak.fetch_max(current, AtomicOrdering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    active.fetch_sub(1, AtomicOrdering::SeqCst);
-                    LatencyProbe {
-                        target: name,
-                        host,
-                        latency_ms: Some(1.0),
-                        status: "good".to_string(),
-                        category,
-                    }
-                }
-            }
-        })
-        .await;
-
-        assert_eq!(results.len(), MAX_PROBE_TARGETS);
-        assert_eq!(started.load(AtomicOrdering::SeqCst), MAX_PROBE_TARGETS);
-        assert!(peak.load(AtomicOrdering::SeqCst) <= MAX_CONCURRENT_PROBES);
-        assert!(peak.load(AtomicOrdering::SeqCst) > 1);
-        assert_eq!(results[0].target, "target-0");
-        assert_eq!(
-            results.last().unwrap().target,
-            format!("target-{}", MAX_PROBE_TARGETS - 1)
-        );
-    }
-
-    #[tokio::test]
-    async fn probe_supervisor_refuses_overlap_and_awaits_shutdown_cleanup() {
-        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
-
-        impl Drop for DropSignal {
-            fn drop(&mut self) {
-                if let Some(signal) = self.0.take() {
-                    let _ = signal.send(());
-                }
-            }
-        }
-
-        let mut tasks = JoinSet::new();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-        tasks.spawn(async move {
-            let _drop_signal = DropSignal(Some(dropped_tx));
-            let _ = started_tx.send(());
-            std::future::pending::<Vec<LatencyProbe>>().await
-        });
-        started_rx.await.unwrap();
-
-        assert!(!start_probe_batch(&mut tasks, Vec::new(), 20.0, 100.0));
-        shutdown_probe_tasks(&mut tasks).await;
-        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(tasks.is_empty());
-    }
 
     fn exact_traffic_fixture() -> (TrafficDb, i64, i64) {
         let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
@@ -2010,35 +1348,6 @@ mod tests {
         assert_eq!(delays[5], Duration::from_secs(30));
         assert_eq!(delays[6], Duration::from_secs(30));
         assert_eq!(delays[7], Duration::from_secs(30));
-    }
-
-    #[test]
-    fn control_exposes_readiness_and_latches_shutdown() {
-        let readiness = PollReadiness {
-            state: PollReadinessState::Starting,
-            router_connected: false,
-            consecutive_failures: 0,
-            last_successful_poll: None,
-            last_successful_at: None,
-            last_error: None,
-        };
-        let (readiness_tx, _) = watch::channel(readiness.clone());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let control = PollEngineControl {
-            readiness_tx,
-            shutdown_tx,
-        };
-
-        assert_eq!(control.readiness(), readiness);
-        let _subscriber = control.subscribe_readiness();
-        control.report_unexpected_exit("task failed");
-        assert_eq!(control.readiness().state, PollReadinessState::Stopped);
-        assert_eq!(
-            control.readiness().last_error.as_deref(),
-            Some("task failed")
-        );
-        control.request_shutdown();
-        assert!(*shutdown_rx.borrow());
     }
 
     #[test]

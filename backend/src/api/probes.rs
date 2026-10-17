@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::db::ProbeTargetRow;
 use crate::error::{ApiJson, AppError};
-use crate::poller::engine::MAX_PROBE_TARGETS;
+use crate::poller::services::MAX_PROBE_TARGETS;
 use crate::state::AppState;
 
 const MAX_PROBE_NAME_CHARS: usize = 64;

@@ -161,7 +161,7 @@ pub struct WirelessClientEntry {
 // ═══════════════════════════════════════════════════════════════════
 
 /// Generic connection configuration for any router backend.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterConnectionConfig {
     pub router_type: RouterType,
     pub host: String,

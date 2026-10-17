@@ -35,7 +35,7 @@ use crate::{
     backends::RouterType,
     config_store::MergedConfig,
     db::TrafficDb,
-    poller::engine::PollEngine,
+    poller::coordinator::{CoordinatorOptions, DeviceCoordinator},
     secrets::SecretCipher,
     state::AppState,
     ws::{
@@ -540,15 +540,14 @@ async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
     let last_snapshot: Arc<tokio::sync::RwLock<Option<Arc<DashboardSnapshot>>>> =
         Arc::new(tokio::sync::RwLock::new(None));
     let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-    let poll_engine = PollEngine::new(
+    let coordinator = DeviceCoordinator::new(
         config.clone(),
         broadcast_tx.clone(),
         last_snapshot.clone(),
         traffic_db.clone(),
-        None,
         probe_targets.clone(),
-    )
-    .await;
+        CoordinatorOptions::default(),
+    );
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let (setup_shutdown_tx, _) = tokio::sync::watch::channel(false);
 
@@ -572,7 +571,7 @@ async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
         setup_token_path: PathBuf::from("/tmp/routerview-unused-setup-token"),
         setup_token_lock: std::sync::Mutex::new(()),
         setup_shutdown_tx,
-        poller_control: poll_engine.control(),
+        device_coordinator: coordinator.control(),
         shutdown_tx,
         traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
     })
