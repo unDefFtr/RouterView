@@ -89,7 +89,13 @@ pub(crate) fn open_runtime(
     validate_bootstrap_source(path, &conn)?;
     set_private_permissions(path)?;
     configure_preflight(&conn)?;
-    let report = migrate_connection(path, &mut conn, default_backup_dir(path))?;
+    let report = migrate_connection(
+        path,
+        &mut conn,
+        default_backup_dir(path),
+        &crate::config::Config::test_defaults(),
+        &crate::secrets::SecretCipher::from_bytes([91; 32]),
+    )?;
     configure_runtime(&conn)?;
     Ok((conn, Some(lock), report))
 }
@@ -98,21 +104,19 @@ pub(crate) fn open_bootstrap_runtime(
     path: &Path,
 ) -> DatabaseResult<(Connection, Option<DatabaseLock>)> {
     if is_memory_path(path) {
-        let mut conn = Connection::open_in_memory()?;
+        let conn = Connection::open_in_memory()?;
         validate_bootstrap_source(path, &conn)?;
         configure_preflight(&conn)?;
-        schema::bootstrap_security_schema(&mut conn)?;
         return Ok((conn, None));
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let lock = DatabaseLock::acquire(path)?;
-    let mut conn = Connection::open(path)?;
+    let conn = Connection::open(path)?;
     validate_bootstrap_source(path, &conn)?;
     set_private_permissions(path)?;
     configure_preflight(&conn)?;
-    schema::bootstrap_security_schema(&mut conn)?;
     Ok((conn, Some(lock)))
 }
 
@@ -131,8 +135,10 @@ fn validate_bootstrap_source(path: &Path, conn: &Connection) -> DatabaseResult<(
 pub(crate) fn finish_runtime_migration(
     path: &Path,
     conn: &mut Connection,
+    env: &crate::config::Config,
+    cipher: &crate::secrets::SecretCipher,
 ) -> DatabaseResult<MigrationReport> {
-    let report = migrate_connection(path, conn, default_backup_dir(path))?;
+    let report = migrate_connection(path, conn, default_backup_dir(path), env, cipher)?;
     configure_runtime(conn)?;
     Ok(report)
 }
@@ -142,7 +148,12 @@ pub fn check_database(path: &Path) -> DatabaseResult<DatabaseReport> {
     check_connection(path, &conn)
 }
 
-pub fn migrate_database(path: &Path, backup_dir: Option<&Path>) -> DatabaseResult<MigrationReport> {
+pub fn migrate_database(
+    path: &Path,
+    backup_dir: Option<&Path>,
+    env: &crate::config::Config,
+    cipher: &crate::secrets::SecretCipher,
+) -> DatabaseResult<MigrationReport> {
     if is_memory_path(path) {
         return Err(DatabaseError::InvalidCommand(
             "db migrate requires a filesystem database".into(),
@@ -162,6 +173,8 @@ pub fn migrate_database(path: &Path, backup_dir: Option<&Path>) -> DatabaseResul
         backup_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| default_backup_dir(path)),
+        env,
+        cipher,
     )
 }
 
@@ -174,6 +187,7 @@ pub fn restore_database(
     target: &Path,
     source: &Path,
     backup_dir: Option<&Path>,
+    cipher: Option<&crate::secrets::SecretCipher>,
 ) -> DatabaseResult<RestoreReport> {
     if is_memory_path(target) {
         return Err(DatabaseError::InvalidCommand(
@@ -199,7 +213,8 @@ pub fn restore_database(
     let preservation_dir = backup_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_backup_dir(target));
-    let (recovery_backup, quarantine) = preserve_target_before_restore(target, &preservation_dir)?;
+    let (recovery_backup, quarantine) =
+        preserve_target_before_restore(target, &preservation_dir, cipher)?;
     let source_size = source.metadata()?.len().max(4096);
     ensure_available_space(target_parent, source_size.saturating_mul(2))?;
 
@@ -235,6 +250,7 @@ pub fn restore_database(
 fn preserve_target_before_restore(
     target: &Path,
     backup_dir: &Path,
+    cipher: Option<&crate::secrets::SecretCipher>,
 ) -> DatabaseResult<(Option<BackupArtifact>, Option<QuarantineArtifact>)> {
     if !database_files_have_content(target)? {
         return Ok((None, None));
@@ -252,7 +268,14 @@ fn preserve_target_before_restore(
         let current = open_read_only(target)?;
         let recovery_path =
             generated_backup_path(backup_dir, "pre-restore", schema::user_version(&current)?)?;
-        create_verified_backup(target, &current, &recovery_path)
+        if contains_plaintext_router_secret(&current)? {
+            let cipher = cipher.ok_or_else(|| DatabaseError::InvalidCommand(
+                "restoring over legacy plaintext credentials requires ROUTERVIEW_MASTER_KEY_FILE to encrypt the recovery backup".into(),
+            ))?;
+            create_encrypted_legacy_backup(target, &current, &recovery_path, cipher)
+        } else {
+            create_verified_backup(target, &current, &recovery_path)
+        }
     })();
 
     match recovery_result {
@@ -367,6 +390,16 @@ fn copy_private_file(source: &Path, destination: &Path) -> DatabaseResult<()> {
 
 pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupArtifact> {
     let source_report = check_database(path)?;
+    let source = open_read_only(path)?;
+    if source_report.user_version >= 4 {
+        let count: i64 = source.query_row("SELECT count(*) FROM routers", [], |r| r.get(0))?;
+        if count > 1 {
+            return Err(DatabaseError::InvalidCommand(
+                "legacy export cannot flatten multiple router identities; retain a full backup"
+                    .into(),
+            ));
+        }
+    }
     if destination.exists() {
         return Err(DatabaseError::InvalidCommand(format!(
             "export destination already exists: {}",
@@ -528,6 +561,8 @@ fn migrate_connection(
     path: &Path,
     conn: &mut Connection,
     backup_dir: PathBuf,
+    env: &crate::config::Config,
+    cipher: &crate::secrets::SecretCipher,
 ) -> DatabaseResult<MigrationReport> {
     let from_version = schema::user_version(conn)?;
     if from_version > CURRENT_SCHEMA_VERSION {
@@ -537,7 +572,10 @@ fn migrate_connection(
         });
     }
     check_connection(path, conn)?;
-    schema::require_rv004_completion(from_version)?;
+    if from_version == CURRENT_SCHEMA_VERSION {
+        super::legacy_import::validate_completion(conn)?;
+        verify_encrypted_rows(conn, cipher)?;
+    }
     if from_version == CURRENT_SCHEMA_VERSION {
         return Ok(MigrationReport {
             path: path.to_path_buf(),
@@ -547,7 +585,7 @@ fn migrate_connection(
         });
     }
 
-    refuse_plaintext_secret_backup(conn)?;
+    let plaintext = contains_plaintext_router_secret(conn)?;
 
     let has_existing_data = schema::has_user_tables(conn)?;
     let backup = if has_existing_data {
@@ -557,12 +595,23 @@ fn migrate_connection(
             .div_ceil(MIGRATION_SPACE_DENOMINATOR);
         ensure_available_space(path.parent().unwrap_or_else(|| Path::new(".")), required)?;
         let destination = generated_backup_path(&backup_dir, "pre-migration", from_version)?;
-        Some(create_verified_backup(path, conn, &destination)?)
+        Some(if plaintext {
+            create_encrypted_legacy_backup(path, conn, &destination, cipher)?
+        } else {
+            create_verified_backup(path, conn, &destination)?
+        })
     } else {
         None
     };
 
-    schema::apply_migrations(conn, from_version, backup.as_ref())?;
+    if plaintext {
+        // Compact old free pages before secure deletion, not after import commit:
+        // even a compaction failure must leave the old logical schema/data intact.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; VACUUM;")?;
+    }
+    schema::apply_migrations_with_import(conn, from_version, backup.as_ref(), |tx| {
+        super::legacy_import::import_once(tx, env, cipher)
+    })?;
     let after = check_connection(path, conn)?;
     if after.user_version != CURRENT_SCHEMA_VERSION {
         return Err(DatabaseError::Verification(format!(
@@ -576,6 +625,117 @@ fn migrate_connection(
         to_version: CURRENT_SCHEMA_VERSION,
         backup,
     })
+}
+
+fn verify_encrypted_rows(
+    conn: &Connection,
+    cipher: &crate::secrets::SecretCipher,
+) -> DatabaseResult<()> {
+    let instance: String = conn.query_row(
+        "SELECT value FROM config WHERE key='instance_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut statement =
+        conn.prepare("SELECT name,ciphertext,nonce,key_id FROM encrypted_secrets")?;
+    for row in statement.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            crate::secrets::EncryptedSecret {
+                ciphertext: r.get(1)?,
+                nonce: r.get(2)?,
+                key_id: r.get(3)?,
+            },
+        ))
+    })? {
+        let (name, encrypted) = row?;
+        let _plaintext =
+            zeroize::Zeroizing::new(cipher.decrypt(&instance, &name, &encrypted).map_err(
+                |_| DatabaseError::Verification("encrypted secret verification failed".into()),
+            )?);
+    }
+    Ok(())
+}
+
+/// Encrypt legacy aliases only in an in-memory snapshot, never in the source
+/// before import commits and never in a plaintext backup file.
+fn create_encrypted_legacy_backup(
+    path: &Path,
+    source: &Connection,
+    destination: &Path,
+    cipher: &crate::secrets::SecretCipher,
+) -> DatabaseResult<BackupArtifact> {
+    use rusqlite::OptionalExtension;
+    let mut snapshot = Connection::open_in_memory()?;
+    {
+        let backup = rusqlite::backup::Backup::new(source, &mut snapshot)?;
+        backup.run_to_completion(128, Duration::from_millis(0), None)?;
+    }
+    schema::bootstrap_security_schema(&mut snapshot)?;
+    snapshot.execute_batch("PRAGMA secure_delete=ON;")?;
+    let values: std::collections::HashMap<String, String> = snapshot
+        .prepare("SELECT key,value FROM config")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let canonical = values.get("router_password");
+    let alias = values.get("routeros_password");
+    if canonical.is_some() && alias.is_some() && canonical != alias {
+        return Err(DatabaseError::Verification(
+            "conflicting legacy password aliases".into(),
+        ));
+    }
+    let plaintext = canonical
+        .or(alias)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| DatabaseError::Verification("missing legacy plaintext password".into()))?;
+    let instance = values
+        .get("instance_id")
+        .cloned()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let existing = snapshot
+        .query_row(
+            "SELECT ciphertext,nonce,key_id FROM encrypted_secrets WHERE name='router_password'",
+            [],
+            |r| {
+                Ok(crate::secrets::EncryptedSecret {
+                    ciphertext: r.get(0)?,
+                    nonce: r.get(1)?,
+                    key_id: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        let decrypted = zeroize::Zeroizing::new(
+            cipher
+                .decrypt(&instance, "router_password", &existing)
+                .map_err(|_| {
+                    DatabaseError::Verification("legacy password verification failed".into())
+                })?,
+        );
+        if decrypted.as_slice() != plaintext.as_bytes() {
+            return Err(DatabaseError::Verification(
+                "encrypted and plaintext passwords conflict".into(),
+            ));
+        }
+    } else {
+        let encrypted = cipher
+            .encrypt(&instance, "router_password", plaintext.as_bytes())
+            .map_err(|_| DatabaseError::Verification("legacy backup encryption failed".into()))?;
+        snapshot.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id) VALUES('router_password',?1,?2,?3)",
+            rusqlite::params![encrypted.ciphertext,encrypted.nonce,encrypted.key_id])?;
+    }
+    snapshot.execute(
+        "INSERT OR IGNORE INTO config(key,value) VALUES('instance_id',?1)",
+        [instance],
+    )?;
+    snapshot.execute(
+        "DELETE FROM config WHERE key IN ('router_password','routeros_password')",
+        [],
+    )?;
+    verify_encrypted_rows(&snapshot, cipher)?;
+    snapshot.execute_batch("VACUUM;")?;
+    create_verified_backup(path, &snapshot, destination)
 }
 
 fn contains_plaintext_router_secret(conn: &Connection) -> DatabaseResult<bool> {
@@ -1084,6 +1244,23 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    fn restore_database(
+        target: &Path,
+        source: &Path,
+        backup_dir: Option<&Path>,
+    ) -> DatabaseResult<RestoreReport> {
+        super::restore_database(target, source, backup_dir, None)
+    }
+
+    fn migrate_database(path: &Path, backup_dir: Option<&Path>) -> DatabaseResult<MigrationReport> {
+        super::migrate_database(
+            path,
+            backup_dir,
+            &crate::config::Config::test_defaults(),
+            &crate::secrets::SecretCipher::from_bytes([91; 32]),
+        )
+    }
 
     struct TestDirectory(PathBuf);
 
@@ -1609,7 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_secret_blocks_migration_backup() {
+    fn plaintext_migration_encrypts_backup_without_mutating_source_before_commit() {
         let directory = TestDirectory::new("plaintext-refusal");
         let database = directory.join("plaintext.db");
         let conn = create_single_key_legacy_fixture(&database, false);
@@ -1621,10 +1798,18 @@ mod tests {
         drop(conn);
         let backup_dir = directory.join("backups");
 
-        let error = migrate_database(&database, Some(&backup_dir)).unwrap_err();
-        assert!(error.to_string().contains("plaintext router password"));
-        assert!(!backup_dir.exists());
-        assert_eq!(check_database(&database).unwrap().user_version, 0);
+        let report = migrate_database(&database, Some(&backup_dir)).unwrap();
+        assert_eq!(report.to_version, 8);
+        let backup = report.backup.unwrap();
+        let backup_conn = Connection::open(&backup.path).unwrap();
+        assert_eq!(schema::user_version(&backup_conn).unwrap(), 0);
+        assert!(!contains_plaintext_router_secret(&backup_conn).unwrap());
+        for path in [database, backup.path] {
+            let bytes = fs::read(path).unwrap();
+            assert!(!bytes
+                .windows(b"do-not-back-up-me".len())
+                .any(|w| w == b"do-not-back-up-me"));
+        }
     }
 
     #[test]
@@ -1656,6 +1841,7 @@ mod tests {
         conn.execute("INSERT INTO config VALUES ('theme', 'dark')", [])
             .unwrap();
         drop(conn);
+        let expected_counts = check_database(&database).unwrap().table_counts;
 
         let destination = directory.join("verified.db");
         let backup = backup_database(&database, &destination).unwrap();
@@ -1666,7 +1852,7 @@ mod tests {
             destination.metadata().unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(backup.table_counts.get("config"), Some(&1));
+        assert_eq!(backup.table_counts, expected_counts);
         let backup_conn = open_read_only(&destination).unwrap();
         let journal_mode: String = backup_conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -1688,10 +1874,11 @@ mod tests {
             Err(DatabaseError::InUse(_))
         ));
 
+        let expected_counts = check_database(&database).unwrap().table_counts;
         let destination = directory.join("verified.db");
         let backup = backup_database(&database, &destination).unwrap();
 
-        assert_eq!(backup.table_counts.get("config"), Some(&1));
+        assert_eq!(backup.table_counts, expected_counts);
         verify_manifest(&destination).unwrap();
         db.set_config("after_backup", "still_writable").unwrap();
         let backup_conn = open_read_only(&destination).unwrap();
@@ -1738,7 +1925,10 @@ mod tests {
         .unwrap();
         writer.join().unwrap();
 
-        assert_eq!(backup.table_counts.get("config"), Some(&2));
+        assert_eq!(
+            backup.table_counts,
+            check_database(&database).unwrap().table_counts
+        );
         let backup_conn = open_read_only(&destination).unwrap();
         let written_value: String = backup_conn
             .query_row(
@@ -2054,11 +2244,13 @@ mod tests {
             [],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO device_overrides(mac, custom_name) VALUES ('AA:BB:CC:DD:EE:FF', 'NAS')",
-            [],
-        )
-        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state)
+             VALUES(42,'export-owner','192.0.2.1','fallback',1,1,'managed');
+             INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs)
+             VALUES(42,'routeros','192.0.2.1',443,'https','admin',0,3);
+             INSERT INTO device_overrides(router_id,mac,custom_name) VALUES(42,'aa:bb:cc:dd:ee:ff','NAS');",
+        ).unwrap();
         conn.execute(
             "INSERT INTO probe_targets(name, host) VALUES ('Gateway', '192.0.2.1')",
             [],
@@ -2123,5 +2315,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(source_version, "4");
+    }
+    #[test]
+    fn failed_plaintext_import_can_restore_encrypted_backup_over_unchanged_source() {
+        let directory = TestDirectory::new("plaintext-import-restore");
+        let database = directory.join("legacy.db");
+        let backups = directory.join("backups");
+        let conn = Connection::open(&database).unwrap();
+        schema::create_pre_registry_fixture(&conn, 7).unwrap();
+        conn.execute_batch("INSERT INTO config VALUES('routeros_password','legacy-restore-password'),('instance_id','restore-instance');
+            INSERT INTO device_overrides VALUES('AA','one',NULL,1),('aa','two',NULL,2);").unwrap();
+        let cipher = crate::secrets::SecretCipher::from_bytes([91; 32]);
+        let token = cipher
+            .encrypt("restore-instance", "api_token", b"restore-token")
+            .unwrap();
+        conn.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id) VALUES('api_token',?1,?2,?3)",rusqlite::params![token.ciphertext,token.nonce,token.key_id]).unwrap();
+        drop(conn);
+        assert!(migrate_database(&database, Some(&backups)).is_err());
+        assert_eq!(check_database(&database).unwrap().user_version, 7);
+        let backup = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "db"))
+            .unwrap();
+        assert!(super::restore_database(&database, &backup, Some(&backups), None).is_err());
+        let wrong = crate::secrets::SecretCipher::from_bytes([92; 32]);
+        assert!(super::restore_database(&database, &backup, Some(&backups), Some(&wrong)).is_err());
+        let conn = Connection::open(&database).unwrap();
+        assert!(contains_plaintext_router_secret(&conn).unwrap());
+        assert_eq!(schema::user_version(&conn).unwrap(), 7);
+        drop(conn);
+        let restored =
+            super::restore_database(&database, &backup, Some(&backups), Some(&cipher)).unwrap();
+        let recovery = restored.recovery_backup.unwrap();
+        for path in [&database, &recovery.path] {
+            let conn = Connection::open(path).unwrap();
+            assert_eq!(schema::user_version(&conn).unwrap(), 7);
+            assert!(!contains_plaintext_router_secret(&conn).unwrap());
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM device_overrides", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+        }
+        let db = crate::db::TrafficDb::open_for_bootstrap(&database).unwrap();
+        assert_eq!(
+            crate::db::verify_key(&db, &cipher)
+                .unwrap()
+                .secrets_verified,
+            2
+        );
     }
 }

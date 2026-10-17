@@ -1,0 +1,335 @@
+use super::*;
+use crate::config::Config;
+use crate::config_store::ConfigStore;
+use crate::secrets::{device_password_slot, SecretCipher};
+use rusqlite::types::Value;
+
+fn fixture() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    schema::create_pre_registry_fixture(&conn, 7).unwrap();
+    conn.execute_batch("INSERT INTO config VALUES('instance_id','fixture-instance'),('config_revision','9'),('theme','dark'),('router_host','ROUTER.LOCAL.'),('router_username','db-user'),('wizard_completed','true');
+        INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms) VALUES(42,'opaque/router:legacy','router.local','fallback',1,2),(43,'other-history','other.local','fallback',1,2);
+        INSERT INTO router_interfaces(id,router_id,interface_key,name,kind,first_seen_at_ms,last_seen_at_ms) VALUES(77,42,'wan:opaque','ether1','wan',1,2);
+        INSERT INTO traffic_samples(id,router_id,interface_id,started_at_ms,ended_at_ms,duration_ms,download_bytes,upload_bytes,download_bps,upload_bps,quality,source,created_at_ms) VALUES(101,42,77,100,200,100,1234,567,987.5,453.6,'exact','fixture',201);
+        INSERT INTO traffic_rollups(id,router_id,interface_id,bucket_start_ms,bucket_end_ms,bucket_size_ms,exact_download_bytes,exact_upload_bytes,estimated_download_bytes,estimated_upload_bytes,exact_duration_ms,estimated_duration_ms,sample_count,download_avg_bps,upload_avg_bps,source,created_at_ms) VALUES(202,42,77,0,1000,1000,1234,567,8,9,100,2,1,10.5,20.5,'fixture',201);
+        INSERT INTO traffic_gaps(id,router_id,interface_id,started_at_ms,ended_at_ms,reason,details,created_at_ms) VALUES(303,42,77,200,300,'fixture-gap','opaque',301);
+        INSERT INTO counter_checkpoints(router_id,interface_id,rx_counter,tx_counter,observed_at_ms,reboot_marker) VALUES(42,77,'18446744073709551610','9007199254740993',400,'boot');
+        INSERT INTO device_overrides VALUES('AA:BB:CC:DD:EE:FF','NAS','server',123);").unwrap();
+    let cipher = SecretCipher::from_bytes([7; 32]);
+    let secret = cipher
+        .encrypt("fixture-instance", "router_password", b"stored-password")
+        .unwrap();
+    conn.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id) VALUES('router_password',?1,?2,?3)",params![secret.ciphertext,secret.nonce,secret.key_id]).unwrap();
+    conn
+}
+fn rows(c: &Connection, table: &str) -> Vec<Vec<Value>> {
+    let mut stmt = c
+        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .unwrap();
+    let n = stmt.column_count();
+    stmt.query_map([], |r| {
+        (0..n).map(|i| r.get(i)).collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+fn snapshot(c: &Connection) -> Vec<(String, Vec<Vec<Value>>)> {
+    let names = c
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut result = vec![("sqlite_schema".into(), rows(c, "sqlite_schema"))];
+    for name in names {
+        result.push((name.clone(), rows(c, &name)));
+    }
+    result
+}
+fn migrate(c: &mut Connection, env: &Config, cipher: &SecretCipher) -> Result<(), DatabaseError> {
+    schema::apply_migrations_with_import(c, 7, None, |tx| {
+        legacy_import::import_once(tx, env, cipher)
+    })
+}
+
+#[test]
+fn atomic_import_preserves_all_traffic_and_binds_config_secret_mac_once() {
+    let mut c = fixture();
+    let tables = [
+        "router_interfaces",
+        "traffic_samples",
+        "traffic_rollups",
+        "traffic_gaps",
+        "counter_checkpoints",
+    ];
+    let before: Vec<_> = tables.iter().map(|t| rows(&c, t)).collect();
+    let cipher = SecretCipher::from_bytes([7; 32]);
+    let mut env = Config::test_defaults();
+    env.router_username = "env-user".into();
+    env.router_password = "env-password".into();
+    migrate(&mut c, &env, &cipher).unwrap();
+    assert_eq!(schema::user_version(&c).unwrap(), 8);
+    assert_eq!(
+        tables.iter().map(|t| rows(&c, t)).collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        c.query_row("SELECT router_id FROM managed_import_completion", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT management_state FROM routers WHERE id=43",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "history_only"
+    );
+    assert_eq!(c.query_row("SELECT username,revision,onboarding_state FROM managed_device_config WHERE router_id=42",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).unwrap(),("db-user".into(),9,"complete".into()));
+    let slot = device_password_slot("opaque/router:legacy");
+    let secret = c
+        .query_row(
+            "SELECT ciphertext,nonce,key_id FROM encrypted_secrets WHERE name=?1",
+            [&slot],
+            |r| {
+                Ok(crate::secrets::EncryptedSecret {
+                    ciphertext: r.get(0)?,
+                    nonce: r.get(1)?,
+                    key_id: r.get(2)?,
+                })
+            },
+        )
+        .unwrap();
+    assert!(cipher.decrypt("fixture-instance", &slot, &secret).unwrap() == b"stored-password");
+    assert_eq!(
+        c.query_row(
+            "SELECT router_id,mac,updated_at FROM device_overrides",
+            [],
+            |r| Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?
+            ))
+        )
+        .unwrap(),
+        (42, "aa:bb:cc:dd:ee:ff".into(), 123)
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM encrypted_secrets WHERE name='router_password'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT value FROM config WHERE key='config_revision'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "9"
+    );
+    let before = snapshot(&c);
+    let tx = c.transaction().unwrap();
+    legacy_import::validate_completion(&tx).unwrap();
+    let mut changed = env.clone();
+    changed.router_host = "changed".into();
+    let input = super::managed_registry::LegacyImportInput {
+        connection_configured: true,
+        has_legacy_intent: true,
+        has_mac_overrides: true,
+        router_type: "routeros".into(),
+        host: changed.router_host,
+        port: 443,
+        scheme: "https".into(),
+        username: "x".into(),
+        accept_invalid_certs: false,
+        poll_interval_secs: 3,
+        hardware_identity: None,
+        observed_at_ms: 999,
+    };
+    super::managed_registry::import_once::<()>(&tx, &input, |_, _, _, _| panic!("replayed import"))
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(snapshot(&c) == before);
+}
+
+#[test]
+fn every_import_failure_restores_complete_schema_and_data() {
+    for failure in [
+        "wrong_key",
+        "corrupt",
+        "aliases",
+        "encrypted_alias",
+        "mac_collision",
+        "late_failure",
+        "bad_revision",
+    ] {
+        let mut c = fixture();
+        match failure {
+            "corrupt" => {
+                c.execute("UPDATE encrypted_secrets SET ciphertext=x'01'", [])
+                    .unwrap();
+            }
+            "aliases" => {
+                c.execute("INSERT INTO config VALUES('routeros_host','different')", [])
+                    .unwrap();
+            }
+            "encrypted_alias" => {
+                c.execute(
+                    "INSERT INTO config VALUES('router_password','conflicting')",
+                    [],
+                )
+                .unwrap();
+            }
+            "mac_collision" => {
+                c.execute(
+                    "INSERT INTO device_overrides VALUES('aa:bb:cc:dd:ee:ff','different',NULL,456)",
+                    [],
+                )
+                .unwrap();
+            }
+            "late_failure" => {
+                c.execute_batch("CREATE TRIGGER fail_completion BEFORE INSERT ON database_migrations WHEN NEW.version=8 BEGIN SELECT RAISE(ABORT,'forced late failure'); END;").unwrap();
+            }
+            "bad_revision" => {
+                c.execute(
+                    "UPDATE config SET value='invalid' WHERE key='config_revision'",
+                    [],
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        let before = snapshot(&c);
+        let cipher = SecretCipher::from_bytes(if failure == "wrong_key" {
+            [8; 32]
+        } else {
+            [7; 32]
+        });
+        assert!(
+            migrate(&mut c, &Config::test_defaults(), &cipher).is_err(),
+            "{failure}"
+        );
+        assert_eq!(schema::user_version(&c).unwrap(), 7, "{failure}");
+        assert!(snapshot(&c) == before, "rollback mismatch: {failure}");
+    }
+}
+
+#[test]
+fn empty_import_and_override_placeholder_are_durable_without_env_inheritance() {
+    let cipher = SecretCipher::from_bytes([7; 32]);
+    for overrides in [false, true] {
+        let mut c = Connection::open_in_memory().unwrap();
+        schema::create_pre_registry_fixture(&c, 7).unwrap();
+        if overrides {
+            c.execute(
+                "INSERT INTO device_overrides(mac,custom_name) VALUES('AA','placeholder')",
+                [],
+            )
+            .unwrap();
+        }
+        migrate(&mut c, &Config::test_defaults(), &cipher).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM managed_device_config", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            i64::from(overrides)
+        );
+        let db = TrafficDb {
+            conn: Mutex::new(c),
+            _lock: None,
+            path: PathBuf::from(":memory:"),
+        };
+        let mut env = Config::test_defaults();
+        env.router_password = "must-not-reload".into();
+        env.router_host = "different".into();
+        env.legacy_connection_intent = true;
+        let config = ConfigStore::load(&db, &env, &cipher).unwrap();
+        assert!(config.router_password.is_empty());
+        assert_eq!(config.router_host, "192.168.88.1");
+    }
+}
+
+#[test]
+fn ambiguous_targets_create_one_owner_without_copying_old_history() {
+    let mut c = fixture();
+    c.execute(
+        "UPDATE routers SET fallback_target='router.local' WHERE id=43",
+        [],
+    )
+    .unwrap();
+    migrate(
+        &mut c,
+        &Config::test_defaults(),
+        &SecretCipher::from_bytes([7; 32]),
+    )
+    .unwrap();
+    let owner: i64 = c
+        .query_row("SELECT router_id FROM managed_import_completion", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(![42, 43].contains(&owner));
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM managed_device_config", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT router_id FROM traffic_samples WHERE id=101",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        42
+    );
+    assert_eq!(
+        c.query_row("SELECT router_id FROM device_overrides", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        owner
+    );
+}
+
+#[test]
+fn deletion_and_replay_never_restore_credentials_from_environment() {
+    let mut c = fixture();
+    let cipher = SecretCipher::from_bytes([7; 32]);
+    migrate(&mut c, &Config::test_defaults(), &cipher).unwrap();
+    c.execute_batch("DELETE FROM encrypted_secrets; DELETE FROM device_overrides WHERE router_id=42; DELETE FROM managed_device_config WHERE router_id=42; UPDATE routers SET management_state='deleted',deleted_at_ms=20,runtime_generation=runtime_generation+1 WHERE id=42;").unwrap();
+    let db = TrafficDb {
+        conn: Mutex::new(c),
+        _lock: None,
+        path: PathBuf::from(":memory:"),
+    };
+    let mut env = Config::test_defaults();
+    env.router_password = "must-not-reload".into();
+    env.legacy_connection_intent = true;
+    let config = ConfigStore::load(&db, &env, &cipher).unwrap();
+    assert!(config.router_password.is_empty());
+    assert_eq!(db.singleton_managed_device_id().unwrap(), None);
+    assert_eq!(
+        db.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM traffic_samples WHERE router_id=42",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}

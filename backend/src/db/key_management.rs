@@ -3,6 +3,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
 
+use super::legacy_import::validate_completion;
 use super::TrafficDb;
 use crate::secrets::{EncryptedSecret, SecretCipher, SecretError};
 
@@ -51,8 +52,10 @@ pub enum KeyManagementError {
     PlaintextMismatch { name: String },
     #[error("staged secret {name} did not match the ciphertext written by the rotation")]
     CiphertextMismatch { name: String },
-    #[error("secret set changed while the key rotation transaction was active")]
+    #[error("encrypted secret set changed during key rotation")]
     SecretSetChanged,
+    #[error("managed credential ownership validation failed: {0}")]
+    Ownership(String),
     #[error("key rotation failed ({operation}) and the database rollback also failed: {source}")]
     RollbackFailed {
         operation: String,
@@ -115,6 +118,7 @@ fn verify_transaction(
     tx: &Transaction<'_>,
     current_cipher: &SecretCipher,
 ) -> Result<KeyVerificationReport, KeyManagementError> {
+    validate_managed_ownership(tx)?;
     let secrets = load_secrets(tx)?;
     if let Some(instance_id) = instance_id_for(tx, &secrets)? {
         for secret in &secrets {
@@ -161,6 +165,7 @@ fn rotate_transaction(
     current_cipher: &SecretCipher,
     new_cipher: &SecretCipher,
 ) -> Result<KeyRotationReport, KeyManagementError> {
+    validate_managed_ownership(tx)?;
     let stored = load_secrets(tx)?;
     let Some(instance_id) = instance_id_for(tx, &stored)? else {
         return Ok(KeyRotationReport {
@@ -278,7 +283,27 @@ fn instance_id_for(
     .ok_or(KeyManagementError::MissingInstanceId)
 }
 
+fn validate_managed_ownership(conn: &Connection) -> Result<(), KeyManagementError> {
+    let has_completion: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_import_completion')",
+        [], |row| row.get(0),
+    )?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= 8 || has_completion {
+        validate_completion(conn)
+            .map_err(|error| KeyManagementError::Ownership(error.to_string()))?;
+    }
+    Ok(())
+}
 fn load_secrets(conn: &Connection) -> Result<Vec<StoredSecret>, rusqlite::Error> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='encrypted_secrets')",
+        [], |r| r.get(0),
+    )?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !exists && version < 3 {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn.prepare(
         "SELECT name, ciphertext, nonce, key_id
          FROM encrypted_secrets
@@ -304,9 +329,13 @@ mod tests {
     use super::*;
 
     fn memory_db() -> TrafficDb {
-        TrafficDb::open(&PathBuf::from(":memory:")).unwrap()
+        let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT OR IGNORE INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)", []).unwrap();
+        }
+        db
     }
-
     fn store_secret(
         db: &TrafficDb,
         instance_id: &str,
@@ -317,6 +346,57 @@ mod tests {
         let encrypted = cipher.encrypt(instance_id, name, plaintext).unwrap();
         db.save_config_transaction(&[], Some((name, &encrypted)), None, None)
             .unwrap();
+    }
+
+    fn store_scoped_device_secret(
+        db: &TrafficDb,
+        id: &str,
+        host: &str,
+        plaintext: &[u8],
+        cipher: &SecretCipher,
+    ) {
+        let slot = crate::secrets::device_password_slot(id);
+        let secret = cipher
+            .encrypt(&db.instance_id().unwrap(), &slot, plaintext)
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute("INSERT INTO routers(internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation) VALUES(?1,?2,'fallback',1,1,'managed',0)", rusqlite::params![id, host]).unwrap();
+        let router_id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs,onboarding_state,revision) VALUES(?1,'routeros',?2,443,'https','admin',0,3,'complete',0)", rusqlite::params![router_id, host]).unwrap();
+        tx.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id,updated_at) VALUES(?1,?2,?3,?4,unixepoch())", rusqlite::params![slot, secret.ciphertext, secret.nonce, secret.key_id]).unwrap();
+        tx.execute("UPDATE managed_import_completion SET router_id=?1,no_device=0 WHERE id=1 AND no_device=1", [router_id]).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn scoped_device_passwords_are_isolated_and_ciphertext_swap_fails() {
+        let db = memory_db();
+        let current = SecretCipher::from_bytes([11; 32]);
+        store_scoped_device_secret(&db, "legacy/id_a", "10.0.0.1", b"password-a", &current);
+        store_scoped_device_secret(&db, "legacy_id/a", "10.0.0.2", b"password-b", &current);
+        let report = verify_key(&db, &current).unwrap();
+        assert_eq!(report.secrets_verified, 2);
+        let slot_a = crate::secrets::device_password_slot("legacy/id_a");
+        let slot_b = crate::secrets::device_password_slot("legacy_id/a");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TEMP TABLE swap AS SELECT * FROM encrypted_secrets WHERE name IN ('{slot_a}','{slot_b}');
+                 UPDATE encrypted_secrets SET ciphertext=(SELECT ciphertext FROM swap WHERE name='{slot_b}'),
+                    nonce=(SELECT nonce FROM swap WHERE name='{slot_b}'),key_id=(SELECT key_id FROM swap WHERE name='{slot_b}')
+                    WHERE name='{slot_a}';
+                 UPDATE encrypted_secrets SET ciphertext=(SELECT ciphertext FROM swap WHERE name='{slot_a}'),
+                    nonce=(SELECT nonce FROM swap WHERE name='{slot_a}'),key_id=(SELECT key_id FROM swap WHERE name='{slot_a}')
+                    WHERE name='{slot_b}';
+                 DROP TABLE swap;"
+            )).unwrap();
+        }
+        assert!(verify_key(&db, &current).is_err());
+        let corrupted = snapshot(&db);
+        let next = SecretCipher::from_bytes([12; 32]);
+        assert!(rotate_with_cipher(&db, &current, &next).is_err());
+        assert_eq!(snapshot(&db), corrupted);
     }
 
     fn snapshot(db: &TrafficDb) -> Vec<StoredSecret> {
@@ -331,7 +411,7 @@ mod tests {
         let current = SecretCipher::from_bytes([1; 32]);
         let wrong = SecretCipher::from_bytes([2; 32]);
         store_secret(&db, &instance_id, "api_token", b"token", &current);
-        store_secret(&db, &instance_id, "router_password", b"password", &current);
+        store_secret(&db, &instance_id, "api_token2", b"password", &current);
 
         let report = verify_key(&db, &current).unwrap();
         assert_eq!(report.secrets_verified, 2);
@@ -384,13 +464,7 @@ mod tests {
         let db = memory_db();
         let instance_id = db.instance_id().unwrap();
         let current = SecretCipher::from_bytes([6; 32]);
-        store_secret(
-            &db,
-            &instance_id,
-            "router_password",
-            b"new-password",
-            &current,
-        );
+        store_secret(&db, &instance_id, "api_token", b"new-password", &current);
 
         let key_path =
             std::env::temp_dir().join(format!("routerview-staged-key-{}", uuid::Uuid::new_v4()));
@@ -436,5 +510,77 @@ mod tests {
         assert_eq!(snapshot(&db), before);
         assert_eq!(verify_key(&db, &current).unwrap().secrets_verified, 2);
         assert!(verify_key(&db, &next).is_err());
+    }
+
+    #[test]
+    fn pre_security_verification_and_empty_rotation_do_not_bootstrap_or_mutate_source() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            INSERT INTO config VALUES('routeros_password','legacy-password');",
+        )
+        .unwrap();
+        let db = TrafficDb {
+            conn: std::sync::Mutex::new(conn),
+            _lock: None,
+            path: PathBuf::from(":memory:"),
+        };
+        let current = SecretCipher::from_bytes([51; 32]);
+        let next = SecretCipher::from_bytes([52; 32]);
+        assert_eq!(verify_key(&db, &current).unwrap().secrets_verified, 0);
+        assert_eq!(
+            rotate_with_cipher(&db, &current, &next)
+                .unwrap()
+                .secrets_rotated,
+            0
+        );
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            conn.query_row(
+                "SELECT value FROM config WHERE key='routeros_password'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap()
+                == "legacy-password"
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn restored_backup_with_matching_key_verifies_every_device_credential() {
+        let directory =
+            std::env::temp_dir().join(format!("routerview-key-restore-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source_path = directory.join("source.db");
+        let backup_path = directory.join("verified.db");
+        let current = SecretCipher::from_bytes([41; 32]);
+        {
+            let db = TrafficDb::open(&source_path).unwrap();
+            db.conn.lock().unwrap().execute(
+                "INSERT OR IGNORE INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)", [],
+            ).unwrap();
+            store_scoped_device_secret(&db, "restore-device-a", "10.0.1.1", b"restore-a", &current);
+            store_scoped_device_secret(&db, "restore-device-b", "10.0.1.2", b"restore-b", &current);
+        }
+        let backup = crate::db::backup_database(&source_path, &backup_path).unwrap();
+        crate::db::restore_database(&source_path, &backup.path, None, None).unwrap();
+        let restored = TrafficDb::open_for_bootstrap(&source_path).unwrap();
+        assert_eq!(verify_key(&restored, &current).unwrap().secrets_verified, 2);
+        drop(restored);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

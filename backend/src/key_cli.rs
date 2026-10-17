@@ -239,10 +239,10 @@ mod tests {
         let cipher = SecretCipher::from_file(&current_key_file).unwrap();
         let plaintext = b"fixture-router-password".to_vec();
         let encrypted = cipher
-            .encrypt(&instance_id, "router_password", &plaintext)
+            .encrypt(&instance_id, "api_token", &plaintext)
             .unwrap();
         database
-            .save_config_transaction(&[], Some(("router_password", &encrypted)), None, None)
+            .save_config_transaction(&[], Some(("api_token", &encrypted)), None, None)
             .unwrap();
         drop(database);
 
@@ -379,11 +379,11 @@ mod tests {
 
         let database = TrafficDb::open_for_bootstrap(&new_environment.database_path).unwrap();
         let instance_id = database.instance_id().unwrap();
-        let encrypted = database.load_secret("router_password").unwrap().unwrap();
+        let encrypted = database.load_secret("api_token").unwrap().unwrap();
         let new_cipher = SecretCipher::from_file(new_key_file).unwrap();
         assert_eq!(
             new_cipher
-                .decrypt(&instance_id, "router_password", &encrypted)
+                .decrypt(&instance_id, "api_token", &encrypted)
                 .unwrap(),
             expected_plaintext
         );

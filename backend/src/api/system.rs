@@ -64,10 +64,12 @@ pub async fn config_info(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     let cfg = state.config.read().await;
-    let values = state.traffic_db.get_all_config()?;
-    let wizard_completed = values
-        .get("wizard_completed")
-        .is_some_and(|value| value == "true");
+    let wizard_completed = state
+        .traffic_db
+        .singleton_managed_device_id()?
+        .map(|id| state.traffic_db.managed_device_onboarding_complete(id))
+        .transpose()?
+        .unwrap_or(false);
     Ok((
         StatusCode::OK,
         Json(config_info_body(&cfg, wizard_completed)),
@@ -162,7 +164,8 @@ pub async fn update_config(
     State(state): State<Arc<AppState>>,
     ApiJson(body): ApiJson<ConfigUpdateRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let current = state.config.read().await.clone();
+    let mut config_guard = state.config.write().await;
+    let current = config_guard.clone();
     let expected_revision = body.expected_revision.ok_or_else(|| {
         AppError::InvalidData("expected_revision is required for configuration updates".into())
     })?;
@@ -246,6 +249,10 @@ pub async fn update_config(
         }
     });
 
+    let (router_id, device_id) = match state.traffic_db.singleton_device_for_update()? {
+        Some((id, public_id)) => (Some(id), public_id),
+        None => (None, uuid::Uuid::new_v4().to_string()),
+    };
     let mut encrypted_password = None;
     let mut delete_password = false;
     match password_mode {
@@ -269,36 +276,55 @@ pub async fn update_config(
                 ));
             }
             next.router_password = password.to_string();
+            let slot = crate::secrets::device_password_slot(&device_id);
             encrypted_password = Some(
                 state
                     .secret_cipher
-                    .encrypt(&state.instance_id, "router_password", password.as_bytes())
+                    .encrypt(&state.instance_id, &slot, password.as_bytes())
                     .map_err(|error| AppError::Secret(error.to_string()))?,
             );
             saved.push("router_password");
         }
         PasswordMode::Clear => {
+            if connection_changed {
+                return Err(AppError::InvalidData(
+                    "changing router connection fields requires a replacement credential".into(),
+                ));
+            }
             next.router_password.clear();
             delete_password = true;
             saved.push("router_password");
         }
     }
-
     next.validate()?;
-    let mut persisted = vec![
-        ("router_type".to_string(), "routeros".to_string()),
-        ("router_host".to_string(), next.router_host.clone()),
-        ("router_port".to_string(), next.router_port.to_string()),
-        ("router_scheme".to_string(), next.router_scheme.clone()),
-        ("router_username".to_string(), next.router_username.clone()),
+    let mut device_owned = vec![
+        ("router_type", "routeros".to_string()),
+        ("host", next.router_host.clone()),
+        ("port", next.router_port.to_string()),
+        ("scheme", next.router_scheme.clone()),
+        ("username", next.router_username.clone()),
         (
-            "accept_invalid_certs".to_string(),
-            next.accept_invalid_certs.to_string(),
+            "accept_invalid_certs",
+            if next.accept_invalid_certs { "1" } else { "0" }.into(),
         ),
-        (
-            "poll_interval_secs".to_string(),
-            next.poll_interval_secs.to_string(),
-        ),
+        ("poll_interval_secs", next.poll_interval_secs.to_string()),
+    ];
+    if let Some(value) = body.wizard_completed.as_ref() {
+        device_owned.push((
+            "onboarding_state",
+            if value.get("wizard_completed")? {
+                "complete".into()
+            } else {
+                "pending".into()
+            },
+        ));
+        saved.push("wizard_completed");
+    }
+    let device_values: Vec<(&str, &str)> = device_owned
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let service_values = vec![
         (
             "probe_interval_secs".to_string(),
             next.probe_interval_secs.to_string(),
@@ -321,30 +347,26 @@ pub async fn update_config(
         ),
         ("theme".to_string(), next.theme.clone()),
     ];
-    if let Some(value) = body.wizard_completed.as_ref() {
-        persisted.push((
-            "wizard_completed".to_string(),
-            value.get("wizard_completed")?.to_string(),
-        ));
-        saved.push("wizard_completed");
+    let revision = state
+        .traffic_db
+        .save_managed_device_config(
+            router_id,
+            &device_id,
+            expected_revision,
+            &device_values,
+            &service_values,
+            encrypted_password.as_ref(),
+            delete_password,
+            connection_changed || encrypted_password.is_some() || delete_password,
+        )?
+        .ok_or_else(|| {
+            AppError::Conflict("configuration was modified by another request".into())
+        })?;
+    next.revision = revision;
+    if delete_password {
+        *state.last_snapshot.write().await = None;
     }
-
-    let saved_transaction = state.traffic_db.save_config_transaction(
-        &persisted,
-        encrypted_password
-            .as_ref()
-            .map(|encrypted| ("router_password", encrypted)),
-        delete_password.then_some("router_password"),
-        Some(expected_revision),
-    )?;
-    if !saved_transaction {
-        return Err(AppError::Conflict(
-            "configuration was modified by another request".into(),
-        ));
-    }
-    next.revision = expected_revision.saturating_add(1);
-    let revision = next.revision;
-    *state.config.write().await = next;
+    *config_guard = next;
 
     saved.sort_unstable();
     saved.dedup();

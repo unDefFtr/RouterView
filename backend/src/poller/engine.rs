@@ -390,24 +390,23 @@ impl PollEngine {
 
     /// Attempt to rebuild the router client from current config.
     /// Returns true if a new client was created.
-    async fn try_reconnect(&mut self) -> bool {
-        if self.bound_identity.is_none() {
+    async fn try_reconnect(&mut self, cfg: &MergedConfig) -> bool {
+        if self.bound_identity.is_none() || !cfg.has_connection_config() {
             self.client = None;
+            self.clear_counter_baseline();
+            self.mark_connection_failure("router credentials are not configured".into());
             return false;
         }
-        let current_params = {
-            let cfg = self.config.read().await;
-            (
-                cfg.router_type,
-                cfg.router_host.clone(),
-                cfg.router_port,
-                cfg.router_scheme.clone(),
-                cfg.router_username.clone(),
-                cfg.router_password.clone(),
-                cfg.accept_invalid_certs,
-                cfg.allow_insecure_router_http,
-            )
-        };
+        let current_params = (
+            cfg.router_type,
+            cfg.router_host.clone(),
+            cfg.router_port,
+            cfg.router_scheme.clone(),
+            cfg.router_username.clone(),
+            cfg.router_password.clone(),
+            cfg.accept_invalid_certs,
+            cfg.allow_insecure_router_http,
+        );
 
         // Only reconnect if connection params actually changed or we have no client
         let params_changed = self.last_conn_params != current_params;
@@ -436,18 +435,15 @@ impl PollEngine {
             info!("Poll engine: config changed, reconnecting to {host}:{port} ({scheme})");
         }
 
-        let conn_config = {
-            let cfg = self.config.read().await;
-            RouterConnectionConfig {
-                router_type: cfg.router_type,
-                host: cfg.router_host.clone(),
-                port: cfg.router_port,
-                scheme: cfg.router_scheme.clone(),
-                username: cfg.router_username.clone(),
-                password: cfg.router_password.clone(),
-                accept_invalid_certs: cfg.accept_invalid_certs,
-                allow_insecure_http: cfg.allow_insecure_router_http,
-            }
+        let conn_config = RouterConnectionConfig {
+            router_type: cfg.router_type,
+            host: cfg.router_host.clone(),
+            port: cfg.router_port,
+            scheme: cfg.router_scheme.clone(),
+            username: cfg.router_username.clone(),
+            password: cfg.router_password.clone(),
+            accept_invalid_certs: cfg.accept_invalid_certs,
+            allow_insecure_http: cfg.allow_insecure_router_http,
         };
         match connect_backend(&conn_config).await {
             Ok(c) => {
@@ -583,7 +579,26 @@ impl PollEngine {
     /// If no router backend is available, try reconnecting and broadcast
     /// disconnected status until the user configures connection params.
     async fn poll_tick(&mut self) {
-        self.try_reconnect().await;
+        // Serialize singleton config replacement with fetch, persistence and
+        // publication. The future multi-worker coordinator owns finer fencing.
+        let config = self.config.clone();
+        let cfg = config.read().await;
+        match self.traffic_db.singleton_runtime_binding(false) {
+            Ok(binding) => {
+                if binding != self.bound_identity {
+                    self.client = None;
+                    self.clear_counter_baseline();
+                    self.exact_counter_baselines.clear();
+                    self.bound_identity = binding;
+                }
+            }
+            Err(error) => {
+                self.client = None;
+                self.mark_storage_failure(format!("managed binding unavailable: {error}"));
+                return;
+            }
+        }
+        self.try_reconnect(&cfg).await;
 
         if self.client.is_none() {
             debug!("Poll tick skipped — no router connection");
@@ -605,14 +620,7 @@ impl PollEngine {
                 snapshot.latency_probes = self.last_probe_results.clone();
 
                 // Build ISP stability from history
-                let probe_interval = {
-                    let cfg = self.config.read().await;
-                    cfg.probe_interval_secs
-                };
-                snapshot.stability = self.build_stability(probe_interval);
-
-                // Apply user device overrides from the database
-                crate::db::apply_device_overrides(&mut snapshot.wifi, &self.traffic_db);
+                snapshot.stability = self.build_stability(cfg.probe_interval_secs);
 
                 // ── Traffic history: push latest point, prune to 6h window ──
                 // Clone out the point first to release the immutable borrow on
@@ -649,13 +657,10 @@ impl PollEngine {
                 // Periodic DB maintenance: transactional exact-byte rollup and retention.
                 self.poll_count += 1;
                 if self.poll_count.is_multiple_of(60) {
-                    let (raw_days, total_days) = {
-                        let cfg = self.config.read().await;
-                        (
-                            cfg.db_raw_retention_days as i64,
-                            cfg.db_total_retention_days as i64,
-                        )
-                    };
+                    let (raw_days, total_days) = (
+                        cfg.db_raw_retention_days as i64,
+                        cfg.db_total_retention_days as i64,
+                    );
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let raw_cutoff = now_ms.saturating_sub(raw_days.saturating_mul(86_400_000));
                     let total_cutoff = now_ms.saturating_sub(total_days.saturating_mul(86_400_000));
@@ -682,9 +687,18 @@ impl PollEngine {
                     storage_errors.push(error.clone());
                 }
 
-                // ── Cache snapshot for new WS clients ──────────
-                let snapshot_arc = Arc::new(snapshot.clone());
-                *self.snapshot_cache.write().await = Some(snapshot_arc);
+                // Apply the authoritative overrides under the same publication
+                // lock used by override mutations, so an older poll cannot undo them.
+                let cache = self.snapshot_cache.clone();
+                let mut cached_snapshot = cache.write().await;
+                if let Some(binding) = self.bound_identity {
+                    crate::db::apply_device_overrides(
+                        &mut snapshot.wifi,
+                        &self.traffic_db,
+                        binding.router_id,
+                    );
+                }
+                *cached_snapshot = Some(Arc::new(snapshot.clone()));
 
                 if self.first_poll {
                     // First poll: send full snapshot

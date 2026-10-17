@@ -3,16 +3,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tracing::{info, warn};
+use tracing::info;
 
+#[cfg(test)]
 use crate::secrets::EncryptedSecret;
 
+pub(crate) mod device_config;
 mod key_management;
+mod legacy_import;
+#[cfg(test)]
+mod legacy_import_tests;
 mod maintenance;
-// Foundation is intentionally uncalled until RV004 activates its atomic importer.
 #[allow(dead_code)]
 pub(crate) mod managed_registry;
 mod schema;
+#[cfg(test)]
+mod scoped_config_tests;
 mod traffic_v4;
 mod types;
 
@@ -138,8 +144,8 @@ impl TrafficDb {
         })
     }
 
-    /// Open only the configuration and security schema. The caller must load
-    /// encrypted secrets and then call `finish_migrations` before serving.
+    /// Open under the writer lock without changing schema or configuration.
+    /// The caller must complete `finish_migrations` before using runtime state.
     pub fn open_for_bootstrap(path: &Path) -> Result<Self, DatabaseError> {
         let (conn, lock) = maintenance::open_bootstrap_runtime(path)?;
         Ok(Self {
@@ -149,12 +155,16 @@ impl TrafficDb {
         })
     }
 
-    pub fn finish_migrations(&self) -> Result<MigrationReport, DatabaseError> {
+    pub fn finish_migrations(
+        &self,
+        env: &crate::config::Config,
+        cipher: &crate::secrets::SecretCipher,
+    ) -> Result<MigrationReport, DatabaseError> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let migration = maintenance::finish_runtime_migration(&self.path, &mut conn)?;
+        let migration = maintenance::finish_runtime_migration(&self.path, &mut conn, env, cipher)?;
         seed_default_probe_targets_inner(&mut conn)?;
         if let Some(backup) = &migration.backup {
             info!(
@@ -175,72 +185,71 @@ impl TrafficDb {
     /// If both custom_name and custom_type are None, delete the override instead.
     pub fn upsert_device_override(
         &self,
+        router_id: i64,
         mac: &str,
         custom_name: Option<&str>,
         custom_type: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("TrafficDB lock poisoned during upsert_device_override: {e}");
-                return Ok(());
-            }
-        };
         if custom_name.is_none() && custom_type.is_none() {
-            conn.execute("DELETE FROM device_overrides WHERE mac = ?1", params![mac])?;
-        } else {
-            conn.execute(
-                "INSERT OR REPLACE INTO device_overrides (mac, custom_name, custom_type, updated_at)
-                 VALUES (?1, ?2, ?3, unixepoch())",
-                params![mac, custom_name, custom_type],
-            )?;
+            return self.delete_device_override(router_id, mac);
         }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        require_override_owner(&conn, router_id)?;
+        conn.execute(
+            "INSERT INTO device_overrides(router_id,mac,custom_name,custom_type,updated_at)
+             VALUES(?1,?2,?3,?4,unixepoch())
+             ON CONFLICT(router_id,mac) DO UPDATE SET custom_name=excluded.custom_name,
+                 custom_type=excluded.custom_type,updated_at=excluded.updated_at",
+            params![
+                router_id,
+                mac.to_ascii_lowercase(),
+                custom_name,
+                custom_type
+            ],
+        )?;
         Ok(())
     }
 
-    /// Get all device overrides.
-    pub fn get_all_device_overrides(&self) -> Vec<DeviceOverride> {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("TrafficDB lock poisoned during get_all_device_overrides: {e}");
-                return vec![];
-            }
-        };
-        let mut stmt = match conn
-            .prepare("SELECT mac, custom_name, custom_type, updated_at FROM device_overrides")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("TrafficDB prepare overrides query failed: {e}");
-                return vec![];
-            }
-        };
-        stmt.query_map([], |row| {
-            Ok(DeviceOverride {
-                mac: row.get(0)?,
-                custom_name: row.get(1)?,
-                custom_type: row.get(2)?,
-                updated_at: row.get(3)?,
-            })
-        })
-        .ok()
-        .into_iter()
-        .flat_map(|r| r.filter_map(|x| x.ok()))
-        .collect()
+    /// Get all device overrides owned by one managed router.
+    pub fn get_all_device_overrides(
+        &self,
+        router_id: i64,
+    ) -> Result<Vec<DeviceOverride>, rusqlite::Error> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare(
+            "SELECT mac, custom_name, custom_type, updated_at
+             FROM device_overrides WHERE router_id = ?1",
+        )?;
+        let overrides = stmt
+            .query_map(params![router_id], |row| {
+                Ok(DeviceOverride {
+                    mac: row.get(0)?,
+                    custom_name: row.get(1)?,
+                    custom_type: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(overrides)
     }
 
-    /// Delete a device override by MAC.
-    #[allow(dead_code)]
-    pub fn delete_device_override(&self, mac: &str) -> Result<(), rusqlite::Error> {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("TrafficDB lock poisoned during delete_device_override: {e}");
-                return Ok(());
-            }
-        };
-        conn.execute("DELETE FROM device_overrides WHERE mac = ?1", params![mac])?;
+    /// Delete a device override by MAC for one managed router.
+    pub fn delete_device_override(&self, router_id: i64, mac: &str) -> Result<(), rusqlite::Error> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        require_override_owner(&conn, router_id)?;
+        conn.execute(
+            "DELETE FROM device_overrides WHERE router_id = ?1 AND mac = ?2",
+            params![router_id, mac.to_ascii_lowercase()],
+        )?;
         Ok(())
     }
 
@@ -350,6 +359,7 @@ impl TrafficDb {
         Ok(instance_id)
     }
 
+    #[cfg(test)]
     pub fn load_secret(&self, name: &str) -> Result<Option<EncryptedSecret>, rusqlite::Error> {
         let conn = self
             .conn
@@ -369,6 +379,7 @@ impl TrafficDb {
         .optional()
     }
 
+    #[cfg(test)]
     pub fn save_config_transaction(
         &self,
         values: &[(String, String)],
@@ -431,62 +442,6 @@ impl TrafficDb {
         }
         tx.commit()?;
         Ok(true)
-    }
-
-    pub fn migrate_plaintext_router_password(
-        &self,
-        encrypted: &EncryptedSecret,
-    ) -> Result<(), rusqlite::Error> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        conn.execute_batch(
-            "PRAGMA wal_checkpoint(TRUNCATE);
-             PRAGMA journal_mode=DELETE;
-             PRAGMA synchronous=FULL;
-             PRAGMA secure_delete=ON;",
-        )?;
-
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO encrypted_secrets(name, ciphertext, nonce, key_id, updated_at)
-             VALUES ('router_password', ?1, ?2, ?3, unixepoch())
-             ON CONFLICT(name) DO UPDATE SET
-                ciphertext = excluded.ciphertext,
-                nonce = excluded.nonce,
-                key_id = excluded.key_id,
-                updated_at = excluded.updated_at",
-            params![encrypted.ciphertext, encrypted.nonce, encrypted.key_id],
-        )?;
-
-        let stored: (Vec<u8>, Vec<u8>, String) = tx.query_row(
-            "SELECT ciphertext, nonce, key_id
-             FROM encrypted_secrets WHERE name = 'router_password'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        if stored.0 != encrypted.ciphertext
-            || stored.1 != encrypted.nonce
-            || stored.2 != encrypted.key_id
-        {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-
-        tx.execute(
-            "DELETE FROM config WHERE key IN ('router_password', 'routeros_password')",
-            [],
-        )?;
-        tx.commit()?;
-
-        // DELETE alone leaves recoverable bytes in old WAL frames and free
-        // pages. Compact before the process starts accepting requests.
-        conn.execute_batch(
-            "VACUUM;
-             PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;",
-        )?;
-        Ok(())
     }
 
     pub fn admin(&self) -> Result<Option<AdminRecord>, rusqlite::Error> {
@@ -1144,24 +1099,21 @@ use crate::ws::protocol::WifiInfo;
 /// Apply stored device overrides to the devices in a WifiInfo snapshot.
 /// Called by the poll engine after each fetch, and by the API handler
 /// after a user saves an override.
-pub fn apply_device_overrides(wifi: &mut WifiInfo, db: &TrafficDb) {
-    let overrides = db.get_all_device_overrides();
-    if overrides.is_empty() {
+pub fn apply_device_overrides(wifi: &mut WifiInfo, db: &TrafficDb, router_id: i64) {
+    let Ok(overrides) = db.get_all_device_overrides(router_id) else {
         return;
-    }
+    };
     let override_map: std::collections::HashMap<String, DeviceOverride> = overrides
         .into_iter()
-        .map(|o| (o.mac.to_lowercase(), o))
+        .map(|o| (o.mac.to_ascii_lowercase(), o))
         .collect();
-
     for device in &mut wifi.devices {
-        if let Some(ov) = override_map.get(&device.mac.to_lowercase()) {
-            if ov.custom_name.is_some() {
-                device.custom_name = ov.custom_name.clone();
-            }
-            if ov.custom_type.is_some() {
-                device.custom_type = ov.custom_type.clone();
-            }
+        if let Some(ov) = override_map.get(&device.mac.to_ascii_lowercase()) {
+            device.custom_name = ov.custom_name.clone();
+            device.custom_type = ov.custom_type.clone();
+        } else {
+            device.custom_name = None;
+            device.custom_type = None;
         }
     }
 }
@@ -1214,6 +1166,139 @@ fn insert_default_probe_targets(conn: &Connection) -> Result<usize, rusqlite::Er
         statement.execute(params![name, host, category, i as i64])?;
     }
     Ok(defaults.len())
+}
+
+fn require_override_owner(conn: &Connection, router_id: i64) -> Result<(), rusqlite::Error> {
+    let managed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM routers r JOIN managed_device_config c ON c.router_id=r.id
+         WHERE r.id=?1 AND r.management_state='managed' AND r.deleted_at_ms IS NULL)",
+        [router_id],
+        |r| r.get(0),
+    )?;
+    if managed {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
+    }
+}
+
+#[cfg(test)]
+mod scoped_override_tests {
+    use super::*;
+
+    #[test]
+    fn overrides_are_isolated_by_router_and_normalized_mac() {
+        let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (uuid, host) in [("router-a", "192.0.2.1"), ("router-b", "192.0.2.2")] {
+                conn.execute(
+                    "INSERT INTO routers(internal_uuid, fallback_target, identity_source,
+                     first_seen_at_ms, last_seen_at_ms, management_state)
+                     VALUES (?1, ?2, 'fallback', 1, 1, 'managed')",
+                    params![uuid, host],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs)
+                     VALUES(?1,'routeros',?2,443,'https','admin',0,3)",
+                    params![conn.last_insert_rowid(),host],
+                ).unwrap();
+            }
+        }
+        let ids = {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id FROM routers ORDER BY id").unwrap();
+            stmt.query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let (a, b) = (ids[0], ids[1]);
+        let mixed_mac = "AA:BB:CC:DD:EE:FF";
+        db.upsert_device_override(a, mixed_mac, Some("A name"), Some("phone"))
+            .unwrap();
+        db.upsert_device_override(
+            b,
+            &mixed_mac.to_ascii_lowercase(),
+            Some("B name"),
+            Some("laptop"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_all_device_overrides(a).unwrap()[0].mac,
+            mixed_mac.to_ascii_lowercase()
+        );
+        assert_eq!(
+            db.get_all_device_overrides(a).unwrap()[0].updated_at,
+            db.get_all_device_overrides(b).unwrap()[0].updated_at
+        );
+
+        let wifi = || WifiInfo {
+            interface_count: 0,
+            client_count: 1,
+            packet_loss_pct: 0.0,
+            retransmit_pct: 0.0,
+            devices: vec![crate::ws::protocol::Device {
+                mac: mixed_mac.to_string(),
+                hostname: "host".into(),
+                ip: "192.0.2.10".into(),
+                device_type: "unknown".into(),
+                signal: None,
+                connected_duration: 0,
+                dhcp_status: None,
+                dhcp_expires: None,
+                interface: None,
+                arp_status: None,
+                custom_name: None,
+                custom_type: None,
+            }],
+        };
+        let mut snapshot_a = wifi();
+        let mut snapshot_b = wifi();
+        apply_device_overrides(&mut snapshot_a, &db, a);
+        apply_device_overrides(&mut snapshot_b, &db, b);
+        assert_eq!(snapshot_a.devices[0].custom_name.as_deref(), Some("A name"));
+        assert_eq!(snapshot_b.devices[0].custom_name.as_deref(), Some("B name"));
+        assert_eq!(snapshot_b.devices[0].custom_type.as_deref(), Some("laptop"));
+
+        db.upsert_device_override(a, mixed_mac, Some("A changed"), Some("tablet"))
+            .unwrap();
+        assert_eq!(
+            db.get_all_device_overrides(b).unwrap()[0]
+                .custom_name
+                .as_deref(),
+            Some("B name")
+        );
+        db.upsert_device_override(a, mixed_mac, None, None).unwrap();
+        assert!(db.get_all_device_overrides(a).unwrap().is_empty());
+        assert_eq!(
+            db.get_all_device_overrides(b).unwrap()[0]
+                .custom_name
+                .as_deref(),
+            Some("B name")
+        );
+        apply_device_overrides(&mut snapshot_a, &db, a);
+        assert_eq!(snapshot_a.devices[0].custom_name, None);
+        assert_eq!(snapshot_a.devices[0].custom_type, None);
+        apply_device_overrides(&mut snapshot_b, &db, b);
+        assert_eq!(snapshot_b.devices[0].custom_name.as_deref(), Some("B name"));
+        db.delete_device_override(a, mixed_mac).unwrap();
+        assert_eq!(db.get_all_device_overrides(b).unwrap().len(), 1);
+        db.conn.lock().unwrap().execute(
+            "UPDATE routers SET management_state='deleted',deleted_at_ms=10,runtime_generation=runtime_generation+1 WHERE id=?1", [a],
+        ).unwrap();
+        assert!(db
+            .upsert_device_override(a, mixed_mac, Some("revive"), None)
+            .is_err());
+        assert!(db.delete_device_override(a, mixed_mac).is_err());
+        assert_eq!(
+            db.get_all_device_overrides(b).unwrap()[0]
+                .custom_name
+                .as_deref(),
+            Some("B name")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2018,50 +2103,5 @@ mod security_tests {
         let config = db.get_all_config().unwrap();
         assert_eq!(config.get("theme").map(String::as_str), Some("dark"));
         assert_eq!(config.get("config_revision").map(String::as_str), Some("1"));
-    }
-
-    #[test]
-    fn plaintext_password_migration_scrubs_database_and_wal_bytes() {
-        let path = std::env::temp_dir().join(format!(
-            "routerview-secret-migration-{}.db",
-            uuid::Uuid::new_v4()
-        ));
-        let plaintext = b"legacy-router-password-unique-fixture";
-        let db = TrafficDb::open(&path).unwrap();
-        db.set_config("routeros_password", std::str::from_utf8(plaintext).unwrap())
-            .unwrap();
-
-        let encrypted = EncryptedSecret {
-            ciphertext: vec![7; 64],
-            nonce: vec![8; 24],
-            key_id: "fixture-key".into(),
-        };
-        db.migrate_plaintext_router_password(&encrypted).unwrap();
-        assert!(!db
-            .get_all_config()
-            .unwrap()
-            .contains_key("routeros_password"));
-        drop(db);
-
-        let paths = [
-            path.clone(),
-            PathBuf::from(format!("{}-wal", path.display())),
-            PathBuf::from(format!("{}-shm", path.display())),
-            PathBuf::from(format!("{}-journal", path.display())),
-        ];
-        for candidate in &paths {
-            if let Ok(bytes) = std::fs::read(candidate) {
-                assert!(
-                    !bytes
-                        .windows(plaintext.len())
-                        .any(|window| window == plaintext),
-                    "plaintext remained in {}",
-                    candidate.display()
-                );
-            }
-        }
-        for candidate in &paths {
-            let _ = std::fs::remove_file(candidate);
-        }
     }
 }

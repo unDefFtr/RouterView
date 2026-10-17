@@ -9,6 +9,14 @@ use hkdf::Hkdf;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
+/// Canonical encrypted-secret slot for one managed device password.
+pub fn device_password_slot(device_id: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!(
+        "device/{}/router_password",
+        URL_SAFE_NO_PAD.encode(device_id.as_bytes())
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedSecret {
@@ -219,5 +227,14 @@ mod tests {
             two.decrypt("instance", "router_password", &encrypted),
             Err(SecretError::WrongKey { .. })
         ));
+    }
+
+    #[test]
+    fn device_password_slots_encode_opaque_ids_canonically() {
+        assert_eq!(
+            device_password_slot("router/a_b"),
+            "device/cm91dGVyL2FfYg/router_password"
+        );
+        assert_ne!(device_password_slot("a/b"), device_password_slot("a_b"));
     }
 }

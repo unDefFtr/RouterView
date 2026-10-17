@@ -702,7 +702,9 @@ includes the acceptance scenarios referenced above and its R0/R1/R2 limits.
 
 ## RV-003 implementation status
 
-The registry foundation implements A1/A2 schema v8, not the coordinated cutover.
+This section records the RV-003 branch state and is superseded by the RV-004
+section below. The registry foundation implements A1/A2 schema v8, not the
+coordinated cutover.
 Production daemon bootstrap and `db migrate` are deliberately gated on RV-004;
 even an existing v8 database cannot activate the singleton runtime in this build.
 No managed CRUD, deletion endpoint, new worker or multi-device runtime is enabled.
@@ -741,6 +743,47 @@ offline migration and daemon bootstrap against schema versions 0, 7 and 8:
 all six attempts refused activation with the RV-004 prerequisite and preserved
 schema, configuration, public/integer identities and `user_version`.
 No live RouterOS, multi-device worker, frontend or container scenario was run.
+
+## RV-004 implementation status
+
+RV-004 completes the A3/A4 persistence cutover and removes the RV-003 activation
+gate. The production migration path supplies the effective environment and
+cipher to `schema::apply_migrations_with_import`; its callback runs
+`legacy_import::import_once` inside the same immediate transaction as schema
+creation, binding, config/revision import, scoped credential re-encryption, MAC
+ownership migration, singleton-key removal and completion. The import decrypts
+and verifies every existing encrypted row before mutation, rejects conflicting
+aliases and normalized MAC collisions, and never copies one device's config,
+credential or overrides to historical identities. A wrong key, corrupt row,
+late trigger failure or invalid input rolls back schema, version, configuration,
+credentials, overrides and the backup-independent source state together.
+
+Successful completion is durable and replayed without rebinding. The
+single-device runtime admits only the durable imported owner (or one explicitly
+created device after an empty import), acquires a startup generation, refuses
+multiple managed devices, and loads the password only from the canonical scoped
+slot. Connection environment values are import-only inputs. `keys verify` and
+rotation enumerate and validate every scoped row atomically; plaintext legacy
+backups are encrypted in memory before the import commits, and restoring over a
+still-plaintext source requires the matching key to encrypt the recovery
+backup.
+
+This remains a single-device compatibility cutover. Multi-device workers,
+managed-device CRUD/deletion, scoped WS/history APIs, frontend selection, and
+Workspace/Topology are not enabled. RV-005 onward still own worker extraction,
+fencing, CRUD, scoped clients and operational rollback rehearsal.
+
+| A3/A4 acceptance | RV-004 coverage |
+| --- | --- |
+| Decrypt legacy singleton and re-encrypt under the public device identity; remove legacy/plaintext slots | Atomic import test verifies canonical slot, plaintext alias removal and no global password |
+| Ciphertext swap, wrong field context, wrong/corrupt key | Scoped credential and key management tests require authenticated decryption failure and whole-rotation rollback |
+| Stale A revision/concurrent A/B replacement, interval-only generation | Scoped transaction tests prove CAS isolation, no service/secret/generation bleed and generation retention |
+| Clear/delete removes the slot; no environment reload | Clear then restart test verifies empty credential and degraded readiness |
+| Verify and rotate all scoped rows; restore matching key | Two-device verify/rotation and backup/restore fixtures cover every credential |
+| Overrides scoped by `(router_id, normalized_mac)`; A/B same MAC | Composite CRUD/application regression requires lowercase storage, independent names/types, clear/delete isolation and deleted-owner rejection |
+| Legacy overrides imported once; collisions fail | Import tests assign all overrides only to the bound owner and roll back on normalization collision |
+| Failure leaves prior schema/data unchanged; replay idempotent | Whole-database snapshot comparison covers key, alias, revision, collision, late-commit and wrong-key failures |
+| Existing router/interface IDs, traffic totals, rollups, gaps and checkpoints | Integrated v7 fixture compares every traffic row before/after and verifies another history-only identity is untouched |
 
 ## Verification of the original RV-002 ADR
 

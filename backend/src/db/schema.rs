@@ -8,19 +8,6 @@ pub struct LegacyCounts {
     pub traffic_1m: u64,
 }
 
-pub(crate) fn require_rv004_completion(version: i64) -> DatabaseResult<()> {
-    #[cfg(not(test))]
-    if version <= CURRENT_SCHEMA_VERSION {
-        return Err(DatabaseError::Verification(
-            "database upgrades are blocked pending RV004 atomic configuration/secret/MAC importer"
-                .into(),
-        ));
-    }
-    #[cfg(test)]
-    let _ = version;
-    Ok(())
-}
-
 pub fn user_version(conn: &Connection) -> DatabaseResult<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
@@ -44,7 +31,6 @@ pub fn has_user_tables(conn: &Connection) -> DatabaseResult<bool> {
 }
 
 pub fn bootstrap_security_schema(conn: &mut Connection) -> DatabaseResult<()> {
-    require_rv004_completion(user_version(conn)?)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS config (
@@ -57,13 +43,18 @@ pub fn bootstrap_security_schema(conn: &mut Connection) -> DatabaseResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn apply_migrations(
     conn: &mut Connection,
     original_version: i64,
     backup: Option<&BackupArtifact>,
 ) -> DatabaseResult<()> {
-    require_rv004_completion(original_version)?;
-    apply_migrations_with_import(conn, original_version, backup, |_| Ok(()))
+    apply_migrations_with_import(conn, original_version, backup, |tx| {
+        if table_exists(tx, "device_overrides")? {
+            super::legacy_import::migrate_overrides(tx, None)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn apply_migrations_with_import(
@@ -78,7 +69,6 @@ pub(crate) fn apply_migrations_with_import(
             supported: CURRENT_SCHEMA_VERSION,
         });
     }
-    require_rv004_completion(original_version)?;
     if original_version == CURRENT_SCHEMA_VERSION {
         return Ok(());
     }

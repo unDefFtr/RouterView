@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use tracing::info;
-
 use crate::backends::RouterType;
 use crate::config::Config;
 use crate::db::TrafficDb;
@@ -209,75 +207,70 @@ impl MergedConfig {
 pub struct ConfigStore;
 
 impl ConfigStore {
-    /// Load merged config: env defaults + DB overrides.
+    /// Finish the one-time import before exposing durable managed configuration.
     pub fn load(
         db: &TrafficDb,
         env: &Config,
         cipher: &SecretCipher,
     ) -> Result<MergedConfig, AppError> {
-        let mut overrides = db.get_all_config()?;
-        info!("ConfigStore: loaded {} overrides from DB", overrides.len());
-        let instance_id = db.instance_id()?;
-
-        let canonical_plaintext = overrides.get("router_password").cloned();
-        let legacy_plaintext = overrides.get("routeros_password").cloned();
-        if canonical_plaintext.is_some()
-            && legacy_plaintext.is_some()
-            && canonical_plaintext != legacy_plaintext
-        {
-            return Err(AppError::InvalidData(
-                "conflicting router_password and routeros_password values; remove one before migration"
-                    .into(),
-            ));
-        }
-        let plaintext = canonical_plaintext
-            .or(legacy_plaintext)
-            .filter(|value| !value.is_empty());
-        let had_plaintext = plaintext.is_some();
-        let stored_secret = db.load_secret("router_password")?;
-        let password = if let Some(encrypted) = stored_secret {
-            let decrypted = cipher
-                .decrypt(&instance_id, "router_password", &encrypted)
-                .map_err(|error| AppError::Secret(error.to_string()))?;
-            let decrypted = String::from_utf8(decrypted)
-                .map_err(|_| AppError::Secret("router password is not valid UTF-8".into()))?;
-            if plaintext
-                .as_ref()
-                .is_some_and(|legacy| legacy != &decrypted)
+        db.finish_migrations(env, cipher)
+            .map_err(|error| AppError::Internal(error.to_string()))?;
+        let mut service = db.get_all_config()?;
+        let router_id = db.singleton_managed_device_id()?;
+        let mut runtime_env = env.clone();
+        // Deployment connection variables are not a live fallback after import.
+        runtime_env.router_host = "192.168.88.1".into();
+        runtime_env.router_port = 443;
+        runtime_env.router_scheme = "https".into();
+        runtime_env.router_username = "admin".into();
+        runtime_env.router_type = RouterType::RouterOs;
+        runtime_env.poll_interval_secs = 3;
+        runtime_env.router_password.clear();
+        runtime_env.accept_invalid_certs = false;
+        let service_keys = [
+            "probe_interval_secs",
+            "server_port",
+            "db_raw_retention_days",
+            "db_total_retention_days",
+            "theme",
+            "latency_good_ms",
+            "latency_poor_ms",
+            "allow_insecure_router_http",
+        ];
+        service.retain(|key, _| service_keys.contains(&key.as_str()));
+        let mut merged = MergedConfig::from_env_and_db(&runtime_env, &service);
+        if let Some(router_id) = router_id {
+            // Resolve the durable public identity from its selected integer binding.
+            let device_id = db.managed_device_id(router_id)?;
+            if let Some(device) =
+                db.load_managed_device_config(router_id, &device_id, &db.instance_id()?, cipher)?
             {
-                return Err(AppError::InvalidData(
-                    "encrypted and plaintext router passwords conflict; refusing automatic migration"
-                        .into(),
-                ));
+                merged.revision = device.revision;
+                merged.router_type = match device.router_type.as_str() {
+                    "routeros" => RouterType::RouterOs,
+                    _ => {
+                        return Err(AppError::InvalidData(
+                            "unsupported managed router type".into(),
+                        ))
+                    }
+                };
+                merged.router_host = device.host;
+                merged.router_port = device.port;
+                merged.router_scheme = device.scheme;
+                merged.router_username = device.username;
+                merged.accept_invalid_certs = device.accept_invalid_certs;
+                merged.poll_interval_secs = device.poll_interval_secs;
+                merged.router_password = device
+                    .password
+                    .map(|bytes| {
+                        String::from_utf8(bytes).map_err(|_| {
+                            AppError::Secret("router password is not valid UTF-8".into())
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
             }
-            if had_plaintext {
-                db.migrate_plaintext_router_password(&encrypted)?;
-            }
-            decrypted
-        } else {
-            let value = plaintext.unwrap_or_else(|| env.router_password.clone());
-            if !value.is_empty() {
-                let encrypted = cipher
-                    .encrypt(&instance_id, "router_password", value.as_bytes())
-                    .map_err(|error| AppError::Secret(error.to_string()))?;
-                if had_plaintext {
-                    db.migrate_plaintext_router_password(&encrypted)?;
-                } else {
-                    db.save_config_transaction(
-                        &[],
-                        Some(("router_password", &encrypted)),
-                        None,
-                        None,
-                    )?;
-                }
-            }
-            value
-        };
-
-        overrides.remove("router_password");
-        overrides.remove("routeros_password");
-        let mut merged = MergedConfig::from_env_and_db(env, &overrides);
-        merged.router_password = password;
+        }
         merged.validate()?;
         Ok(merged)
     }
@@ -322,5 +315,18 @@ mod tests {
         config = valid_config();
         config.latency_poor_ms = 2001;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn fresh_load_uses_built_in_device_defaults_and_ignores_runtime_environment_password() {
+        let db = TrafficDb::open_for_bootstrap(std::path::Path::new(":memory:")).unwrap();
+        let cipher = SecretCipher::from_bytes([19; 32]);
+        let mut env = Config::test_defaults();
+        ConfigStore::load(&db, &env, &cipher).unwrap();
+        env.router_host = "env-router.example".into();
+        env.router_password = "legacy-env-password".into();
+        let loaded = ConfigStore::load(&db, &env, &cipher).unwrap();
+        assert_ne!(loaded.router_host, env.router_host);
+        assert!(loaded.router_password.is_empty());
     }
 }

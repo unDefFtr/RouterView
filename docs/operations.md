@@ -475,16 +475,22 @@ restored instance passes readiness and traffic sampling checks.
 
 ## Upgrade and migration
 
-**RV-003 development gate:** schema v8 and the managed-registry persistence
-interfaces are not a deployable upgrade. This development build refuses daemon
-bootstrap and offline `db migrate` before schema/configuration writes, including
-when a v8 database is supplied. RV-004 must integrate effective singleton config,
-device-bound credential reencryption, MAC ownership, singleton-key removal and
-the completion record into the schema migration's single transaction before
-removing this gate. Do not manually advance `user_version`, insert a completion
-record, or start singleton writers against these tables. Continue operating the
-previous matching release and database until the coordinated cutover is ready.
-The v8 test fixtures do not indicate multi-device runtime support.
+**RV-004 activation status:** schema v8 now migrates in one transaction. The
+importer binds the one effective legacy connection to a single matching or newly
+created identity, imports that connection and revision into
+`managed_device_config`, decrypts and re-encrypts the legacy password into the
+canonical device-scoped slot, assigns all legacy MAC overrides only to that
+owner, removes the singleton device keys, and writes the durable completion
+record. A failure at any step rolls back the whole transaction. Production
+bootstrap and `db migrate` validate completion and decrypt every scoped
+credential before activation.
+
+The runtime remains single-device. Multi-device workers, managed-device CRUD,
+deletion, scoped frontend contracts, and Workspace/Topology are not enabled; a
+database with more than one managed device is refused by the singleton runtime.
+Do not manually advance `user_version`, edit the completion record, or insert
+device config rows. A fresh installation records an empty import result; the
+first authenticated configuration save atomically creates the single device.
 
 1. Read the release notes, record the current output of
    `docker compose config --images`, and back up the master key separately.
@@ -534,10 +540,26 @@ The v8 test fixtures do not indicate multi-device runtime support.
    ```
 
 Migration refuses to proceed when integrity checks fail, available space is
-below 2.2 times the database footprint, plaintext legacy credentials would be
-copied into a backup, or a temporary migration table is inconsistent. The
-separate `keys verify` steps make decryption a required operational precondition
-and postcondition.
+below 2.2 times the database footprint, the active master key cannot decrypt
+every existing encrypted row, legacy configuration aliases conflict, MAC
+overrides collide after normalization, or a temporary migration table is
+inconsistent. The separate `keys verify` steps make decryption a required
+operational precondition and postcondition.
+
+A legacy plaintext router password is never copied into a backup file. Before
+the import transaction, the pre-migration backup is built from an in-memory
+snapshot whose plaintext aliases are replaced by an encrypted row; the source
+database is not changed until the import commits. Restoring over a database that
+still contains a plaintext password therefore requires
+`ROUTERVIEW_MASTER_KEY_FILE` to encrypt that recovery backup. If the key is
+missing or wrong, restore aborts before replacing the target.
+
+Connection environment variables participate only in this one-time import using
+the existing DB override > environment > built-in precedence. After completion,
+the singleton reads its configuration and password only from the managed device
+row and scoped encrypted slot; it never falls back to environment connection
+values. The imported device keeps the legacy `config_revision` as its initial
+device revision. Only that device receives legacy defaults and MAC overrides.
 
 For a GHCR rollback, set both image variables to the previous exact version or
 recorded digests and run `docker compose pull` before restoring and starting the
@@ -555,8 +577,11 @@ docker compose run --rm --no-deps backend db export-legacy \
 The export contains legacy traffic, non-secret configuration, device overrides,
 probe targets, quality metadata, and a checksum manifest. It intentionally
 excludes administrators, sessions, pairing codes, and encrypted credentials;
-recreate those on the older release. Never point an older binary directly at a
-newer database, and never rely on `git revert` as a database rollback.
+recreate those on the older release. It refuses a database with more than one
+router identity because a legacy projection cannot represent scoped ownership
+or flatten colliding MAC overrides; retain the full new-schema backup instead.
+Never point an older binary directly at a newer database, and never rely on
+`git revert` as a database rollback.
 
 ## Master-key verification and rotation
 
@@ -571,9 +596,11 @@ docker compose run --rm --no-deps backend keys verify
 
 `keys verify` reads the database from `DB_PATH` and the active key only from
 the file named by `ROUTERVIEW_MASTER_KEY_FILE`. It decrypts every encrypted
-field and exits nonzero if the database is locked, the key is wrong, or any
-encrypted row is corrupt. It refuses to create a database when `DB_PATH` does
-not exist.
+field, including each `device/<base64url(DeviceId)>/router_password` slot, and
+exits nonzero if the database is locked, the key is wrong, a scoped row lacks a
+managed owner, or any encrypted row is corrupt. It refuses to create a database
+when `DB_PATH` does not exist. Verification of an older pre-security database
+without an `encrypted_secrets` table is read-only and reports zero secrets.
 
 Rotate only during a maintenance window after taking a verified database
 backup. Create a staged key without putting its bytes in argv or an environment

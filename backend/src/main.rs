@@ -63,11 +63,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let secret_cipher = Arc::new(secrets::SecretCipher::from_file(
         &env_config.master_key_file,
     )?);
-    let instance_id = traffic_db.instance_id()?;
 
-    // Merge env config with DB overrides
+    // Complete the atomic legacy import before loading any device runtime state.
     let merged_config = ConfigStore::load(&traffic_db, &env_config, &secret_cipher)?;
-    traffic_db.finish_migrations()?;
+    let instance_id = traffic_db.instance_id()?;
+    let bound_identity = traffic_db.singleton_runtime_binding(true)?;
     traffic_db.revoke_oidc_sessions_with_other_policy(
         oidc.policy_fingerprint(),
         chrono::Utc::now().timestamp(),
@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         broadcast_tx.clone(),
         snapshot_cache.clone(),
         traffic_db.clone(),
-        None, // RV-004/005 must complete import and acquire a generation before worker admission.
+        bound_identity,
         probe_targets_arc.clone(),
     )
     .await;
@@ -560,7 +560,6 @@ async fn run_admin_cli() -> Result<bool, Box<dyn std::error::Error>> {
     let database = db::TrafficDb::open_for_bootstrap(&db_path)?;
     let secret_cipher = secrets::SecretCipher::from_file(&env_config.master_key_file)?;
     ConfigStore::load(&database, &env_config, &secret_cipher)?;
-    database.finish_migrations()?;
     auth::create_admin_from_cli(&database, username, &password, command == "reset-password")?;
     if let Err(error) =
         auth::remove_setup_token_file(std::path::Path::new(&env_config.setup_token_file))
@@ -629,7 +628,14 @@ fn run_database_cli() -> Result<bool, Box<dyn std::error::Error>> {
         }
         "migrate" => {
             require_positionals(command, &parsed.positionals, 0)?;
-            let report = db::migrate_database(&database_path, parsed.backup_dir.as_deref())?;
+            let env_config = Config::from_env()?;
+            let cipher = secrets::SecretCipher::from_file(&env_config.master_key_file)?;
+            let report = db::migrate_database(
+                &database_path,
+                parsed.backup_dir.as_deref(),
+                &env_config,
+                &cipher,
+            )?;
             println!(
                 "database={} migrated_from={} migrated_to={}",
                 report.path.display(),
@@ -650,10 +656,15 @@ fn run_database_cli() -> Result<bool, Box<dyn std::error::Error>> {
         }
         "restore" => {
             require_positionals(command, &parsed.positionals, 1)?;
+            let _ = dotenvy::dotenv();
+            let cipher = std::env::var_os("ROUTERVIEW_MASTER_KEY_FILE")
+                .map(secrets::SecretCipher::from_file)
+                .transpose()?;
             let report = db::restore_database(
                 &database_path,
                 &std::path::PathBuf::from(&parsed.positionals[0]),
                 parsed.backup_dir.as_deref(),
+                cipher.as_ref(),
             )?;
             println!(
                 "database={} restored_from={}",

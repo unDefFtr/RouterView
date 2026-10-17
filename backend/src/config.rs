@@ -9,6 +9,8 @@ use crate::backends::RouterType;
 pub struct Config {
     /// Router type (default: "routeros")
     pub router_type: RouterType,
+    /// Whether connection defaults were explicitly supplied for the one-time import.
+    pub legacy_connection_intent: bool,
     /// Router hostname or IP address
     pub router_host: String,
     /// Router REST API port (default: 443 for HTTPS, 80 for HTTP)
@@ -86,6 +88,35 @@ impl std::fmt::Debug for OidcConfig {
 }
 
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn test_defaults() -> Self {
+        Self {
+            router_type: RouterType::RouterOs,
+            legacy_connection_intent: false,
+            router_host: "192.168.88.1".into(),
+            router_port: 443,
+            router_scheme: "https".into(),
+            router_username: "admin".into(),
+            router_password: String::new(),
+            accept_invalid_certs: false,
+            poll_interval_secs: 3,
+            server_port: 3001,
+            setup_port: 3002,
+            setup_token_file: String::new(),
+            public_origin: "https://localhost".into(),
+            trusted_proxy_cidrs: vec![],
+            master_key_file: String::new(),
+            allow_insecure_router_http: false,
+            probe_interval_secs: 60,
+            db_path: String::new(),
+            db_raw_retention_days: 7,
+            db_total_retention_days: 90,
+            latency_good_ms: 30,
+            latency_poor_ms: 100,
+            oidc: None,
+        }
+    }
+
     /// Load configuration from environment variables.
     ///
     /// Attempts to load `.env` file first via dotenvy, then falls back to
@@ -95,6 +126,27 @@ impl Config {
     /// for backward compatibility.
     pub fn from_env() -> Result<Self, ConfigError> {
         let _ = dotenvy::dotenv();
+        let connection_aliases = [
+            ("ROUTER_TYPE", "ROUTEROS_TYPE"),
+            ("ROUTER_HOST", "ROUTEROS_HOST"),
+            ("ROUTER_PORT", "ROUTEROS_PORT"),
+            ("ROUTER_SCHEME", "ROUTEROS_SCHEME"),
+            ("ROUTER_USERNAME", "ROUTEROS_USERNAME"),
+            ("ROUTER_PASSWORD", "ROUTEROS_PASSWORD"),
+            ("ROUTER_INSECURE_TLS", "ROUTEROS_INSECURE_TLS"),
+        ];
+        for (canonical, legacy) in connection_aliases {
+            if let (Ok(a), Ok(b)) = (env::var(canonical), env::var(legacy)) {
+                if a != b {
+                    return Err(ConfigError::InvalidFormat(format!(
+                        "conflicting {canonical} and {legacy} values"
+                    )));
+                }
+            }
+        }
+        let legacy_connection_intent = connection_aliases
+            .iter()
+            .any(|(a, b)| env::var_os(a).is_some() || env::var_os(b).is_some());
 
         let scheme = env_host("ROUTER_SCHEME", "ROUTEROS_SCHEME")
             .map(|s| s.to_lowercase())
@@ -128,6 +180,7 @@ impl Config {
         let oidc = load_oidc_config(&public_origin)?;
         Ok(Config {
             router_type,
+            legacy_connection_intent,
             router_host: env_host("ROUTER_HOST", "ROUTEROS_HOST")
                 .unwrap_or_else(|| "192.168.88.1".to_string()),
             router_port: parse_env_host("ROUTER_PORT", "ROUTEROS_PORT", default_port)?,
