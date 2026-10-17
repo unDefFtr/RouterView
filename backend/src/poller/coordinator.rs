@@ -1656,6 +1656,9 @@ mod tests {
     fn drain_options(drain_timeout: Duration) -> (CoordinatorOptions, Arc<AtomicUsize>) {
         let (mut options, batches) = fast_options();
         options.drain_timeout = drain_timeout;
+        // Lifecycle races must not depend on the maintenance or probe schedules.
+        options.maintenance_interval = Duration::from_secs(3600);
+        options.probe_interval = Some(Duration::from_secs(3600));
         (options, batches)
     }
 
