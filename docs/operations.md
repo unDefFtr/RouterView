@@ -183,16 +183,25 @@ image versions, Compose networks, and container hardening. Changing these
 settings requires normal deployment review and, where applicable, container
 recreation.
 
-The first-run wizard owns the RouterOS endpoint and credentials, HTTPS/TLS
-compatibility choices, polling and probe intervals, raw and aggregate retention
-periods, and theme. Latency-quality thresholds and probe targets remain in the
-ordinary authenticated settings pages rather than the first-run wizard.
+The first-run wizard creates the first managed device (endpoint, credentials,
+TLS compatibility, device poll interval) and the service preferences (probe
+interval, retention, theme). The ordinary authenticated settings pages keep
+service preferences editable, and for an installation with exactly one managed
+device they also edit that device's connection, display name and poll interval.
+Latency-quality thresholds and probe targets remain in the ordinary settings
+pages rather than the first-run wizard.
 
-The backend continues to accept the legacy RouterOS, polling, probe, and
-retention environment variables for upgrades and automation. Effective
-precedence is SQLite override, then environment fallback, then built-in default.
-An upgrade does not copy environment fallbacks into SQLite automatically; the
-wizard or settings page creates an override only when an administrator saves it.
+The one-time legacy import reads the legacy RouterOS, polling, probe and
+retention environment variables and SQLite overrides to build the initial
+managed device. After the import completes, device connection fields,
+`accept_invalid_certs`, the device poll interval and onboarding state belong
+exclusively to managed-device rows; they are never merged from the environment
+again and `GET/PUT /api/config` rejects them. Service settings keep the
+precedence SQLite override, then environment default, then built-in default.
+An upgrade does not copy environment fallbacks into SQLite automatically; a
+wizard or settings save writes an override only when an administrator saves it.
+The deployment-owned plain-HTTP policy, `server_port` and the master key are
+never writable through the API.
 
 OIDC configuration is intentionally not migrated to the WebUI. Its issuer,
 client identifier, secret and CA files, scopes, and group mapping are evaluated
@@ -407,10 +416,21 @@ protection for administrator credentials and session cookies.
 
 ## Health and logs
 
-`/api/health` is the process liveness endpoint used by Compose. `/api/ready`
-returns 200 only after a recent successful poll; it returns 503 while the
-poller is starting, degraded, stopped, or stale. Readiness exposes stable reason
-codes and counters but not internal RouterOS or database error details.
+`/api/health` is the process liveness endpoint used by Compose. `/api/ready` is
+service readiness: it returns 200 when the database is reachable and the
+coordinator supervisors are healthy, regardless of how many managed devices
+exist or whether any of them can reach its router. It returns 503 only for:
+
+- `database_unavailable`: the database liveness probe fails.
+- `supervisor_failed`: the device coordinator task exited or panicked.
+- `shutting_down`: the process is draining.
+- `maintenance_degraded`: the rollup/retention service recorded a failure.
+
+The response body is only `status`, `reason` and `version`. It never contains
+device IDs, router hosts, inventory counts, connection errors or credentials.
+A disconnected WebSocket and an offline or unconfigured router do not make the
+service not-ready. Per-device health is an authenticated managed-device field
+(`readiness` in `GET /api/managed-devices`), not a service readiness input.
 
 ```bash
 docker compose ps
@@ -422,14 +442,60 @@ curl --fail --cacert routerview-local-ca.crt \
   "https://${ROUTERVIEW_DOMAIN}/api/ready"
 ```
 
-An unconfigured or unreachable router makes readiness fail without making
-liveness fail. Use the authenticated settings UI and backend logs to diagnose
-that state; do not point the Compose health check at `/api/ready`.
+Use the authenticated settings UI, the managed-device API and backend logs to
+diagnose an offline device; do not point the Compose health check at
+`/api/ready`.
 
 Logs must never contain RouterOS passwords, session tokens, CSRF tokens, setup
 tokens, encryption keys, OIDC authorization codes, state, nonce, PKCE verifiers,
 provider tokens, sensitive claims, or upstream response bodies. Export logs
 before restarting when investigating a crash loop.
+
+### Managed device API
+
+All routes below require an authenticated session. Mutations require the exact
+`Origin`, the `X-CSRF-Token` header and its matching cookie, and an admin role;
+viewer sessions may only read. Device IDs are server-generated UUID v4 values.
+
+| Method | Route |
+| --- | --- |
+| GET | `/api/managed-devices` |
+| POST | `/api/managed-devices` |
+| POST | `/api/managed-devices/test-connection` |
+| GET, DELETE | `/api/managed-devices/{device_id}` |
+| GET, PUT | `/api/managed-devices/{device_id}/config` |
+| POST | `/api/managed-devices/{device_id}/test-connection` |
+
+`PUT /api/managed-devices/{device_id}/config` requires `expected_revision`; a
+stale value returns 409 and the caller must re-read the device configuration.
+Device revisions are independent of the service revision. Registration commits
+the device, its scoped credential and the first-device legacy designation, then
+activates the worker: an unreachable router still returns 201 with a device
+whose `readiness.state` becomes `degraded`, and a later reconciliation failure is
+reported as 500 without rolling back the committed row.
+
+`DELETE` commits the tombstone first and drains the runtime before returning 204.
+A drain failure returns 503 with code `device_drain_failed`; the tombstone
+stands, and repeating the same `DELETE` retries the drain and returns 204 when it
+completes. A repeated delete of a retired device is also 204. `GET` on a retired
+device returns its lifecycle detail without configuration or credentials, and
+its configuration endpoint returns 410 `gone`. History remains readable by the
+retired identity for the retention window.
+
+`GET` and `PUT /api/config` are service-only. They expose probe interval,
+retention, latency thresholds, theme and the deployment HTTP policy; device
+connection fields, device poll interval, `accept_invalid_certs` and onboarding
+state are rejected with 422. `server_port` and `allow_insecure_router_http` are
+deployment-owned and never accepted from the API.
+
+Every managed device with a configuration row runs its own worker. Only one
+device feeds the legacy unscoped `/ws` stream and `GET /api/devices`: the A1
+import owner, or the first device registered on an installation whose import
+completed with no device. This designation is durable and is never reassigned;
+deleting that device leaves the legacy stream with no unscoped publisher until
+scoped WebSocket subscriptions ship (RV-009). The bundled frontend is a
+zero/one-device compatibility bridge: with more than one managed device it shows
+an explicit unavailable state for connection settings and never selects a target.
 
 ## Database backup and restore
 

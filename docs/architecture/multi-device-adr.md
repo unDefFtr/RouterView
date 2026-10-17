@@ -937,6 +937,127 @@ RV-006 verification used the pinned Nix toolchain (`rustc`/`clippy`/`rustfmt`
 multi-installation deployment was exercised, and the deletion route is not
 reachable from HTTP yet.
 
+## RV-007 implementation status
+
+RV-007 exposes the managed-device registry through authenticated REST routes,
+splits service configuration from device configuration, and redefines
+`/api/ready` as service readiness. It adds no schema migration: the durable
+legacy-publisher designation uses the existing `config` key/value table, and
+`routers.display_name` already existed in v8.
+
+**Service/device configuration split.** `config_store::MergedConfig` became
+`ServiceConfig` with only `revision`, `probe_interval_secs`, `server_port`,
+retentions, latency thresholds, `theme` and the deployment-owned
+`allow_insecure_router_http`. `TrafficDb::save_service_config` applies an
+allowlisted patch under one Immediate transaction and increments only
+`config_revision`. `GET/PUT /api/config` expose and accept only those fields;
+device connection fields, device poll interval, `accept_invalid_certs`,
+`server_port`, `allow_insecure_router_http`, `wizard_completed` and
+`onboarding_state` are rejected with 422. Legacy connection resolution for the
+one-time import moved from `MergedConfig` into a private `LegacyConnection`
+helper in `db/legacy_import.rs`; alias checks, limits and import behavior are
+unchanged.
+
+**Registry persistence.** `ManagedDeviceConnection`, `ManagedDeviceRow`,
+`ManagedDeviceConfig`, `ManagedRuntimeDevice` and `ManagedRegistration` model
+the API-facing registry. `register_managed_device` writes the router binding,
+its configuration row, its scoped credential and (for the first device after an
+empty import) the legacy designation in one transaction; the UUID v4 public
+identity is allocated before any connection attempt and hardware identity is
+never accepted from a client. `find_managed_device`/`list_managed_devices`
+distinguish managed, deleted, history-only and unknown IDs without reading
+ciphertext. `save_managed_device_config` is now a managed-row-only device-local
+CAS: stale revisions and crossed identity pairs return `None`, `display_name`,
+`poll_interval_secs` and `onboarding_state` keep the runtime generation, and
+connection/credential changes advance it. `list_managed_runtime_devices` returns
+one entry per configuration row with only its scoped secret decrypted, and
+`health_check` backs service readiness.
+
+**Legacy publisher.** Every managed device with a configuration row runs an
+independent worker; `DeviceRuntimeSpec::from_device_config` carries
+`legacy_publish`. `SnapshotCache` tags entries and exposes `read_legacy()`, and
+the worker gates snapshot, update and connection-status broadcasts. The durable
+publisher is the A1 import owner or the first device explicitly registered after
+an empty import (`legacy_device_id`), never reassigned, never re-elected after
+deletion. `/ws` and `/api/devices` read only that device. Deleting it leaves the
+unscoped stream without a publisher until RV-009.
+
+**REST contract.** Authenticated routes (viewer read-only, admin mutations with
+Origin and CSRF):
+
+| Method | Route |
+| --- | --- |
+| GET | `/api/managed-devices` |
+| POST | `/api/managed-devices` |
+| POST | `/api/managed-devices/test-connection` |
+| GET, DELETE | `/api/managed-devices/{device_id}` |
+| GET, PUT | `/api/managed-devices/{device_id}/config` |
+| POST | `/api/managed-devices/{device_id}/test-connection` |
+
+Registration commits then reconciles, so an unreachable router still returns
+201 with `readiness.state: degraded`; an unknown ID is 404, `history_only` is 409
+`not_managed`, a retired device's config is 410 `gone`, and a repeated DELETE is
+204. Stale `expected_revision` is 409. A DELETE whose drain fails returns 503
+`device_drain_failed` with the tombstone committed, and repeating it retries the
+drain. Connection tests build strictly from the request draft or strictly from
+that device's saved credential; no saved, deployment or other-device value fills
+a missing field.
+
+**Readiness.** `/api/ready` reports `ready`/`not_ready` with only `status`,
+`reason` and `version`. It is 200 with zero devices and with offline devices, and
+503 only for `database_unavailable`, `supervisor_failed`, `shutting_down` or
+`maintenance_degraded`. Per-device readiness stays in the authenticated managed
+device payload; it is never aggregated into the service endpoint.
+
+**Frontend bridge.** `frontend/src/api` exposes service and managed-device
+clients with separate revision queues; device conflicts refresh only that device.
+`SettingsView` keeps service settings editable with zero devices, edits the
+single device's connection, display name and poll interval, and shows an explicit
+unavailable notice without selecting a target when several devices exist.
+`WizardView` creates a device once (POST then `wizard_completed` PUT) or updates
+the single pending device, and the router guard forces the wizard only for zero
+or exactly one incomplete device, redirecting away from a completed one.
+
+### RV-007 acceptance
+
+| Scenario | Coverage |
+| --- | --- |
+| Registration atomically allocates identity, config and credential | `db::scoped_config_tests::registration_allocates_identity_config_and_secret_atomically` |
+| Fresh registration after an empty import sets the legacy designation once | Same test; `second_registration_keeps_the_designation_and_scoped_secrets`; `legacy_designation_backfills_exactly_one_existing_device`; `imported_owner_is_the_legacy_device_without_a_config_key` |
+| Device CAS rejects stale revisions and crossed A/B writes; interval/display/onboarding keep the generation | `concurrent_a_b_credentials_and_stale_revisions_cannot_cross_owners`, `interval_display_and_onboarding_keep_generation_but_clear_fences` |
+| Generation overflow rolls back config, revision and credential together | `generation_overflow_rolls_back_config_revision_and_secret_together` |
+| Service revision is independent and rejects device keys | `service_config_revision_is_independent_of_device_revisions`, `db::tests::config_revision_check_is_atomic`, `api::system::tests::service_config_update_advances_only_the_service_revision` |
+| Runtime listing decrypts only scoped slots and skips devices without configuration | `runtime_listing_decrypts_only_scoped_slots` |
+| Tombstone clears live state and the designation; repeat delete is idempotent | `tombstone_clears_the_designation_after_the_owner_is_retired`; RV-006 tombstone history test |
+| Poll-learned duplicate serial leaves the scope degraded without merging or writing | `poller::coordinator::tests::hardware_identity_conflict_degrades_scope_without_merging_records` |
+| Only the designated worker emits or contributes to the legacy view | `non_legacy_worker_polls_without_emitting_or_publishing_legacy`, `only_the_designated_worker_contributes_to_the_legacy_view` |
+| Auth, Origin, CSRF and viewer read-only enforcement | `router::tests::managed_routes_enforce_authentication_origin_csrf_and_roles` |
+| Offline registration returns 201 with degraded per-device readiness | `router::tests::offline_registration_reports_degraded_readiness_and_survives_listing` |
+| Multiple devices expose no default selection | `router::tests::multiple_devices_have_no_default_selection` |
+| One device revision admits exactly one concurrent update | `router::tests::concurrent_config_updates_use_one_device_revision` |
+| A/B updates never cross config, secret or runtime | `router::tests::device_updates_never_cross_other_devices` |
+| Connection-test draft/credential contract | `router::tests::connection_tests_require_complete_drafts_and_saved_credentials`, `api::managed_devices::tests` |
+| Deletion statuses, tombstone detail and history-only guard | `router::tests::deletion_contract_is_terminal_and_idempotent` |
+| Service config is device-free and revisions stay independent over HTTP | `router::tests::service_config_is_device_free_and_revisions_are_independent` |
+| `/api/ready` ignores inventory/offline devices and fails on supervisor exit | `router::tests::service_readiness_ignores_device_inventory_and_offline_state`, `api::system::tests::service_readiness_is_independent_of_device_inventory` |
+| Registration vs credential-clear ordering (RV-006 P1 regression) | `router::tests::first_device_registration_is_ordered_against_credential_clear` |
+| Frontend zero/one/multiple device behavior and single creation | `SettingsView.test.ts`, `WizardView.test.ts`, `router/index.test.ts`, `api/index.test.ts` |
+
+One plan status expectation was corrected: an unsafe test target such as
+`127.0.0.1` is rejected by the shared resolver as 403 `forbidden`, not 422,
+because it is the same fail-closed target validator used by polling.
+
+RV-007 verification used Rust `1.91.1`: `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
+`cargo test --workspace --all-targets --all-features --locked` (311 passed) and
+`cargo build --workspace --all-targets --all-features --locked`. The frontend
+ran on the available Node `24.18.0` and pnpm `10.28.0` rather than the pinned
+Node `24.4.0`/pnpm `10.24.0`; `pnpm --dir frontend typecheck`,
+`pnpm --dir frontend test --run` (132 passed) and `pnpm --dir frontend build`
+(including the bundle-budget check) passed. No live RouterOS device, Compose
+deployment or real browser session was exercised; the HTTP contract is covered
+by the in-process router tests and the UI by component tests.
+
 ## Verification of the original RV-002 ADR
 
 The RV-002 delivery was documentation-only. Source paths/symbols and behavior
