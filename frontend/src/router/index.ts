@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteLocationNormalized, RouteRecordRaw } from 'vue-router';
-import { fetchFullConfig } from '@/api';
+import { fetchServiceConfig, listManagedDevices } from '@/api';
 import type { Capability } from '@/api';
 import { useAuthStore } from '@/stores/auth';
 
@@ -108,10 +108,25 @@ export async function authNavigationGuard(to: RouteLocationNormalized) {
   const capability = to.meta.capability as Capability | undefined;
   if (capability && !auth.can(capability)) return { name: 'dashboard' };
 
+  if (to.name === 'wizard' && auth.authenticated) {
+    try {
+      const [, devices] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
+      // Never pick a target: a completed or multi-device installation leaves
+      // the wizard.
+      if (devices.length > 1 || devices.some(device => device.onboarding_complete)) {
+        return { name: 'dashboard' };
+      }
+    } catch {
+      // Keep the wizard reachable so it can render the backend state.
+    }
+  }
+
   if (to.meta.requiresWizard && auth.authenticated) {
     try {
-      const config = await fetchFullConfig();
-      if (!config.wizard_completed && auth.can('configure')) return { name: 'wizard' };
+      const [, devices] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
+      const needsWizard = devices.length === 0
+        || (devices.length === 1 && !devices[0].onboarding_complete);
+      if (needsWizard && auth.can('configure')) return { name: 'wizard' };
     } catch {
       // The destination remains useful for showing the backend connection state.
     }

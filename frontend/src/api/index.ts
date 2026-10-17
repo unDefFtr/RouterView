@@ -86,16 +86,6 @@ function arrayOf<T>(value: unknown, path: string, parser: Parser<T>): T[] {
   return value.map((item, index) => parser(item, `${path}[${index}]`));
 }
 
-function readAlias<T>(
-  record: JsonRecord,
-  canonical: string,
-  legacy: string,
-  parser: (value: unknown, path: string) => T,
-): T {
-  const key = record[canonical] !== undefined ? canonical : legacy;
-  return parser(record[key], `response.${key}`);
-}
-
 function parseErrorDetail(value: unknown): ApiErrorDetail | null {
   try {
     const envelope = asRecord(value);
@@ -818,33 +808,15 @@ export async function fetchOuiEntries(macs: string[]): Promise<OuiEntry[]> {
 
 // Configuration
 
-export interface FullConfig {
-  router_type: 'routeros';
+export interface ServiceConfig {
   revision: number;
-  router_host: string;
-  router_port: number;
-  router_scheme: 'http' | 'https';
-  router_username: string;
-  password_set: boolean;
-  router_configured: boolean;
-  accept_invalid_certs: boolean;
-  allow_insecure_router_http: boolean;
-  poll_interval_secs: number;
   probe_interval_secs: number;
   db_raw_retention_days: number;
   db_total_retention_days: number;
   latency_good_ms: number;
   latency_poor_ms: number;
   theme: string;
-  wizard_completed: boolean;
-}
-
-export interface ConfigResponse {
-  router_host: string;
-  router_port: number;
-  router_scheme: string;
-  poll_interval_secs: number;
-  probe_interval_secs: number;
+  allow_insecure_router_http: boolean;
 }
 
 export interface ConfigUpdateResult {
@@ -853,7 +825,7 @@ export interface ConfigUpdateResult {
   revision: number;
 }
 
-export interface ConnectionDraft {
+export interface DeviceConnectionDraft {
   router_type?: 'routeros';
   router_host: string;
   router_port: number;
@@ -863,11 +835,75 @@ export interface ConnectionDraft {
   accept_invalid_certs: boolean;
 }
 
+export interface RegisterManagedDeviceRequest extends DeviceConnectionDraft {
+  poll_interval_secs: number;
+  display_name?: string | null;
+}
+
+export interface ManagedDeviceConfigPatch {
+  router_type?: 'routeros';
+  router_host?: string;
+  router_port?: number;
+  router_scheme?: 'http' | 'https';
+  router_username?: string;
+  router_password?: string;
+  password_mode?: 'keep' | 'replace' | 'clear';
+  accept_invalid_certs?: boolean;
+  poll_interval_secs?: number;
+  display_name?: string | null;
+  wizard_completed?: boolean;
+  onboarding_state?: 'pending' | 'complete';
+}
+
 export interface ConnectionTestResult {
   success: boolean;
   model?: string;
   version?: string;
   error?: string;
+}
+
+export type ManagedDeviceLifecycle = 'managed' | 'deleted' | 'history_only';
+export type ManagedReadinessState = 'starting' | 'ready' | 'degraded' | 'stopped';
+
+export interface ManagedDeviceReadiness {
+  state: ManagedReadinessState;
+  reason: string;
+  fresh: boolean;
+  router_connected: boolean;
+  consecutive_failures: number;
+  last_successful_poll: string | null;
+  stale_after_secs: number;
+  last_error: string | null;
+}
+
+export interface ManagedDeviceSummary {
+  device_id: string;
+  display_name: string | null;
+  lifecycle: ManagedDeviceLifecycle;
+  hardware_identity: string | null;
+  configured: boolean;
+  onboarding_complete: boolean;
+  config_revision: number | null;
+  poll_interval_secs: number | null;
+  deleted_at_ms: number | null;
+  readiness: ManagedDeviceReadiness | null;
+}
+
+export interface ManagedDeviceConfigView {
+  device_id: string;
+  display_name: string | null;
+  revision: number;
+  router_type: 'routeros';
+  router_host: string;
+  router_port: number;
+  router_scheme: 'http' | 'https';
+  router_username: string;
+  password_set: boolean;
+  accept_invalid_certs: boolean;
+  poll_interval_secs: number;
+  onboarding_state: 'pending' | 'complete';
+  wizard_completed: boolean;
+  allow_insecure_router_http: boolean;
 }
 
 function parseScheme(value: unknown, path: string): 'http' | 'https' {
@@ -877,36 +913,22 @@ function parseScheme(value: unknown, path: string): 'http' | 'https' {
     : schemaError(path, 'http or https');
 }
 
-function parseFullConfig(value: unknown): FullConfig {
+function parseServiceConfig(value: unknown): ServiceConfig {
   const record = asRecord(value);
-  const routerType = record.router_type === undefined
-    ? 'routeros'
-    : asString(record.router_type, 'response.router_type');
-  if (routerType !== 'routeros') schemaError('response.router_type', 'routeros');
+  const theme = asString(record.theme, 'response.theme');
+  if (!['system', 'light', 'dark'].includes(theme)) schemaError('response.theme', 'known theme');
   return {
-    router_type: routerType,
     revision: asInteger(record.revision, 'response.revision'),
-    router_host: readAlias(record, 'router_host', 'routeros_host', asString),
-    router_port: readAlias(record, 'router_port', 'routeros_port', asInteger),
-    router_scheme: readAlias(record, 'router_scheme', 'routeros_scheme', parseScheme),
-    router_username: readAlias(record, 'router_username', 'routeros_username', asString),
-    password_set: record.password_set === undefined
-      ? readAlias(record, 'router_configured', 'routeros_configured', asBoolean)
-      : asBoolean(record.password_set, 'response.password_set'),
-    router_configured: readAlias(record, 'router_configured', 'routeros_configured', asBoolean),
-    accept_invalid_certs: asBoolean(record.accept_invalid_certs, 'response.accept_invalid_certs'),
-    allow_insecure_router_http: asBoolean(
-      record.allow_insecure_router_http,
-      'response.allow_insecure_router_http',
-    ),
-    poll_interval_secs: asInteger(record.poll_interval_secs, 'response.poll_interval_secs'),
     probe_interval_secs: asInteger(record.probe_interval_secs, 'response.probe_interval_secs'),
     db_raw_retention_days: asInteger(record.db_raw_retention_days, 'response.db_raw_retention_days'),
     db_total_retention_days: asInteger(record.db_total_retention_days, 'response.db_total_retention_days'),
     latency_good_ms: asInteger(record.latency_good_ms, 'response.latency_good_ms'),
     latency_poor_ms: asInteger(record.latency_poor_ms, 'response.latency_poor_ms'),
-    theme: asString(record.theme, 'response.theme'),
-    wizard_completed: asBoolean(record.wizard_completed, 'response.wizard_completed'),
+    theme,
+    allow_insecure_router_http: asBoolean(
+      record.allow_insecure_router_http,
+      'response.allow_insecure_router_http',
+    ),
   };
 }
 
@@ -929,33 +951,107 @@ function parseConnectionTest(value: unknown): ConnectionTestResult {
   };
 }
 
-let latestConfigRevision: number | null = null;
-let configMutationQueue: Promise<void> = Promise.resolve();
-let configMutationEpoch = 0;
-
-export async function fetchFullConfig(): Promise<FullConfig> {
-  const config = await apiRequest('/config', parseFullConfig);
-  latestConfigRevision = config.revision;
-  return config;
-}
-
-export async function fetchConfig(): Promise<ConfigResponse> {
-  const config = await fetchFullConfig();
+function parseManagedReadiness(
+  value: unknown,
+  path = 'response.readiness',
+): ManagedDeviceReadiness | null {
+  if (value === null) return null;
+  const record = asRecord(value, path);
+  const readinessState = asString(record.state, `${path}.state`);
+  if (!['starting', 'ready', 'degraded', 'stopped'].includes(readinessState)) {
+    return schemaError(`${path}.state`, 'known readiness state');
+  }
   return {
-    router_host: config.router_host,
-    router_port: config.router_port,
-    router_scheme: config.router_scheme,
-    poll_interval_secs: config.poll_interval_secs,
-    probe_interval_secs: config.probe_interval_secs,
+    state: readinessState as ManagedReadinessState,
+    reason: asString(record.reason, `${path}.reason`),
+    fresh: asBoolean(record.fresh, `${path}.fresh`),
+    router_connected: asBoolean(record.router_connected, `${path}.router_connected`),
+    consecutive_failures: asInteger(record.consecutive_failures, `${path}.consecutive_failures`),
+    last_successful_poll: asNullableString(
+      record.last_successful_poll,
+      `${path}.last_successful_poll`,
+    ),
+    stale_after_secs: asInteger(record.stale_after_secs, `${path}.stale_after_secs`),
+    last_error: asNullableString(record.last_error, `${path}.last_error`),
   };
 }
 
-export async function updateConfig(
+function parseManagedDeviceSummary(value: unknown, path = 'response'): ManagedDeviceSummary {
+  const record = asRecord(value, path);
+  const lifecycle = asString(record.lifecycle, `${path}.lifecycle`);
+  if (!['managed', 'deleted', 'history_only'].includes(lifecycle)) {
+    return schemaError(`${path}.lifecycle`, 'known lifecycle');
+  }
+  return {
+    device_id: asString(record.device_id, `${path}.device_id`),
+    display_name: asNullableString(record.display_name, `${path}.display_name`),
+    lifecycle: lifecycle as ManagedDeviceLifecycle,
+    hardware_identity: asNullableString(record.hardware_identity, `${path}.hardware_identity`),
+    configured: asBoolean(record.configured, `${path}.configured`),
+    onboarding_complete: asBoolean(record.onboarding_complete, `${path}.onboarding_complete`),
+    config_revision: record.config_revision === null
+      ? null
+      : asInteger(record.config_revision, `${path}.config_revision`),
+    poll_interval_secs: record.poll_interval_secs === null
+      ? null
+      : asInteger(record.poll_interval_secs, `${path}.poll_interval_secs`),
+    deleted_at_ms: record.deleted_at_ms === null
+      ? null
+      : asInteger(record.deleted_at_ms, `${path}.deleted_at_ms`),
+    readiness: record.readiness === undefined
+      ? null
+      : parseManagedReadiness(record.readiness, `${path}.readiness`),
+  };
+}
+
+function parseManagedDeviceConfig(value: unknown): ManagedDeviceConfigView {
+  const record = asRecord(value);
+  const routerType = asString(record.router_type, 'response.router_type');
+  if (routerType !== 'routeros') schemaError('response.router_type', 'routeros');
+  const onboardingState = asString(record.onboarding_state, 'response.onboarding_state');
+  if (onboardingState !== 'pending' && onboardingState !== 'complete') {
+    schemaError('response.onboarding_state', 'pending or complete');
+  }
+  return {
+    device_id: asString(record.device_id, 'response.device_id'),
+    display_name: asNullableString(record.display_name, 'response.display_name'),
+    revision: asInteger(record.revision, 'response.revision'),
+    router_type: 'routeros',
+    router_host: asString(record.router_host, 'response.router_host'),
+    router_port: asInteger(record.router_port, 'response.router_port'),
+    router_scheme: parseScheme(record.router_scheme, 'response.router_scheme'),
+    router_username: asString(record.router_username, 'response.router_username'),
+    password_set: asBoolean(record.password_set, 'response.password_set'),
+    accept_invalid_certs: asBoolean(record.accept_invalid_certs, 'response.accept_invalid_certs'),
+    poll_interval_secs: asInteger(record.poll_interval_secs, 'response.poll_interval_secs'),
+    onboarding_state: onboardingState,
+    wizard_completed: asBoolean(record.wizard_completed, 'response.wizard_completed'),
+    allow_insecure_router_http: asBoolean(
+      record.allow_insecure_router_http,
+      'response.allow_insecure_router_http',
+    ),
+  };
+}
+
+let latestServiceRevision: number | null = null;
+let serviceMutationQueue: Promise<void> = Promise.resolve();
+let serviceMutationEpoch = 0;
+
+const managedDeviceRevisions = new Map<string, number>();
+const managedDeviceQueues = new Map<string, Promise<void>>();
+
+export async function fetchServiceConfig(): Promise<ServiceConfig> {
+  const config = await apiRequest('/config', parseServiceConfig);
+  latestServiceRevision = config.revision;
+  return config;
+}
+
+export async function updateServiceConfig(
   patch: Record<string, unknown>,
 ): Promise<ConfigUpdateResult> {
-  const operationEpoch = configMutationEpoch;
-  const operation = configMutationQueue.then(async () => {
-    if (operationEpoch !== configMutationEpoch) {
+  const operationEpoch = serviceMutationEpoch;
+  const operation = serviceMutationQueue.then(async () => {
+    if (operationEpoch !== serviceMutationEpoch) {
       throw new ApiError(409, {
         code: 'stale_config_mutation',
         message: 'Configuration changed before this update could be sent',
@@ -963,8 +1059,8 @@ export async function updateConfig(
         request_id: '',
       });
     }
-    if (latestConfigRevision === null) await fetchFullConfig();
-    const expectedRevision = latestConfigRevision;
+    if (latestServiceRevision === null) await fetchServiceConfig();
+    const expectedRevision = latestServiceRevision;
     if (expectedRevision === null) throw new ApiSchemaError('Configuration revision is unavailable');
 
     try {
@@ -972,30 +1068,100 @@ export async function updateConfig(
         method: 'PUT',
         body: { ...patch, expected_revision: expectedRevision },
       });
-      latestConfigRevision = result.revision;
+      latestServiceRevision = result.revision;
       return result;
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
-        configMutationEpoch++;
-        await fetchFullConfig().catch(() => undefined);
+        serviceMutationEpoch++;
+        await fetchServiceConfig().catch(() => undefined);
       }
       throw error;
     }
   });
-  configMutationQueue = operation.then(() => undefined, () => undefined);
+  serviceMutationQueue = operation.then(() => undefined, () => undefined);
   return operation;
 }
 
-export async function testConnection(
-  params?: ConnectionDraft | Record<string, unknown>,
+export async function listManagedDevices(signal?: AbortSignal): Promise<ManagedDeviceSummary[]> {
+  return apiRequest('/managed-devices', (value) => {
+    return arrayOf(value, 'response', parseManagedDeviceSummary);
+  }, { signal });
+}
+
+export async function fetchManagedDeviceConfig(
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<ManagedDeviceConfigView> {
+  const config = await apiRequest(
+    `/managed-devices/${encodeURIComponent(deviceId)}/config`,
+    parseManagedDeviceConfig,
+    { signal },
+  );
+  managedDeviceRevisions.set(deviceId, config.revision);
+  return config;
+}
+
+export async function registerManagedDevice(
+  payload: RegisterManagedDeviceRequest,
+): Promise<ManagedDeviceSummary> {
+  const summary = await apiRequest('/managed-devices', (value) => {
+    return parseManagedDeviceSummary(value);
+  }, { method: 'POST', body: payload });
+  managedDeviceRevisions.set(summary.device_id, summary.config_revision ?? 0);
+  return summary;
+}
+
+export async function updateManagedDeviceConfig(
+  deviceId: string,
+  patch: ManagedDeviceConfigPatch,
+): Promise<ConfigUpdateResult> {
+  const previous = managedDeviceQueues.get(deviceId) ?? Promise.resolve();
+  const operation = previous.then(async () => {
+    if (!managedDeviceRevisions.has(deviceId)) await fetchManagedDeviceConfig(deviceId);
+    const expectedRevision = managedDeviceRevisions.get(deviceId);
+    if (expectedRevision === undefined) {
+      throw new ApiSchemaError(`Managed device ${deviceId} revision is unavailable`);
+    }
+    try {
+      const result = await apiRequest(
+        `/managed-devices/${encodeURIComponent(deviceId)}/config`,
+        parseConfigUpdate,
+        { method: 'PUT', body: { ...patch, expected_revision: expectedRevision } },
+      );
+      managedDeviceRevisions.set(deviceId, result.revision);
+      return result;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        await fetchManagedDeviceConfig(deviceId).catch(() => undefined);
+      }
+      throw error;
+    }
+  });
+  managedDeviceQueues.set(deviceId, operation.then(() => undefined, () => undefined));
+  return operation;
+}
+
+export async function testManagedDeviceDraft(
+  draft: DeviceConnectionDraft,
   signal?: AbortSignal,
 ): Promise<ConnectionTestResult> {
-  return apiRequest('/config/test-connection', parseConnectionTest, {
+  return apiRequest('/managed-devices/test-connection', parseConnectionTest, {
     method: 'POST',
-    body: params ?? {},
+    body: draft,
     timeoutMs: 30_000,
     signal,
   });
+}
+
+export async function testManagedDeviceSaved(
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<ConnectionTestResult> {
+  return apiRequest(
+    `/managed-devices/${encodeURIComponent(deviceId)}/test-connection`,
+    parseConnectionTest,
+    { method: 'POST', body: {}, timeoutMs: 30_000, signal },
+  );
 }
 
 // Probe targets
@@ -1043,7 +1209,9 @@ export async function resetProbeTargets(): Promise<ProbeTargetsResponse> {
 }
 
 export function __resetApiStateForTests(): void {
-  latestConfigRevision = null;
-  configMutationQueue = Promise.resolve();
-  configMutationEpoch = 0;
+  latestServiceRevision = null;
+  serviceMutationQueue = Promise.resolve();
+  serviceMutationEpoch = 0;
+  managedDeviceRevisions.clear();
+  managedDeviceQueues.clear();
 }

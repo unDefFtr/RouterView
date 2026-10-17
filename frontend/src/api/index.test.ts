@@ -6,38 +6,71 @@ import {
   __resetApiStateForTests,
   createPairing,
   fetchAuthStatus,
-  fetchFullConfig,
+  fetchManagedDeviceConfig,
   fetchHealth,
   fetchMe,
   fetchOuiEntries,
+  fetchServiceConfig,
   fetchSessions,
   fetchTrafficHistory,
+  listManagedDevices,
+  registerManagedDevice,
   setupAdmin,
-  updateConfig,
+  testManagedDeviceDraft,
+  testManagedDeviceSaved,
+  updateManagedDeviceConfig,
   updateDeviceOverride,
+  updateServiceConfig,
 } from './index';
 
-const configFixture = (revision: number, legacy = false) => ({
-  router_type: 'routeros',
+const configFixture = (revision: number) => ({
   revision,
-  ...(legacy ? {
-    routeros_host: '192.168.88.1', routeros_port: 443, routeros_scheme: 'https',
-    routeros_username: 'admin', routeros_configured: true,
-  } : {
-    router_host: '192.168.88.1', router_port: 443, router_scheme: 'https',
-    router_username: 'admin', router_configured: true,
-  }),
-  password_set: true,
-  accept_invalid_certs: false,
-  allow_insecure_router_http: false,
-  poll_interval_secs: 5,
   probe_interval_secs: 60,
   db_raw_retention_days: 7,
   db_total_retention_days: 90,
   latency_good_ms: 30,
   latency_poor_ms: 100,
   theme: 'system',
-  wizard_completed: true,
+  allow_insecure_router_http: false,
+});
+
+const deviceSummaryFixture = (deviceId: string, revision = 0, complete = false) => ({
+  device_id: deviceId,
+  display_name: null,
+  lifecycle: 'managed',
+  hardware_identity: null,
+  configured: true,
+  onboarding_complete: complete,
+  config_revision: revision,
+  poll_interval_secs: 3,
+  deleted_at_ms: null,
+  readiness: {
+    state: 'degraded',
+    reason: 'degraded',
+    fresh: false,
+    router_connected: false,
+    consecutive_failures: 1,
+    last_successful_poll: null,
+    stale_after_secs: 15,
+    last_error: null,
+  },
+});
+
+const deviceConfigFixture = (deviceId: string, revision = 0) => ({
+  device_id: deviceId,
+  display_name: null,
+  revision,
+  router_type: 'routeros',
+  router_host: '192.168.88.1',
+  router_port: 443,
+  router_scheme: 'https',
+  router_username: 'admin',
+  password_set: true,
+  accept_invalid_certs: false,
+  poll_interval_secs: 3,
+  onboarding_state: 'pending',
+  wizard_completed: false,
+  allow_insecure_router_http: false,
 });
 
 const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -146,7 +179,7 @@ describe('central API client', () => {
     const listener = vi.fn();
     window.addEventListener(API_UNAUTHORIZED_EVENT, listener);
 
-    await expect(fetchFullConfig()).rejects.toMatchObject({
+    await expect(fetchServiceConfig()).rejects.toMatchObject({
       status: 401,
       detail: { code: 'unauthorized', request_id: 'request-1' },
     });
@@ -314,23 +347,35 @@ describe('authentication schemas', () => {
 });
 
 describe('configuration revisions', () => {
-  it('normalizes legacy routeros aliases and serializes writes with the latest revision', async () => {
+  it('parses service config strictly and serializes writes with the latest revision', async () => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(configFixture(3, true)))
+      .mockResolvedValueOnce(jsonResponse(configFixture(3)))
       .mockResolvedValueOnce(jsonResponse({ saved: ['theme'], requires_restart: [], revision: 4 }))
-      .mockResolvedValueOnce(jsonResponse({ saved: ['poll_interval_secs'], requires_restart: [], revision: 5 }));
+      .mockResolvedValueOnce(jsonResponse({ saved: ['probe_interval_secs'], requires_restart: [], revision: 5 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const config = await fetchFullConfig();
-    expect(config.router_host).toBe('192.168.88.1');
-    const first = updateConfig({ theme: 'dark' });
-    const second = updateConfig({ poll_interval_secs: 7 });
+    const config = await fetchServiceConfig();
+    expect(config.probe_interval_secs).toBe(60);
+    const first = updateServiceConfig({ theme: 'dark' });
+    const second = updateServiceConfig({ probe_interval_secs: 120 });
     await Promise.all([first, second]);
 
     const firstBody = JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body));
     const secondBody = JSON.parse(String((fetchMock.mock.calls[2][1] as RequestInit).body));
     expect(firstBody.expected_revision).toBe(3);
     expect(secondBody.expected_revision).toBe(4);
+    expect('router_host' in firstBody).toBe(false);
+  });
+
+  it('rejects a service payload that still carries device fields', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
+      ...configFixture(1),
+      router_host: '192.168.88.1',
+      poll_interval_secs: 3,
+    })));
+    const config = await fetchServiceConfig();
+    expect('router_host' in config).toBe(false);
+    expect('poll_interval_secs' in config).toBe(false);
   });
 
   it('reloads after a conflict without retrying the mutation', async () => {
@@ -339,9 +384,9 @@ describe('configuration revisions', () => {
       .mockResolvedValueOnce(errorResponse(409, 'conflict'))
       .mockResolvedValueOnce(jsonResponse(configFixture(9)));
     vi.stubGlobal('fetch', fetchMock);
-    await fetchFullConfig();
+    await fetchServiceConfig();
 
-    await expect(updateConfig({ theme: 'dark' })).rejects.toBeInstanceOf(ApiError);
+    await expect(updateServiceConfig({ theme: 'dark' })).rejects.toBeInstanceOf(ApiError);
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.filter(([, init]) => (init as RequestInit).method === 'PUT')).toHaveLength(1);
@@ -355,10 +400,10 @@ describe('configuration revisions', () => {
       .mockImplementationOnce(() => conflict)
       .mockResolvedValueOnce(jsonResponse(configFixture(9)));
     vi.stubGlobal('fetch', fetchMock);
-    await fetchFullConfig();
+    await fetchServiceConfig();
 
-    const first = updateConfig({ theme: 'dark' });
-    const queuedBeforeConflict = updateConfig({ poll_interval_secs: 7 });
+    const first = updateServiceConfig({ theme: 'dark' });
+    const queuedBeforeConflict = updateServiceConfig({ probe_interval_secs: 120 });
     await Promise.resolve();
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -372,6 +417,103 @@ describe('configuration revisions', () => {
     const putCalls = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit).method === 'PUT');
     expect(putCalls).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('managed devices', () => {
+  it('lists managed devices as a bare array with strict readiness parsing', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse([deviceSummaryFixture('device-a'), deviceSummaryFixture('device-b', 2, true)]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const devices = await listManagedDevices();
+    expect(devices.map(device => device.device_id)).toEqual(['device-a', 'device-b']);
+    expect(devices[0].readiness?.state).toBe('degraded');
+    expect(devices[1].onboarding_complete).toBe(true);
+    expect(devices[0]).not.toHaveProperty('current');
+  });
+
+  it('seeds the device revision from registration and updates with that revision', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceSummaryFixture('device-a', 0)))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['wizard_completed'], requires_restart: [], revision: 1 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const registered = await registerManagedDevice({
+      router_host: '192.168.88.1',
+      router_port: 443,
+      router_scheme: 'https',
+      router_username: 'admin',
+      router_password: 'secret',
+      accept_invalid_certs: false,
+      poll_interval_secs: 3,
+    });
+    await updateManagedDeviceConfig(registered.device_id, { wizard_completed: true });
+
+    const [postUrl, postInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(postUrl).toBe('/api/managed-devices');
+    expect(postInit.method).toBe('POST');
+    const [putUrl, putInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(putUrl).toBe('/api/managed-devices/device-a/config');
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      wizard_completed: true,
+      expected_revision: 0,
+    });
+  });
+
+  it('keeps one revision queue per device and refreshes only the conflicted device', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 1)))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-b', 5)))
+      .mockResolvedValueOnce(errorResponse(409, 'conflict'))
+      .mockResolvedValueOnce(jsonResponse(deviceConfigFixture('device-a', 2)))
+      .mockResolvedValueOnce(jsonResponse({ saved: ['display_name'], requires_restart: [], revision: 6 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchManagedDeviceConfig('device-a');
+    await fetchManagedDeviceConfig('device-b');
+
+    await expect(
+      updateManagedDeviceConfig('device-a', { display_name: 'A' }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const calls = fetchMock.mock.calls.map(([url]) => url);
+    expect(calls.slice(2)).toEqual([
+      '/api/managed-devices/device-a/config',
+      '/api/managed-devices/device-a/config',
+    ]);
+
+    await updateManagedDeviceConfig('device-b', { display_name: 'B' });
+    const put = fetchMock.mock.calls[fetchMock.mock.calls.length - 1] as [string, RequestInit];
+    expect(put[0]).toBe('/api/managed-devices/device-b/config');
+    expect(JSON.parse(String(put[1].body)).expected_revision).toBe(5);
+  });
+
+  it('posts explicit drafts and saved-connection tests', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ success: true, model: 'RB5009' }))
+      .mockResolvedValueOnce(jsonResponse({ success: false, error: 'unreachable' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(testManagedDeviceDraft({
+      router_host: '192.168.88.1',
+      router_port: 443,
+      router_scheme: 'https',
+      router_username: 'admin',
+      router_password: 'secret',
+      accept_invalid_certs: false,
+    })).resolves.toEqual({ success: true, model: 'RB5009' });
+    await expect(testManagedDeviceSaved('device-a')).resolves.toEqual({
+      success: false,
+      error: 'unreachable',
+    });
+
+    const [draftUrl, draftInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(draftUrl).toBe('/api/managed-devices/test-connection');
+    expect(JSON.parse(String(draftInit.body)).router_host).toBe('192.168.88.1');
+    const [savedUrl, savedInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(savedUrl).toBe('/api/managed-devices/device-a/test-connection');
+    expect(JSON.parse(String(savedInit.body))).toEqual({});
   });
 });
 

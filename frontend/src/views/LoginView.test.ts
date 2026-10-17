@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => {
     replace: vi.fn(),
     routeQuery: { redirect: '/traffic' } as Record<string, unknown>,
     beginOidcAuthorization: vi.fn(),
-    fetchFullConfig: vi.fn(),
+    fetchServiceConfig: vi.fn(),
     fetchAuthStatus: vi.fn(),
     fetchMe: vi.fn(),
     login: vi.fn(),
@@ -45,7 +45,7 @@ describe('LoginView', () => {
     mocks.replace.mockReset();
     mocks.login.mockReset();
     mocks.beginOidcAuthorization.mockReset();
-    mocks.fetchFullConfig.mockReset();
+    mocks.fetchServiceConfig.mockReset();
     mocks.routeQuery = { redirect: '/traffic' };
     mocks.fetchAuthStatus.mockReset();
   });
@@ -62,7 +62,7 @@ describe('LoginView', () => {
       provider_name: null,
       capabilities: ['read', 'configure', 'manage_devices', 'manage_sessions'],
     });
-    mocks.fetchFullConfig.mockRejectedValue(new Error('configuration unavailable'));
+    mocks.fetchServiceConfig.mockRejectedValue(new Error('configuration unavailable'));
     const pinia = createPinia();
     setActivePinia(pinia);
     const wrapper = mount(LoginView, {
@@ -77,7 +77,7 @@ describe('LoginView', () => {
     await flushPromises();
 
     expect(mocks.login).toHaveBeenCalledWith('admin', 'secret');
-    expect(mocks.fetchFullConfig).not.toHaveBeenCalled();
+    expect(mocks.fetchServiceConfig).not.toHaveBeenCalled();
     expect(mocks.replace).toHaveBeenCalledWith('/traffic');
     expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });

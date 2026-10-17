@@ -5,11 +5,17 @@ import { useThemeStore, type ThemePreference } from '@/stores/theme';
 import { useViewport } from '@/composables/useViewport';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import {
-  updateConfig,
-  testConnection,
-  fetchFullConfig,
+  fetchServiceConfig,
+  fetchManagedDeviceConfig,
+  listManagedDevices,
+  registerManagedDevice,
+  testManagedDeviceDraft,
+  updateManagedDeviceConfig,
+  updateServiceConfig,
   ApiError,
   type ConnectionTestResult,
+  type ManagedDeviceConfigView,
+  type ManagedDeviceSummary,
 } from '@/api';
 
 const router = useRouter();
@@ -83,6 +89,9 @@ const allowInsecureRouterHttp = ref(false);
 const loadingConfig = ref(true);
 const configLoaded = ref(false);
 const loadError = ref<string | null>(null);
+const devices = ref<ManagedDeviceSummary[]>([]);
+const deviceConfig = ref<ManagedDeviceConfigView | null>(null);
+const wizardUnavailable = ref<string | null>(null);
 
 // ── Connection test ─────────────────────────────────────
 
@@ -154,7 +163,7 @@ async function runConnectionTest() {
   testResult.value = null;
   verifiedFingerprint.value = null;
   try {
-    const result = await testConnection(draft, controller.signal);
+    const result = await testManagedDeviceDraft(draft, controller.signal);
     if (generation !== testGeneration) return;
     testResult.value = result;
     verifiedFingerprint.value = result.success ? fingerprint : null;
@@ -227,24 +236,48 @@ const preferencesValid = computed(() => configLoaded.value
   && totalRetentionValid.value);
 
 async function loadCurrentConfig(): Promise<void> {
-  const current = await fetchFullConfig();
-  form.router_host = current.router_host;
-  form.router_port = current.router_port;
-  form.router_scheme = current.router_scheme;
-  form.router_username = current.router_username;
-  form.router_password = '';
-  form.accept_invalid_certs = current.accept_invalid_certs;
-  allowInsecureRouterHttp.value = current.allow_insecure_router_http;
-  form.poll_interval_secs = current.poll_interval_secs;
-  form.probe_interval_secs = current.probe_interval_secs;
-  form.db_raw_retention_days = current.db_raw_retention_days;
-  form.db_total_retention_days = current.db_total_retention_days;
-  if (['system', 'dark', 'light'].includes(current.theme)) {
-    form.theme = current.theme as ThemePreference;
+  const [service, registry] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
+  allowInsecureRouterHttp.value = service.allow_insecure_router_http;
+  form.probe_interval_secs = service.probe_interval_secs;
+  form.db_raw_retention_days = service.db_raw_retention_days;
+  form.db_total_retention_days = service.db_total_retention_days;
+  if (['system', 'dark', 'light'].includes(service.theme)) {
+    form.theme = service.theme as ThemePreference;
     themeStore.setPreference(form.theme);
   }
+  devices.value = registry;
+  deviceConfig.value = null;
+  wizardUnavailable.value = null;
+  form.router_password = '';
   verifiedFingerprint.value = null;
   testResult.value = null;
+
+  if (registry.length === 0) {
+    // Creating the first managed device is this wizard's only write path.
+    form.router_host = '192.168.88.1';
+    form.router_port = 443;
+    form.router_scheme = 'https';
+    form.router_username = 'admin';
+    form.accept_invalid_certs = false;
+    form.poll_interval_secs = 3;
+    return;
+  }
+  if (registry.length > 1) {
+    wizardUnavailable.value = '检测到多个受管设备。设备选择与切换（RV-010/RV-012）交付前，向导不会自动选择设备。';
+    return;
+  }
+  if (registry[0].onboarding_complete) {
+    wizardUnavailable.value = '该设备已完成初始配置，无需再次运行向导。';
+    return;
+  }
+  const device = await fetchManagedDeviceConfig(registry[0].device_id);
+  deviceConfig.value = device;
+  form.router_host = device.router_host;
+  form.router_port = device.router_port;
+  form.router_scheme = device.router_scheme;
+  form.router_username = device.router_username;
+  form.accept_invalid_certs = device.accept_invalid_certs;
+  form.poll_interval_secs = device.poll_interval_secs;
 }
 
 async function reloadCurrentConfig(): Promise<boolean> {
@@ -281,17 +314,37 @@ async function finishWizard() {
   saving.value = true;
   saveError.value = null;
   try {
-    // Save all config fields + mark wizard as completed
-    await updateConfig({
-      ...connectionDraft(),
-      password_mode: 'replace',
-      poll_interval_secs: form.poll_interval_secs,
+    await updateServiceConfig({
       probe_interval_secs: form.probe_interval_secs,
       db_raw_retention_days: form.db_raw_retention_days,
       db_total_retention_days: form.db_total_retention_days,
       theme: form.theme,
-      wizard_completed: true,
     });
+    const draft = connectionDraft();
+    if (deviceConfig.value === null) {
+      // The registry can change between wizard load and finish. Never create a
+      // second device: a newly registered one is handled by the conflict reload.
+      if ((await listManagedDevices()).length > 0) {
+        throw new ApiError(409, {
+          code: 'device_created_concurrently',
+          message: 'A managed device was created before this wizard finished',
+          fields: {},
+          request_id: '',
+        });
+      }
+      const created = await registerManagedDevice({
+        ...draft,
+        poll_interval_secs: form.poll_interval_secs,
+      });
+      await updateManagedDeviceConfig(created.device_id, { wizard_completed: true });
+    } else {
+      await updateManagedDeviceConfig(deviceConfig.value.device_id, {
+        ...draft,
+        password_mode: 'replace',
+        poll_interval_secs: form.poll_interval_secs,
+        wizard_completed: true,
+      });
+    }
     form.router_password = '';
     await router.replace({ name: 'dashboard' });
   } catch (error: unknown) {
@@ -357,6 +410,15 @@ onUnmounted(() => {
       <div v-else-if="loadError" class="config-state error" role="alert">
         <FeatherIcon name="alert-triangle" :size="20" />
         <span>无法加载当前配置：{{ loadError }}</span>
+        <button class="btn-secondary" type="button" @click="reloadCurrentConfig">
+          <FeatherIcon name="refresh-cw" :size="14" />
+          重试
+        </button>
+      </div>
+
+      <div v-else-if="wizardUnavailable" class="config-state error" role="alert">
+        <FeatherIcon name="alert-triangle" :size="20" />
+        <span>{{ wizardUnavailable }}</span>
         <button class="btn-secondary" type="button" @click="reloadCurrentConfig">
           <FeatherIcon name="refresh-cw" :size="14" />
           重试

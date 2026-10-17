@@ -7,13 +7,18 @@ import { useViewport } from '@/composables/useViewport';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import ProbeTargetEditor from '@/components/settings/ProbeTargetEditor.vue';
 import {
-  fetchFullConfig,
+  fetchServiceConfig,
   fetchHealth,
-  updateConfig,
-  testConnection,
+  fetchManagedDeviceConfig,
+  listManagedDevices,
+  testManagedDeviceDraft,
+  updateManagedDeviceConfig,
+  updateServiceConfig,
   ApiError,
-  type FullConfig,
+  type ServiceConfig,
   type HealthResponse,
+  type ManagedDeviceConfigView,
+  type ManagedDeviceSummary,
 } from '@/api';
 
 const themeStore = useThemeStore();
@@ -33,7 +38,9 @@ async function loadHealth() {
 
 // ── Config state ──────────────────────────────────────────
 
-const config = ref<FullConfig | null>(null);
+const config = ref<ServiceConfig | null>(null);
+const devices = ref<ManagedDeviceSummary[]>([]);
+const deviceConfig = ref<ManagedDeviceConfigView | null>(null);
 const configLoading = ref(true);
 const configError = ref<string | null>(null);
 const showPassword = ref(false);
@@ -45,24 +52,63 @@ const connection = reactive({
   router_password: '',
   accept_invalid_certs: false,
 });
+const deviceForm = reactive({
+  display_name: '',
+  poll_interval_secs: 3,
+});
+
+// ── Device target mode ────────────────────────────────────
+
+const deviceMode = computed<'loading' | 'empty' | 'single' | 'multiple'>(() => {
+  if (configLoading.value) return 'loading';
+  if (devices.value.length === 0) return 'empty';
+  if (devices.value.length === 1) return 'single';
+  return 'multiple';
+});
+const activeDeviceId = computed(() =>
+  devices.value.length === 1 ? devices.value[0].device_id : null,
+);
+const multiDeviceNotice =
+  '检测到多个受管设备。在设备选择与切换（RV-010/RV-012）交付前，本版本不提供连接设置编辑，也不会自动选择设备。';
+
+function applyDeviceConfig(device: ManagedDeviceConfigView): void {
+  deviceConfig.value = device;
+  connection.router_host = device.router_host;
+  connection.router_port = device.router_port;
+  connection.router_scheme = device.router_scheme;
+  connection.router_username = device.router_username;
+  connection.router_password = '';
+  connection.accept_invalid_certs = device.accept_invalid_certs;
+  deviceForm.display_name = device.display_name ?? '';
+  deviceForm.poll_interval_secs = device.poll_interval_secs;
+}
 
 async function loadConfig(): Promise<boolean> {
   configLoading.value = true;
   configError.value = null;
   try {
-    config.value = await fetchFullConfig();
-    connection.router_host = config.value.router_host;
-    connection.router_port = config.value.router_port;
-    connection.router_scheme = config.value.router_scheme;
-    connection.router_username = config.value.router_username;
-    connection.router_password = '';
-    connection.accept_invalid_certs = config.value.accept_invalid_certs;
+    const [service, list] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
+    config.value = service;
+    devices.value = list;
+    deviceConfig.value = null;
+    if (list.length === 1) {
+      applyDeviceConfig(await fetchManagedDeviceConfig(list[0].device_id));
+    }
     return true;
   } catch (error: unknown) {
     configError.value = error instanceof Error ? error.message : '加载配置失败';
     return false;
   } finally {
     configLoading.value = false;
+  }
+}
+
+async function reloadDeviceState(): Promise<void> {
+  const list = await listManagedDevices();
+  devices.value = list;
+  deviceConfig.value = null;
+  if (list.length === 1) {
+    applyDeviceConfig(await fetchManagedDeviceConfig(list[0].device_id));
   }
 }
 
@@ -98,7 +144,7 @@ async function performFieldSave(key: string, value: unknown, generation: number)
   configError.value = null;
   saveStatus.value[key] = 'saving';
   try {
-    const result = await updateConfig({ [key]: value });
+    const result = await updateServiceConfig({ [key]: value });
     if (generation !== editGeneration) return;
     if (config.value) config.value.revision = result.revision;
     saveStatus.value[key] = 'saved';
@@ -120,6 +166,46 @@ async function performFieldSave(key: string, value: unknown, generation: number)
     } else {
       saveStatus.value[key] = 'error';
       configError.value = error instanceof Error ? error.message : '配置保存失败';
+    }
+  }
+}
+
+async function performDeviceFieldSave(
+  key: 'display_name' | 'poll_interval_secs',
+  value: string | number,
+  generation: number,
+): Promise<void> {
+  const deviceId = activeDeviceId.value;
+  if (deviceId === null || generation !== editGeneration) return;
+  configError.value = null;
+  saveStatus.value[key] = 'saving';
+  try {
+    const result = await updateManagedDeviceConfig(deviceId, { [key]: value });
+    if (generation !== editGeneration) return;
+    if (deviceConfig.value) deviceConfig.value.revision = result.revision;
+    saveStatus.value[key] = 'saved';
+    if (feedbackTimers[key]) clearTimeout(feedbackTimers[key]);
+    feedbackTimers[key] = setTimeout(() => {
+      if (generation === editGeneration && saveStatus.value[key] === 'saved') {
+        delete saveStatus.value[key];
+      }
+      delete feedbackTimers[key];
+    }, 2000);
+  } catch (error) {
+    if (generation !== editGeneration) return;
+    if (error instanceof ApiError && error.status === 409) {
+      cancelPendingEdits();
+      try {
+        await reloadDeviceState();
+        configError.value = '设备配置已被其他会话修改，已重新加载，请确认后再次保存。';
+      } catch (reloadError) {
+        configError.value = reloadError instanceof Error
+          ? `设备配置已变更且重新加载失败：${reloadError.message}`
+          : '设备配置已变更且重新加载失败';
+      }
+    } else {
+      saveStatus.value[key] = 'error';
+      configError.value = error instanceof Error ? error.message : '设备配置保存失败';
     }
   }
 }
@@ -191,7 +277,7 @@ async function runConnectionTest() {
   testing.value = true;
   testResult.value = null;
   try {
-    const result = await testConnection(payload, controller.signal);
+    const result = await testManagedDeviceDraft(payload, controller.signal);
     if (generation !== connectionTestGeneration) return;
     testResult.value = result;
     connectionVerified.value = result.success ? fingerprint : null;
@@ -211,23 +297,26 @@ async function runConnectionTest() {
 }
 
 async function saveConnection() {
+  const deviceId = activeDeviceId.value;
+  const device = deviceConfig.value;
+  if (deviceId === null || device === null) return;
   const payload = connectionPayload();
   const fingerprint = JSON.stringify(payload);
   if (connectionVerified.value !== fingerprint || savingConnection.value) return;
   savingConnection.value = true;
   configError.value = null;
   try {
-    const result = await updateConfig({ ...payload, password_mode: 'replace' });
-    if (config.value) {
-      config.value.revision = result.revision;
-      config.value.router_host = payload.router_host;
-      config.value.router_port = payload.router_port;
-      config.value.router_scheme = payload.router_scheme;
-      config.value.router_username = payload.router_username;
-      config.value.accept_invalid_certs = payload.accept_invalid_certs;
-      config.value.password_set = true;
-      config.value.router_configured = true;
-    }
+    const result = await updateManagedDeviceConfig(deviceId, {
+      ...payload,
+      password_mode: 'replace',
+    });
+    device.revision = result.revision;
+    device.router_host = payload.router_host;
+    device.router_port = payload.router_port;
+    device.router_scheme = payload.router_scheme;
+    device.router_username = payload.router_username;
+    device.accept_invalid_certs = payload.accept_invalid_certs;
+    device.password_set = true;
     if (connectionFingerprint.value !== fingerprint) return;
     connection.router_password = '';
     connectionVerified.value = null;
@@ -237,10 +326,14 @@ async function saveConnection() {
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
       cancelPendingEdits();
-      const reloaded = await loadConfig();
-      configError.value = reloaded
-        ? '配置已被其他会话修改，已重新加载；连接设置未自动重试。'
-        : `配置已被其他会话修改，但重新加载失败：${configError.value ?? '未知错误'}`;
+      try {
+        await reloadDeviceState();
+        configError.value = '设备配置已被其他会话修改，已重新加载；连接设置未自动重试。';
+      } catch (reloadError) {
+        configError.value = reloadError instanceof Error
+          ? `设备配置已变更且重新加载失败：${reloadError.message}`
+          : '设备配置已变更且重新加载失败';
+      }
     } else {
       configError.value = error instanceof Error ? error.message : '连接设置保存失败';
     }
@@ -255,6 +348,19 @@ function debounceSave(key: string, value: unknown, ms = 600) {
   debounceTimers[key] = setTimeout(() => {
     delete debounceTimers[key];
     void saveField(key, value, generation);
+  }, ms);
+}
+
+function debounceDeviceSave(
+  key: 'display_name' | 'poll_interval_secs',
+  value: string | number,
+  ms = 600,
+) {
+  if (debounceTimers[key]) clearTimeout(debounceTimers[key]);
+  const generation = editGeneration;
+  debounceTimers[key] = setTimeout(() => {
+    delete debounceTimers[key];
+    void performDeviceFieldSave(key, value, generation);
   }, ms);
 }
 
@@ -359,8 +465,33 @@ onUnmounted(() => {
           <span v-if="configLoading" class="section-hint">加载中...</span>
         </div>
 
-        <template v-if="config">
+        <p v-if="deviceMode === 'empty'" class="field-hint">
+          尚未配置受管设备。创建第一个设备后，此处会显示连接设置。
+        </p>
+        <p v-else-if="deviceMode === 'multiple'" class="field-hint" role="status">
+          {{ multiDeviceNotice }}
+        </p>
+
+        <template v-else-if="deviceConfig && config">
           <div class="field-group">
+            <div class="field">
+              <label class="field-label" for="settings-device-name">设备名称</label>
+              <div class="field-control">
+                <input
+                  class="field-input"
+                  id="settings-device-name"
+                  type="text"
+                  :value="deviceForm.display_name"
+                  :disabled="savingConnection"
+                  placeholder="可选，用于区分设备"
+                  @input="(e: any) => { const v = e.target.value as string; deviceForm.display_name = v; debounceDeviceSave('display_name', v) }"
+                />
+                <span v-if="saveStatus['display_name'] === 'saving'" class="save-badge saving">保存中</span>
+                <span v-if="saveStatus['display_name'] === 'saved'" class="save-badge">已保存</span>
+                <span v-if="saveStatus['display_name'] === 'error'" class="save-badge error">失败</span>
+              </div>
+            </div>
+
             <div class="field">
               <label class="field-label" for="settings-router-host">主机地址</label>
               <div class="field-control">
@@ -440,7 +571,7 @@ onUnmounted(() => {
                 >
                   <FeatherIcon :name="showPassword ? 'eye-off' : 'eye'" :size="14" />
                 </button>
-                <span v-if="config.password_set && !connection.router_password" class="save-badge saved-hint">已设置</span>
+                <span v-if="deviceConfig.password_set && !connection.router_password" class="save-badge saved-hint">已设置</span>
               </div>
             </div>
 
@@ -497,8 +628,8 @@ onUnmounted(() => {
 
         <template v-if="config">
           <div class="field-group">
-            <div class="field">
-              <label class="field-label" for="settings-poll-interval">主轮询间隔 (秒)</label>
+            <div v-if="deviceMode === 'single' && deviceConfig" class="field">
+              <label class="field-label" for="settings-poll-interval">设备轮询间隔 (秒)</label>
               <div class="field-control">
                 <input
                   id="settings-poll-interval"
@@ -506,8 +637,8 @@ onUnmounted(() => {
                   type="number"
                   min="1"
                   max="30"
-                  :value="config.poll_interval_secs"
-                  @input="(e: any) => { const v = parseInt(e.target.value) || 3; config!.poll_interval_secs = v; debounceSave('poll_interval_secs', v) }"
+                  :value="deviceForm.poll_interval_secs"
+                  @input="(e: any) => { const v = parseInt(e.target.value) || 3; deviceForm.poll_interval_secs = v; debounceDeviceSave('poll_interval_secs', v) }"
                 />
                 <span v-if="saveStatus['poll_interval_secs'] === 'saving'" class="save-badge saving">保存中</span>
                 <span v-if="saveStatus['poll_interval_secs'] === 'saved'" class="save-badge">已保存 — 即时生效</span>
@@ -515,6 +646,11 @@ onUnmounted(() => {
               </div>
               <span class="field-hint">数据采集频率，1–30 秒。越低越实时但 RouterOS 负载更大。</span>
             </div>
+            <p v-else class="field-hint" role="status">
+              {{ deviceMode === 'multiple'
+                ? multiDeviceNotice
+                : '尚未配置受管设备，轮询间隔在设备创建后设置。' }}
+            </p>
 
             <div class="field">
               <label class="field-label" for="settings-probe-interval">延迟探测间隔 (秒)</label>

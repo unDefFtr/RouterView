@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
+import type { VueWrapper } from '@vue/test-utils';
 import { createPinia } from 'pinia';
 import { nextTick } from 'vue';
 import type { ConnectionTestResult } from '@/api';
@@ -14,9 +15,13 @@ const mocks = vi.hoisted(() => {
   return {
     ApiError: TestApiError,
     replace: vi.fn(),
-    testConnection: vi.fn(),
-    updateConfig: vi.fn(),
-    fetchFullConfig: vi.fn(),
+    testManagedDeviceDraft: vi.fn(),
+    registerManagedDevice: vi.fn(),
+    updateManagedDeviceConfig: vi.fn(),
+    updateServiceConfig: vi.fn(),
+    fetchServiceConfig: vi.fn(),
+    fetchManagedDeviceConfig: vi.fn(),
+    listManagedDevices: vi.fn(),
   };
 });
 
@@ -26,24 +31,61 @@ vi.mock('vue-router', () => ({
 
 vi.mock('@/api', () => ({
   ApiError: mocks.ApiError,
-  testConnection: mocks.testConnection,
-  updateConfig: mocks.updateConfig,
-  fetchFullConfig: mocks.fetchFullConfig,
+  testManagedDeviceDraft: mocks.testManagedDeviceDraft,
+  registerManagedDevice: mocks.registerManagedDevice,
+  updateManagedDeviceConfig: mocks.updateManagedDeviceConfig,
+  updateServiceConfig: mocks.updateServiceConfig,
+  fetchServiceConfig: mocks.fetchServiceConfig,
+  fetchManagedDeviceConfig: mocks.fetchManagedDeviceConfig,
+  listManagedDevices: mocks.listManagedDevices,
 }));
 
-function configFixture(overrides: Record<string, unknown> = {}) {
+function serviceFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
+    revision: 1,
+    probe_interval_secs: 60,
+    db_raw_retention_days: 7,
+    db_total_retention_days: 90,
+    latency_good_ms: 30,
+    latency_poor_ms: 100,
+    theme: 'system',
+    allow_insecure_router_http: false,
+    ...overrides,
+  };
+}
+
+function deviceConfigFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    device_id: 'device-a',
+    display_name: null,
+    revision: 4,
+    router_type: 'routeros',
     router_host: '192.168.88.1',
     router_port: 443,
     router_scheme: 'https',
     router_username: 'admin',
+    password_set: true,
     accept_invalid_certs: false,
-    allow_insecure_router_http: false,
     poll_interval_secs: 3,
-    probe_interval_secs: 60,
-    db_raw_retention_days: 7,
-    db_total_retention_days: 90,
-    theme: 'system',
+    onboarding_state: 'pending',
+    wizard_completed: false,
+    allow_insecure_router_http: false,
+    ...overrides,
+  };
+}
+
+function deviceSummaryFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    device_id: 'device-a',
+    display_name: null,
+    lifecycle: 'managed',
+    hardware_identity: null,
+    configured: true,
+    onboarding_complete: false,
+    config_revision: 4,
+    poll_interval_secs: 3,
+    deleted_at_ms: null,
+    readiness: null,
     ...overrides,
   };
 }
@@ -58,13 +100,13 @@ function mountView(attachTo?: HTMLElement) {
   });
 }
 
-async function verifyConnection(wrapper: ReturnType<typeof mountView>) {
+async function verifyConnection(wrapper: VueWrapper) {
   await wrapper.get('#wizard-router-password').setValue('router-secret');
   await wrapper.get('button.btn-test').trigger('click');
   await flushPromises();
 }
 
-async function advanceToSummary(wrapper: ReturnType<typeof mountView>) {
+async function advanceToSummary(wrapper: VueWrapper) {
   await verifyConnection(wrapper);
   await wrapper.get('button.btn-primary').trigger('click');
   await wrapper.get('button.btn-primary').trigger('click');
@@ -72,19 +114,36 @@ async function advanceToSummary(wrapper: ReturnType<typeof mountView>) {
 
 describe('WizardView', () => {
   beforeEach(() => {
-    mocks.testConnection.mockReset();
-    mocks.updateConfig.mockReset();
-    mocks.fetchFullConfig.mockReset();
-    mocks.replace.mockReset();
-    mocks.fetchFullConfig.mockResolvedValue(configFixture());
-    mocks.testConnection.mockResolvedValue({ success: true, model: 'RB5009', version: '7.20' });
-    mocks.updateConfig.mockResolvedValue({ saved: [], requires_restart: [], revision: 2 });
+    for (const mock of Object.values(mocks)) {
+      if (typeof mock === 'function' && 'mockReset' in mock) mock.mockReset();
+    }
+    mocks.fetchServiceConfig.mockResolvedValue(serviceFixture());
+    mocks.listManagedDevices.mockResolvedValue([]);
+    mocks.testManagedDeviceDraft.mockResolvedValue({
+      success: true,
+      model: 'RB5009',
+      version: '7.20',
+    });
+    mocks.updateServiceConfig.mockResolvedValue({
+      saved: [],
+      requires_restart: [],
+      revision: 2,
+    });
+    mocks.registerManagedDevice.mockResolvedValue(deviceSummaryFixture({
+      device_id: 'device-new',
+      config_revision: 0,
+    }));
+    mocks.updateManagedDeviceConfig.mockResolvedValue({
+      saved: [],
+      requires_restart: [],
+      revision: 5,
+    });
   });
 
   it('does not expose a default form until current configuration loads', async () => {
-    let resolveConfig!: (value: ReturnType<typeof configFixture>) => void;
-    mocks.fetchFullConfig.mockImplementationOnce(() => new Promise(resolve => {
-      resolveConfig = resolve;
+    let resolveService!: (value: Record<string, unknown>) => void;
+    mocks.fetchServiceConfig.mockImplementationOnce(() => new Promise(resolve => {
+      resolveService = resolve;
     }));
 
     const wrapper = mountView();
@@ -92,17 +151,22 @@ describe('WizardView', () => {
     expect(wrapper.text()).toContain('正在加载当前配置');
     expect(wrapper.find('#wizard-router-host').exists()).toBe(false);
 
-    resolveConfig(configFixture());
+    resolveService(serviceFixture());
     await flushPromises();
 
     expect(wrapper.find('#wizard-router-host').exists()).toBe(true);
     expect(wrapper.find('.config-state').exists()).toBe(false);
+    expect(mocks.listManagedDevices).toHaveBeenCalledOnce();
   });
 
   it('shows a retry-only error state when configuration loading fails', async () => {
-    mocks.fetchFullConfig
+    mocks.fetchServiceConfig
       .mockRejectedValueOnce(new Error('configuration unavailable'))
-      .mockResolvedValueOnce(configFixture({ router_host: '10.0.0.1' }));
+      .mockResolvedValueOnce(serviceFixture());
+    mocks.listManagedDevices.mockResolvedValue([deviceSummaryFixture()]);
+    mocks.fetchManagedDeviceConfig.mockResolvedValue(
+      deviceConfigFixture({ router_host: '10.0.0.1' }),
+    );
     const wrapper = mountView();
     await flushPromises();
 
@@ -113,17 +177,20 @@ describe('WizardView', () => {
     await flushPromises();
 
     expect((wrapper.get('#wizard-router-host').element as HTMLInputElement).value).toBe('10.0.0.1');
-    expect(mocks.fetchFullConfig).toHaveBeenCalledTimes(2);
+    expect(mocks.fetchServiceConfig).toHaveBeenCalledTimes(2);
   });
 
   it('hydrates all preferences and disables HTTP when deployment policy forbids it', async () => {
-    mocks.fetchFullConfig.mockResolvedValue(configFixture({
-      poll_interval_secs: 8,
+    mocks.fetchServiceConfig.mockResolvedValue(serviceFixture({
       probe_interval_secs: 120,
       db_raw_retention_days: 14,
       db_total_retention_days: 180,
       theme: 'dark',
     }));
+    mocks.listManagedDevices.mockResolvedValue([deviceSummaryFixture()]);
+    mocks.fetchManagedDeviceConfig.mockResolvedValue(
+      deviceConfigFixture({ poll_interval_secs: 8 }),
+    );
     const wrapper = mountView();
     await flushPromises();
 
@@ -141,8 +208,8 @@ describe('WizardView', () => {
   });
 
   it('does not accept a successful result for connection fields changed in flight', async () => {
-    let resolveFirst!: (result: ConnectionTestResult) => void;
-    mocks.testConnection.mockImplementationOnce(() => new Promise((resolve) => {
+    let resolveFirst!: (value: ConnectionTestResult) => void;
+    mocks.testManagedDeviceDraft.mockImplementationOnce(() => new Promise(resolve => {
       resolveFirst = resolve;
     }));
     const wrapper = mountView();
@@ -153,7 +220,7 @@ describe('WizardView', () => {
     expect(nextButton().attributes('disabled')).toBeDefined();
 
     await wrapper.get('button.btn-test').trigger('click');
-    const firstSignal = mocks.testConnection.mock.calls[0][1] as AbortSignal;
+    const firstSignal = mocks.testManagedDeviceDraft.mock.calls[0][1] as AbortSignal;
     await wrapper.get('#wizard-router-host').setValue('192.168.88.2');
     expect(firstSignal.aborted).toBe(true);
     resolveFirst({ success: true, model: 'RB5009', version: '7.20' });
@@ -162,7 +229,7 @@ describe('WizardView', () => {
     expect(wrapper.find('.test-result').exists()).toBe(false);
     expect(nextButton().attributes('disabled')).toBeDefined();
 
-    mocks.testConnection.mockResolvedValueOnce({ success: true, model: 'RB5009' });
+    mocks.testManagedDeviceDraft.mockResolvedValueOnce({ success: true, model: 'RB5009' });
     await wrapper.get('button.btn-test').trigger('click');
     await flushPromises();
 
@@ -176,7 +243,7 @@ describe('WizardView', () => {
 
   it('renders an unbroken RouterOS model in the constrained result text element', async () => {
     const longModel = `RB-${'x'.repeat(512)}`;
-    mocks.testConnection.mockResolvedValueOnce({ success: true, model: longModel });
+    mocks.testManagedDeviceDraft.mockResolvedValueOnce({ success: true, model: longModel });
     const wrapper = mountView();
     await flushPromises();
 
@@ -201,7 +268,7 @@ describe('WizardView', () => {
     expect(wrapper.text()).toContain('1024 个 UTF-8 字节');
   });
 
-  it('validates collection and retention bounds and saves them atomically', async () => {
+  it('validates bounds and creates exactly one managed device with separate service writes', async () => {
     const wrapper = mountView();
     await flushPromises();
     await wrapper.get('#wizard-accept-invalid-certs').setValue(true);
@@ -213,7 +280,6 @@ describe('WizardView', () => {
     await wrapper.get('#wizard-total-retention').setValue('14');
     const probeInput = wrapper.get('#wizard-probe-interval');
     const focus = vi.spyOn(probeInput.element as HTMLInputElement, 'focus');
-    expect(wrapper.get('button.btn-primary').attributes('aria-disabled')).toBeUndefined();
     expect(wrapper.get('button.btn-primary').attributes('disabled')).toBeUndefined();
     expect(wrapper.findAll('.field-error')).toHaveLength(2);
     expect(probeInput.attributes('aria-describedby')).toContain('wizard-probe-interval-error');
@@ -225,18 +291,23 @@ describe('WizardView', () => {
 
     await wrapper.get('#wizard-probe-interval').setValue('120');
     await wrapper.get('#wizard-total-retention').setValue('180');
-    expect(wrapper.get('button.btn-primary').attributes('aria-disabled')).toBeUndefined();
     await wrapper.get('button.btn-primary').trigger('click');
 
     expect(wrapper.text()).toContain('120 秒');
     expect(wrapper.text()).toContain('15 天');
     expect(wrapper.text()).toContain('180 天');
-    expect(wrapper.text()).toContain('证书策略');
     expect(wrapper.text()).toContain('允许自签证书');
     await wrapper.get('button.btn-primary').trigger('click');
     await flushPromises();
 
-    expect(mocks.updateConfig).toHaveBeenCalledWith({
+    expect(mocks.updateServiceConfig).toHaveBeenCalledWith({
+      probe_interval_secs: 120,
+      db_raw_retention_days: 15,
+      db_total_retention_days: 180,
+      theme: 'system',
+    });
+    expect(mocks.registerManagedDevice).toHaveBeenCalledOnce();
+    expect(mocks.registerManagedDevice).toHaveBeenCalledWith({
       router_type: 'routeros',
       router_host: '192.168.88.1',
       router_port: 443,
@@ -244,15 +315,86 @@ describe('WizardView', () => {
       router_username: 'admin',
       router_password: 'router-secret',
       accept_invalid_certs: true,
-      password_mode: 'replace',
       poll_interval_secs: 3,
-      probe_interval_secs: 120,
-      db_raw_retention_days: 15,
-      db_total_retention_days: 180,
-      theme: 'system',
+    });
+    expect(mocks.updateManagedDeviceConfig).toHaveBeenCalledWith('device-new', {
       wizard_completed: true,
     });
     expect(mocks.replace).toHaveBeenCalledWith({ name: 'dashboard' });
+  });
+
+  it('finishes a single pending device with its own revision instead of creating another', async () => {
+    mocks.listManagedDevices.mockResolvedValue([deviceSummaryFixture()]);
+    mocks.fetchManagedDeviceConfig.mockResolvedValue(deviceConfigFixture());
+    const wrapper = mountView();
+    await flushPromises();
+    await advanceToSummary(wrapper);
+
+    await wrapper.get('.wizard-footer .btn-primary').trigger('click');
+    await flushPromises();
+
+    expect(mocks.registerManagedDevice).not.toHaveBeenCalled();
+    expect(mocks.updateServiceConfig).toHaveBeenCalledOnce();
+    expect(mocks.updateManagedDeviceConfig).toHaveBeenCalledWith('device-a', {
+      router_type: 'routeros',
+      router_host: '192.168.88.1',
+      router_port: 443,
+      router_scheme: 'https',
+      router_username: 'admin',
+      router_password: 'router-secret',
+      accept_invalid_certs: false,
+      password_mode: 'replace',
+      poll_interval_secs: 3,
+      wizard_completed: true,
+    });
+    expect(mocks.replace).toHaveBeenCalledWith({ name: 'dashboard' });
+  });
+
+  it('never creates a second device when the registry changed before finish', async () => {
+    mocks.listManagedDevices
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([deviceSummaryFixture({ device_id: 'device-other' })]);
+    mocks.fetchManagedDeviceConfig.mockResolvedValue(
+      deviceConfigFixture({ device_id: 'device-other' }),
+    );
+    const wrapper = mountView();
+    await flushPromises();
+    await advanceToSummary(wrapper);
+
+    await wrapper.get('.wizard-footer .btn-primary').trigger('click');
+    await flushPromises();
+
+    expect(mocks.registerManagedDevice).not.toHaveBeenCalled();
+    expect(mocks.updateManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(mocks.replace).not.toHaveBeenCalled();
+    expect(wrapper.get('.save-fail').text()).toContain('请重新输入密码并测试连接');
+  });
+
+  it('never selects a device when multiple managed devices exist', async () => {
+    mocks.listManagedDevices.mockResolvedValue([
+      deviceSummaryFixture(),
+      deviceSummaryFixture({ device_id: 'device-b' }),
+    ]);
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(mocks.fetchManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(wrapper.get('.config-state.error').text()).toContain('检测到多个受管设备');
+    expect(wrapper.find('#wizard-router-host').exists()).toBe(false);
+    expect(wrapper.find('.wizard-footer').exists()).toBe(false);
+    expect(mocks.replace).not.toHaveBeenCalled();
+  });
+
+  it('does not run the wizard for an already configured device', async () => {
+    mocks.listManagedDevices.mockResolvedValue([
+      deviceSummaryFixture({ onboarding_complete: true }),
+    ]);
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(mocks.fetchManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(wrapper.get('.config-state.error').text()).toContain('已完成初始配置');
+    expect(wrapper.find('#wizard-router-host').exists()).toBe(false);
   });
 
   it('moves focus to the active step heading after navigation', async () => {
@@ -308,7 +450,7 @@ describe('WizardView', () => {
     expect(vm.showPassword).toBe(false);
     expect(vm.currentStep).toBe(1);
     expect(vm.form.theme).toBe('system');
-    expect(mocks.testConnection).not.toHaveBeenCalled();
+    expect(mocks.testManagedDeviceDraft).not.toHaveBeenCalled();
 
     vm.saving = false;
     await nextTick();
@@ -317,16 +459,18 @@ describe('WizardView', () => {
     vm.saving = true;
     await nextTick();
 
-    for (const control of wrapper.findAll(
-      '.wizard-body input, .wizard-footer button',
-    )) {
+    for (const control of wrapper.findAll('.wizard-body input, .wizard-footer button')) {
       expect(control.attributes('disabled')).toBeDefined();
     }
   });
 
   it('prevents save re-entry and navigation while an update is pending', async () => {
-    let resolveSave!: (value: { saved: string[]; requires_restart: string[]; revision: number }) => void;
-    mocks.updateConfig.mockImplementationOnce(() => new Promise(resolve => {
+    let resolveSave!: (value: {
+      saved: string[];
+      requires_restart: string[];
+      revision: number;
+    }) => void;
+    mocks.updateServiceConfig.mockImplementationOnce(() => new Promise(resolve => {
       resolveSave = resolve;
     }));
     const wrapper = mountView();
@@ -340,7 +484,8 @@ describe('WizardView', () => {
     await finish.trigger('click');
     await wrapper.get('.wizard-footer .btn-secondary').trigger('click');
 
-    expect(mocks.updateConfig).toHaveBeenCalledOnce();
+    expect(mocks.updateServiceConfig).toHaveBeenCalledOnce();
+    expect(mocks.registerManagedDevice).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('配置摘要');
 
     resolveSave({ saved: [], requires_restart: [], revision: 2 });
@@ -348,21 +493,27 @@ describe('WizardView', () => {
   });
 
   it('reloads the whole form after a save conflict and requires a new connection test', async () => {
-    mocks.updateConfig.mockRejectedValueOnce(new mocks.ApiError(409));
-    mocks.fetchFullConfig
-      .mockResolvedValueOnce(configFixture())
-      .mockResolvedValueOnce(configFixture({
-        router_host: '10.0.0.1',
-        router_port: 8443,
-        router_username: 'operator',
-        accept_invalid_certs: true,
-        allow_insecure_router_http: true,
-        poll_interval_secs: 8,
+    mocks.registerManagedDevice.mockRejectedValueOnce(new mocks.ApiError(409));
+    mocks.fetchServiceConfig
+      .mockResolvedValueOnce(serviceFixture())
+      .mockResolvedValueOnce(serviceFixture({
         probe_interval_secs: 120,
         db_raw_retention_days: 14,
         db_total_retention_days: 180,
         theme: 'dark',
       }));
+    mocks.listManagedDevices
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([deviceSummaryFixture({ device_id: 'device-other' })]);
+    mocks.fetchManagedDeviceConfig.mockResolvedValue(deviceConfigFixture({
+      device_id: 'device-other',
+      router_host: '10.0.0.1',
+      router_port: 8443,
+      router_username: 'operator',
+      accept_invalid_certs: true,
+      poll_interval_secs: 8,
+    }));
     const wrapper = mountView();
     await flushPromises();
     await verifyConnection(wrapper);
@@ -380,9 +531,9 @@ describe('WizardView', () => {
   });
 
   it('clears the RouterOS password before a failed conflict reload', async () => {
-    mocks.updateConfig.mockRejectedValueOnce(new mocks.ApiError(409));
-    mocks.fetchFullConfig
-      .mockResolvedValueOnce(configFixture())
+    mocks.registerManagedDevice.mockRejectedValueOnce(new mocks.ApiError(409));
+    mocks.fetchServiceConfig
+      .mockResolvedValueOnce(serviceFixture())
       .mockRejectedValueOnce(new Error('reload unavailable'));
     const wrapper = mountView();
     await flushPromises();
