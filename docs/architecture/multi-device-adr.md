@@ -1,0 +1,711 @@
+# RV-002: Managed-device identity, runtime isolation, and client contracts
+
+- Status: Proposed; decisions selected for implementation planning, not implemented.
+- Date: 2026-10-17.
+- Input: [RV-001](../multi-device-architecture.md).
+- Source baseline: `c6a5563`. Inspected checkout `c9a6690` adds RV-001 only;
+  `backend/` and `frontend/` have no differences from the baseline.
+- Deliverable: architecture decisions and the dependency-ordered issues below.
+  This ADR changes no production code, schema, endpoint, or deployed behavior.
+
+## Context and evidence
+
+RouterView currently manages one connection, not a collection of managed routers.
+The existing term `devices` means discovered terminal devices and MAC overrides.
+Historical router sources already form a separate, persistent identity domain.
+
+| Current source anchor | Observed behavior relevant to this ADR |
+| --- | --- |
+| [db/schema.rs](../../backend/src/db/schema.rs), `migrate_v4_exact_traffic`; [db/types.rs](../../backend/src/db/types.rs), `CURRENT_SCHEMA_VERSION` | Current schema is v7. `routers.internal_uuid` is unique; hardware identity is unique when non-null. Interfaces are unique by `(router_id, interface_key)`. Router/interface history FKs use `ON DELETE CASCADE`. |
+| [db/traffic_v4.rs](../../backend/src/db/traffic_v4.rs), `resolve_router`, `adopt_legacy_history`, `current_router_for_target_on_connection` | Resolution uses hardware/address, can promote fallback identities, and invokes legacy-history adoption. Omitted history router ID can select the current target or latest historical source. |
+| [config_store.rs](../../backend/src/config_store.rs), `ConfigStore::load`, `MergedConfig`; [db/mod.rs](../../backend/src/db/mod.rs), `save_config_transaction` | One effective connection, global revision, and `router_password` slot. DB overrides precede environment fallback and built-in defaults. Config/password persistence and revision comparison share a transaction. |
+| [secrets.rs](../../backend/src/secrets.rs), `SecretCipher`; [db/key_management.rs](../../backend/src/db/key_management.rs) | Encryption binds instance, field, and key ID. Verification/rotation enumerate encrypted secret rows; rotation verifies and rewrites atomically. |
+| [main.rs](../../backend/src/main.rs), `main`; [state.rs](../../backend/src/state.rs), `AppState`; [poller/engine.rs](../../backend/src/poller/engine.rs), `PollEngine` | One worker owns Adapter, reconnect state, counter baselines, readiness, snapshots and live buffers. Its loop also schedules host ICMP and whole-DB maintenance. Config changes are noticed by later ticks, not an immediate cancel/join boundary. |
+| [backends/mod.rs](../../backend/src/backends/mod.rs), `RouterBackend`, `RouterConnectionConfig` | Adapter already encapsulates one connection through `connect`, `fetch_all(&self)` and static `test_connection`. |
+| [router.rs](../../backend/src/router.rs), `create_router`; [api/system.rs](../../backend/src/api/system.rs); [api/devices.rs](../../backend/src/api/devices.rs); [api/traffic.rs](../../backend/src/api/traffic.rs) | Global config and MAC override APIs, optional history router selector, singleton readiness. Protected routes share authentication/origin/CSRF/capability enforcement. |
+| [ws/protocol.rs](../../backend/src/ws/protocol.rs), `ServerMessage`; [ws/session.rs](../../backend/src/ws/session.rs), `run_session` | Unversioned snapshot/update/status messages have no device ID. Initial and lag-recovery snapshots come from one cache. Client application messages are not currently a subscription protocol. |
+| [stores/dashboard.ts](../../frontend/src/stores/dashboard.ts); [stores/websocket.ts](../../frontend/src/stores/websocket.ts); [App.vue](../../frontend/src/App.vue) | One dashboard domain; all WS messages write there. Login connects `/ws` and loads global overrides. Existing socket-generation checks protect transport replacement, not device switching. |
+| [api/index.ts](../../frontend/src/api/index.ts); [useDeviceOverrides.ts](../../frontend/src/composables/useDeviceOverrides.ts) | Config revision/queue/epoch and override reconciliation state are module singletons. Override Map is an acknowledgement bridge, not an authoritative cache. |
+| [TrafficChart.vue](../../frontend/src/components/dashboard/TrafficChart.vue); [TrafficView.vue](../../frontend/src/views/TrafficView.vue) | Dashboard backfill omits router ID; its history key omits device identity. TrafficView has explicit router/interface selectors and abort/generation handling, but initially chooses current/first history source and shares WAN selection. |
+
+### Invariants and scope
+
+1. `DeviceId` is exactly the existing `routers.internal_uuid` public value,
+   also used as history `router_id`. Integer `routers.id` stays private.
+   New IDs are server-generated UUID v4; existing opaque legacy IDs remain valid.
+2. Preserve existing integer router/interface identities, interface keys, traffic
+   ownership, counter reset/reboot handling, sample/checkpoint atomicity,
+   exact/estimated bytes, rollups, gaps, precision strings and coverage semantics.
+   A device registry is not a new traffic identity system.
+3. Preserve `RouterBackend` and `RouterOsClient`. Device context comes from the
+   owning worker, not another Adapter trait or a device parameter on `fetch_all`.
+4. Authentication, authorization, master key, `instance_id`, DB, query limits,
+   theme, OUI cache, origin/proxy policy, service ICMP and shutdown remain global.
+5. No Workspace, Topology, tenant hierarchy, per-router ICMP egress mechanism,
+   new state manager, or query-cache dependency is introduced.
+6. Contract changes below are a planned coordinated backend/frontend release,
+   not permission to deploy partial incompatible changes. No singleton fallback
+   is permitted in the completed multi-device contract.
+
+### Shared rollback rules
+
+These rules are referenced by each decision; none implies an SQL down-migration.
+[Operations](../operations.md#upgrade-and-migration) remains the operational
+source of truth and must be updated by the implementation issues.
+
+- **R0 - failed migration or pre-cutover rollback:** a failed migration rolls back
+  its whole transaction. Keep a verified pre-upgrade SQLite backup and matching
+  master key. Stop writers and restore that backup before starting the previous
+  matching backend/Caddy images. Never let an older binary open a newer schema.
+- **R1 - rollback after new writes:** retain a verified new-schema backup and its
+  key first. Restoring the pre-upgrade pair discards post-upgrade changes; obtain
+  explicit operator acceptance of that loss. A compatibility export can salvage
+  one explicitly selected router, not represent a multi-device installation.
+  Extend and rehearse that projection before shipping; never merge device
+  streams or flatten colliding MAC overrides. Current `db export-legacy FILE`
+  is not a multi-device downgrade. Export excludes credentials/authentication;
+  recreate them on the old release. Exact-history fidelity is not guaranteed by
+  a legacy projection. Retain the full new-schema backup for recovery.
+- **R2 - application rollback:** rollback backend and its bundled frontend/Caddy
+  together. Reverting a UI commit or a worker implementation is safe on the new
+  schema only to a build that understands these same scoped contracts. Do not
+  restore singleton writers or old WS consumers against multi-device state.
+- Follow existing online SQLite backup/WAL consistency, checksum manifests,
+  integrity/FK checks, atomic restore, writer lock and offline `db migrate`,
+  `db restore`, `keys verify`, `keys rotate` rules. Rotation rollback restores
+  both the pre-rotation DB and its old key, not merely the key file.
+
+## A. Persistence and identity decisions
+
+### A1. Extend the historical router identity; import the singleton once
+
+**Decision.** Add a forward schema migration after v7 (v8 if still next), using
+`schema::apply_migrations` and `database_migrations`. Keep all traffic tables and
+existing IDs; add lifecycle metadata to `routers`:
+
+- `management_state`: `history_only`, `managed`, or `deleted`, with consistent
+  nullable `deleted_at_ms`. Existing rows initially become `history_only`.
+  Only `managed` rows are eligible for worker/config/subscription admission.
+- A durable, monotonic `runtime_generation` used by B2; process startup obtains
+  a new generation before starting a worker. It is not the config revision.
+- Minimal display metadata, plus a separate `managed_device_config` row keyed by
+  integer `router_id`, with validated connection fields, polling interval,
+  onboarding state and independent `revision`. Deployment security policy is
+  not copied into this table. Active but unconfigured devices have no Adapter.
+- A durable singleton-import completion record containing the bound router ID
+  or an explicit no-device result. Completion cannot be inferred from row count
+  or host, and deleting the imported device must not repeat the import.
+
+During the offline upgrade, evaluate the original singleton using the existing
+DB override > env fallback > built-in precedence. Bind its connection once to an
+unambiguous existing source: known hardware identity if actually available, else
+an unambiguous normalized target match. Do not perform network discovery during
+migration. Never use latest-history/first-row fallback. If the relationship is
+unknown or ambiguous, create one new ID and leave existing histories untouched.
+Mark only that bound row `managed`; do not clone configuration to every source.
+
+Import a singleton placeholder when saved onboarding/connection intent or MAC
+overrides need an owner, even if it cannot yet connect. With no such legacy
+intent and no configured connection, record completion with no device; a fresh
+installation starts with zero devices. Environment connection defaults are a
+one-time upgrade input, not a live inheritance mechanism for new devices.
+The importer must distinguish built-in defaults from explicit legacy intent.
+
+**Alternatives and rationale.** A new managed-device UUID linked to a history
+UUID creates two public identities and error-prone joins. IP/hostname/serial as
+public key breaks address changes and re-add semantics. Rebuilding historical
+tables risks exact counts and IDs without solving a missing identity problem.
+A durable one-time import avoids both re-binding after address changes and
+recreating a deleted device from old environment variables.
+
+**Migration sequence.** Back up and verify keys using the existing maintenance
+procedure. Extend schema, select/bind the singleton, import its effective config,
+perform A3/A4 ownership migration, remove obsolete singleton device config keys,
+and mark completion in one offline transaction. Keep service keys/revision.
+Supply the effective legacy config and cipher to that migration path rather than
+committing schema and importing secrets later on first poll. Compare pre/post
+router/interface IDs, sample/rollup/gap ownership, totals and FK integrity before
+commit; publish no workers before completion. Leave unidentified legacy history,
+including `routerview-legacy-unidentified`, at its existing ID. The new managed
+path never runs automatic history adoption.
+
+**Rollback.** R0 before deployment; R1 after new writes. Do not derive an old
+singleton by choosing the first row. Rollback projection must name its source.
+
+**Acceptance tests (A1).** Upgrade fixtures containing a matched source, multiple
+same-target candidates, only unidentified legacy history, an unreachable
+configured singleton, overrides without a working connection, and a fresh DB.
+Assert exactly one binding or recorded empty result; restart/import replay and
+address edits do not change it. Existing public/integer IDs, history ownership
+and totals remain identical. Migration failure at config/secret import leaves
+neither partial binding nor version advancement. Only the imported device gets
+legacy defaults; registering B never inherits A's credentials.
+
+### A2. Tombstone deletion and explicit identity resolution
+
+**Decision.** Soft-delete the router row permanently. Preserve its stable ID,
+minimum historical router/interface metadata and samples/rollups/gaps through
+normal global retention; do not invoke cascading router/interface deletion.
+`history_only` sources and tombstones are explicitly readable by historical ID,
+not manageable devices and not health/subscription candidates.
+
+Replace hardware uniqueness with a partial unique index on non-null
+`hardware_identity` for `management_state = 'managed'`. History-only and deleted
+rows retain their recorded hardware metadata without reserving a live claim.
+Registration always allocates a new ID; learning hardware on that row either
+claims it uniquely or returns an identity conflict with another managed device.
+Never silently merge registered IDs. With no hardware identity, target validation
+and attribution remain bound to the explicit registered ID, not address lookup.
+
+Refactor `resolve_router` and every hardware/target/fallback-only helper: normal
+managed polling receives the pre-bound router ID and expected generation, checks
+that exact row is managed, and updates only its metadata. No poll may insert a
+router, promote a history-only row, revive a tombstone, or call
+`adopt_legacy_history`. Hardware/address matching is limited to the one-time A1
+import; remove obsolete unscoped production callers. Unknown or ambiguous
+identity fails closed. A host change preserves ID; a newly observed hardware
+identity can enrich an unbound row. A conflicting change from one known hardware
+identity to another is degraded/identity-conflict, not silent historical mixing;
+register the replacement as a new device instead.
+
+Deletion uses B2's fence. In the deletion transaction set `deleted_at_ms`, change
+state, advance generation, and remove live config, scoped credentials, MAC
+overrides and mutable counter checkpoints. After draining, remove live buffers,
+snapshot/diff state and device subscriptions. Returning success requires drain
+and cleanup, not just a scheduled stop. Repeating deletion for that tombstone is
+idempotent; it never resurrects the device. Explicit re-add of the same hardware
+or address gets a fresh ID and cannot inherit the old history.
+
+**Alternatives and rationale.** Hard delete activates existing FK cascades.
+Keeping credentials on an inactive record violates deletion's secret cleanup.
+Filtering only the list API, or only the hardware lookup, leaves fallback
+promotion and legacy adoption capable of resurrection. Reusing the old ID for
+re-add confuses an intentional lifecycle boundary with reconnect.
+
+**Migration sequence.** Install lifecycle columns and the new uniqueness rule
+before any managed registration. Replace all resolver paths before enabling
+CRUD or workers. Keep explicit history lookup independent of managed lookup;
+retention may roll up/prune archived history but may not ingest new observations
+or remove the tombstone identity. Enable deletion only after the durable fence,
+secret cleanup and subscription eviction exist together.
+
+**Rollback.** R0/R1, not changing `deleted` back to `managed`. Keep tombstones in
+all new-schema rollback builds. An older global uniqueness index cannot be
+restored in place after same-hardware re-add; the old binary needs an old-schema
+backup or deliberately lossy export.
+
+**Acceptance tests (A2).** Delete A while connect, fetch, checkpoint persistence
+and reconnect backoff are each paused. Verify no post-fence ingestion or cache
+resurrection, all live/secret/override state removed, B unaffected, and A history
+still reachable by A's ID. Re-add identical hardware/address as C: C differs
+from A, has no A samples, and can claim hardware despite A's tombstone. Exercise
+all resolution helpers against tombstones and history-only rows, duplicate live
+hardware, target reuse and legacy adoption fixtures. Ordinary rename/address/
+credential changes retain the existing ID and traffic ownership.
+
+### A3. Device-bound encrypted credentials, with one global master key
+
+**Decision.** Retain `encrypted_secrets` and the existing cipher/rotation model.
+Give each device password a canonical slot
+`device/<base64url-no-padding(UTF8(DeviceId))>/router_password`; use that exact
+slot as the cipher field/context. Canonical encoding accepts opaque legacy IDs
+without separator collisions. Ownership is validated against the associated
+managed config row; there is no global password fallback after import.
+
+Keep `instance_id` and the master-key file global. Reuse existing key derivation,
+nonce generation and AAD, with the scoped field ensuring ciphertext copied from
+A cannot authenticate as B. GET exposes only password presence. Preserve
+keep/replace/clear semantics and existing complete-credential requirements when
+connection fields change. Clearing required credentials fences/stops that worker
+until configured. Never return or log password/ciphertext/upstream bodies.
+
+**Alternatives and rationale.** A global `router_password` cannot isolate writes.
+Copying encrypted bytes to a new name fails authenticated decryption. A new
+secret store or per-device master key adds rotation/recovery complexity without
+a new trust boundary. Reusing the name-keyed encrypted table also preserves
+whole-database verification/rotation enumeration.
+
+**Migration sequence.** Under the A1 import transaction, decrypt the legacy slot
+with field `router_password`, reencrypt under the scoped field, verify decryption,
+and atomically persist config/revision/new secret and remove the old slot and
+plaintext aliases. Import an effective legacy environment password only to its
+bound device using existing safety checks. Wrong key, corrupt ciphertext or
+conflicting legacy aliases abort the entire migration. Config updates compare
+that device's revision and commit config/secret plus any required generation
+change atomically; interval/metadata-only edits do not replace the generation.
+Keep `keys verify`, rotation, backup and restore covering every scoped row;
+remove singleton loading/writing, not a fallback alias.
+
+**Rollback.** R0/R1 with matching DB/key pair. Export never decrypts credentials
+into legacy config. Recreate credentials on the older release; key rotation
+rollback still restores both artifacts. Restoring a pre-deletion backup also
+restores its secrets and must be treated as deliberate operator recovery.
+
+**Acceptance tests (A3).** Upgrade and decrypt the bound singleton; verify no
+legacy secret/plaintext remains. Swap A/B ciphertext or field context and expect
+authentication failure. Concurrent A/B replacements and stale A revisions never
+alter B. Clear/delete removes the slot and cannot reload environment fallback.
+Verify and rotate all device slots atomically; one corrupt row causes complete
+failure, with no partial rotation. Restore a backup with its matching key and
+verify every credential without printing any secret material.
+
+### A4. Scope terminal MAC overrides, not the shared OUI cache
+
+**Decision.** Persist overrides under `(router_id, normalized_lowercase_mac)`;
+the router FK refers to the same integer identity used by traffic. Normalize at
+the API/storage boundary. Apply overrides only to that router's transformed
+terminal list and snapshot. Cleanup on soft deletion is explicit because the
+parent row remains. OUI vendor-prefix data stays global.
+
+**Alternatives and rationale.** MAC alone is not installation-wide terminal
+identity: the same MAC may be visible behind A and B. Copying all old overrides
+to all sources fabricates ownership. A second terminal inventory model is not
+needed for scoped names/types.
+
+**Migration sequence.** Rebuild the small override table with the composite key,
+assign every legacy override only to A1's bound singleton (create the import
+placeholder if necessary), and preserve normalized values and existing timestamps.
+Detect conflicting normalized duplicates rather than silently dropping a row.
+Update DB helpers, API mutation and snapshot application together. Broadcast
+only into that device stream; retain transaction-before-publication ordering.
+
+**Rollback.** R0/R1. Single-device compatibility projection includes overrides
+only from the explicitly selected device; it cannot flatten colliding MAC rows.
+
+**Acceptance tests (A4).** A/B share the same mixed-case MAC but have different
+names/types. Update/clear A, poll B, reconnect WS and delete A; B remains unchanged.
+Upgrade legacy overrides once, detect normalization conflicts, and verify another
+session's authoritative snapshot supersedes pending client acknowledgements.
+
+## B. Polling and lifecycle decisions
+
+### B1. One coordinator, independent workers, single service tasks
+
+**Decision.** Decompose responsibilities without replicating `AppState`:
+
+| Owner | State and work |
+| --- | --- |
+| Global `DeviceCoordinator` | Registry keyed by `DeviceId`, per-device lifecycle gates/control handles and task supervision. Reconcile durable managed configs with runtimes. No network await under the registry lock. |
+| Per-device worker/runtime | One immutable connection-config version and at most one long-lived `RouterBackend`, poll timer, reconnect/backoff, counter/rate/exact baselines, previous snapshot/diff, live aggregate/interface buffers, readiness and sanitized errors. |
+| Service tasks | One host ICMP scheduler with targets/results/stability, one time-based whole-DB rollup/prune scheduler, global maintenance health, and process shutdown. |
+| Global `AppState` services | DB/cipher/auth/config policy, coordinator handle, service-state handles, bounded WS infrastructure, query semaphore and session accounting. No singleton device snapshot/config/poller control remains. |
+
+Independent workers execute connect -> fetch -> transform -> persist -> publish;
+A's network wait/backoff never blocks B. Reuse `persist_exact_traffic` semantics
+with the worker's pre-bound integer router ID. Do not share clients, counters,
+checkpoint baselines, interface-name maps or diff caches across devices.
+
+Connection tuple changes fence/cancel/join A, then rebuild only A's Adapter.
+An interval-only change updates A's timer without rebuilding its Adapter or
+resetting counters. Rename/metadata changes likewise do not reconnect. A complete
+draft connection test is a bounded short-lived test Adapter, never a worker
+replacement or a source of credentials for another device.
+
+Service ICMP is explicitly backend-host quality, not a selected router's egress.
+Keep existing target/concurrency/time limits and non-overlapping batches; run it
+even when no device is connected. Maintenance cadence becomes wall-clock service
+scheduling, not every N successful polls and not multiplied by device count.
+Workers reflect only their own failures; a global maintenance failure is reported
+as service health rather than selecting a device to blame.
+
+**Alternatives and rationale.** One loop that switches active identity serializes
+unrelated failures. An entire PollEngine/AppState per router duplicates ICMP,
+maintenance and global limits. A shared Adapter keyed by host leaks auth/cache
+state and makes address changes identity changes. The existing Adapter already
+fits one worker; no replacement trait is justified.
+
+**Migration sequence.** Extract service probes/state and maintenance first;
+replace singleton engine ownership with coordinator plus the imported device
+worker. Demonstrate equivalent one-device traffic and readiness before enabling
+multiple registry entries. Transfer every listed field to its owner; delete the
+old singleton control/snapshot path once callers migrate.
+
+**Rollback.** R2 for builds retaining scoped ownership, otherwise R0/R1. Never
+restart an old singleton engine alongside managed workers on the same database.
+A runtime rollback must still have exactly one service probe/maintenance owner.
+
+**Acceptance tests (B1).** Run two controlled RouterBackend instances: stall or
+fail A and observe successful B polls, exact byte deltas and independent readiness.
+Change A's credentials and interval separately; count Adapter replacements and
+verify B's Adapter/baselines survive. Across zero/one/many devices, observe one
+probe batch schedule and one maintenance schedule; no router-connectivity
+requirement for host ICMP. Existing reset/reboot/gap/checkpoint tests keep their
+consumer-visible outcomes after worker extraction.
+
+### B2. Cancellation plus durable generation fencing at side-effect boundaries
+
+**Decision.** Cancellation is necessary but not sufficient. Each worker operation
+carries `(router_id, runtime_generation)` and a cancellation signal. Every connect,
+fetch and backoff is cancellation-aware; track and join nested tasks. A stale
+result cannot commit observations, mutate baselines/cache/readiness or broadcast.
+
+Serialize lifecycle commands per device through the entire commit/drain/start
+operation. That command queue is separate from the short result-application gate
+below: joining must not block an old worker from acquiring the gate, observing
+its fence and exiting. Before starting any replacement, recheck its expected
+generation and managed state. Concurrent A commands cannot start two workers;
+B's command queue remains independent.
+
+Use a per-device lifecycle gate with a fixed ordering: device gate before DB
+transaction/DB mutex. Never acquire the gate while holding the DB lock, and
+never hold either across network awaits. The global registry lock only obtains
+handles and does not span DB/network operations or task joins.
+
+- A worker computes outside the gate. On applying a result, acquire the gate,
+  recheck current managed state/generation, and validate them again inside the
+  observation transaction. Preserve atomic sample/checkpoint behavior and
+  router/interface ownership validation. Fence interface upserts, gaps and
+  checkpoints too, not just the sample insert.
+- Keep the gate through publication admission/cache/diff/readiness update and
+  bounded broadcast enqueue. Publish only a still-current generation after
+  successful persistence. No socket write occurs under the gate. Queued
+  broadcast envelopes are also checked against live state before delivery.
+- Connection replacement/credential clearing and deletion acquire the same gate.
+  Interval/metadata-only edits commit their revision and apply scheduling/metadata
+  under the gate without advancing runtime generation or resetting baselines.
+  For replacement/deletion, in one transaction commit
+  revision/config/secret changes and a generation advance, or the tombstone and
+  secret/config/override/checkpoint cleanup. **That commit is the durable
+  linearization point.** Update in-memory admission state and signal cancellation
+  before releasing the gate. On failure, leave the previous state authoritative.
+- Release the gate before joining the old worker and its outstanding DB jobs.
+  A queued `spawn_blocking` job cannot be trusted to stop when its async parent
+  is aborted: it must check the durable generation in its write transaction,
+  and its completion must be tracked. After drain, clear obsolete live state;
+  only then start a replacement. Delete returns success only after drain.
+- If drain cannot complete within the existing shutdown policy, report the
+  failed operation/shutdown explicitly; retain the fence, start no replacement,
+  and never report successful deletion while tasks are still live. Crash recovery
+  reads the committed tombstone/config and cannot resurrect the old generation.
+  A post-commit drain failure does not undo the saved revision or tombstone;
+  subsequent GET must expose that committed state so clients can reconcile
+  instead of blindly resending the mutation.
+
+A write already committed before deletion may remain. No observation transaction
+may commit after the tombstone commit; already committed history may still be
+rolled up/pruned by service maintenance. A pre-fence network request may finish
+remotely, but cannot create another reconnect attempt or publish its result.
+Already transmitted WS bytes cannot be recalled; C2/D1 handle obsolete queued or
+in-flight envelopes. Graceful process shutdown stops admission, fences/cancels
+workers and service tasks, drains them and tracked WS sessions, then closes DB.
+
+**Alternatives and rationale.** `AbortHandle` alone cannot undo a committed
+transaction or reliably stop blocking work. A generation check before `await`
+or outside a DB transaction is a check-then-write race. A process-global lock
+around fetch would make B depend on A. Per-device ordering plus durable checks
+provides a restart-safe boundary without a distributed job system.
+
+**Migration sequence.** Introduce the gate/generation with the coordinator before
+adding update/delete APIs. Route every device mutation and worker side effect
+through it; inventory all persistence/publication paths, including override
+snapshots. Add barriers around commit, apply and task drain in deterministic
+tests. Enable deletion only after these tests and the crash/restart scenario pass.
+
+**Rollback.** R2 only to another fenced runtime; R0/R1 for singleton versions.
+Never reset a generation to reuse a cached result or reopen a tombstone to
+recover a failed drain. Restart the compatible service to reconcile durable state.
+
+**Acceptance tests (B2).** Deterministically order config-update/delete against
+connect completion, fetch completion, DB-lock acquisition, commit and broadcast.
+A pre-delete commit may remain; all post-delete observation writes and late
+cache/readiness/broadcast updates fail. Race update versus delete: one serialized
+outcome, never a replacement after tombstone. Force an uncancellable blocking
+job, a crashed process after commit and a failed drain; no success before drain,
+no stale restart, no duplicate Adapter. B continues through all A races.
+
+## C. REST, WebSocket and compatibility decisions
+
+### C1. Use `/api/managed-devices`; require explicit scope elsewhere
+
+**Decision.** Keep managed routers distinct from terminal `devices`. Proposed
+routes below are the completed target contract, not existing endpoints. Reuse
+current authentication, capability checks, exact origin validation, CSRF on
+mutations, safe target resolution and sanitized error envelope.
+
+| Method and target | Scope and behavior |
+| --- | --- |
+| `GET /api/managed-devices` | Managed registry with per-device readiness/configured status; not the history directory. No implicit current device. |
+| `POST /api/managed-devices` | Configure capability; allocate ID before first successful connection, validate complete registration, encrypt supplied credential. Return 201 with ID/revision. Offline/unreachable is not an identity failure. |
+| `GET /api/managed-devices/{device_id}` | Managed metadata/status; known tombstone may return minimal metadata with lifecycle `deleted`, never live config/secrets. Unknown ID is 404. |
+| `DELETE /api/managed-devices/{device_id}` | Configure capability; B2/A2 cleanup, 204 only after drain. Repeated tombstone deletion is 204. Unknown ID is 404. |
+| `GET, PUT /api/managed-devices/{device_id}/config` | Device fields only; PUT requires device `expected_revision`, with transactional 409 on conflict. No environment/other-device fill. Includes display metadata and onboarding changes. |
+| `POST /api/managed-devices/{device_id}/test-connection` | Empty object tests this device's saved connection. Non-empty body is a complete independent draft; never fills missing credential/connection fields from saved config. No config/revision/runtime mutation. |
+| `POST /api/managed-devices/test-connection` | Complete standalone draft for pre-registration testing; never implicitly tests the singleton/selected device. Literal route is not an ID. |
+| `GET /api/devices?device_id=...`, `PUT /api/devices/{mac}?device_id=...` | Existing terminal override namespace remains terminal-only. Explicit device scope is required and validated, with A4 storage/publication. `{mac}` is never a managed router ID. |
+| `GET /api/traffic?router_id=...` | Existing historical ID, response schema v4 and selector/precision semantics retained. Router ID becomes required; aggregate needs no interface selector. Tombstones/history-only sources are allowed read-only. |
+| `GET /api/traffic/routers` | Historical sources, including retained deleted sources; additive lifecycle metadata. `current_router_id` remains in the response as null, not a default selection. |
+| `GET, PUT /api/config` | Service settings/revision only: probes/latency thresholds/retention and remaining existing global preferences. Reject device fields rather than routing them to an arbitrary row. Deployment security policy stays deployment-controlled. |
+| `/api/probes`, `/api/probes/reset`, `/api/oui/lookup`, auth/session APIs | Remain global; preserve their current methods, policy and limits. |
+
+Missing required scope is 400; unknown ID is 404; known deleted/history-only
+config, terminal reads/writes and live admission are 410 (deleted) or 409
+(history-only/not-managed). Stale config/identity conflict is 409. Device-scoped
+reads that need live state never fall back to another row. History interface
+selectors must belong to the supplied router; a display-name selector retains
+existing ambiguity/error rules within that router. Preserve existing query
+semaphore, deadlines, cancellation, time-range and result-size bounds globally.
+
+`/api/health` remains liveness. `/api/ready` becomes service readiness: coordinator
+initialized, DB/service infrastructure available, no global fatal maintenance or
+shutdown state. It is 200 for a ready service with zero devices or offline
+routers. Per-device readiness retains `starting/ready/degraded/stopped`,
+`router_connected`, last successful poll, failures and sanitized errors, with
+freshness evaluated per device using its poll interval. Deleted/history-only
+rows are outside this set. Do not expose a public credential/host inventory via
+the unauthenticated readiness response or label a fleet healthy from one poll.
+
+**Alternatives and rationale.** `/api/devices/{id}` collides semantically and
+structurally with MAC overrides. A mutable server-side selected router couples
+tabs/users and makes writes unsafe. Keeping optional traffic scope or global
+connection writes allows silent cross-device access. Separate service/device
+revisions avoid unrelated probe edits conflicting with device credentials.
+
+**Migration sequence and compatibility.** This is a deliberate breaking API
+cutover with a documented release boundary, not a silent promise of old-client
+compatibility. Add explicit APIs, migrate all bundled consumers, remove
+`/api/config/test-connection` and singleton connection fields, then require
+scope on terminal/history routes together with the new frontend. Do not retain
+redirects/aliases that guess a device, even if only one is registered. External
+clients must add the explicit scope or migrate to managed-device config first.
+Keep history ID values, schema v4 payload and counter meaning stable; required
+scope is a selection-contract change, not a re-keying of traffic. Update health
+consumers/operations for the readiness semantic change before deployment.
+
+**Rollback.** R2 for coordinated compatible builds; R0/R1 for the old public
+contract. Do not deploy an old frontend alone: missing-scope failures are safer
+than redirecting its writes. Rehearse selective legacy export before cutover.
+
+**Acceptance tests (C1).** Route managed CRUD and mixed-case MACs without collision.
+Exercise every route with missing/unknown/deleted/history-only IDs, viewer role,
+missing CSRF, foreign Origin and unsafe network target. Confirm two-device reads,
+writes, tests and 409 revisions never use fallback. History totals/precision/
+coverage and same-interface-key ownership remain unchanged. Empty draft tests
+only the named device; incomplete drafts fail without borrowing a password.
+Readiness covers zero devices, A offline/B ready, stale A, deletion and global
+service failure; liveness remains independent of router reachability.
+
+### C2. Versioned, explicit WS subscription with scoped recovery
+
+**Decision.** Use `/ws/v2` for the new protocol; do not reinterpret `/ws` frames
+in place. One connection has at most one active device subscription and one
+service probe stream. The device stream starts only after
+`subscribe {device_id, subscription_id}`; `subscription_id` is a fresh opaque
+client token per selection, echoed on every device response. `unsubscribe`
+clears it. Reject invalid/unknown/not-managed IDs explicitly, not by subscribing
+to the first router. A valid subscribe replaces the prior subscription and
+returns a full snapshot, or a starting/no-snapshot status if not yet collected.
+
+Every device `snapshot`, `update`, `connection_status`, `device_deleted` and
+scoped error envelope carries `device_id` and `subscription_id`; state messages
+also carry `runtime_generation` and monotonically increasing per-generation
+`sequence`. Within a subscription, accept a new generation only with its
+snapshot/reset status; never apply its delta to the previous snapshot. Send
+service probe/stability snapshots/updates separately with explicit service scope,
+not a fake device ID or copies embedded in every dashboard. Keep device payload
+traffic/interface identity available for the client keys in D1.
+
+Snapshot capture and broadcast cursor must establish an ordered baseline:
+subscribe to the device stream, capture its snapshot/cursor consistently, then
+send only later deltas from that generation. Do not replay an older queued delta
+after a newer snapshot. On lag, take a full snapshot of that subscription's
+specific device; if its generation changed or device was deleted, reset/evict
+instead. Never use a process-global last snapshot. Fence queued outgoing frames
+at delivery; after deletion, send `device_deleted` for the old token and remove
+that subscription. An already in-flight frame is ignored by client token/order
+checks, and the deletion event clears state before any resubscription.
+
+Preserve global/session/source connection caps, auth revalidation, Origin checks,
+frame/message size limits, send deadlines, ping/pong, tracked shutdown and bounded
+broadcast buffers. Subscription replacement is bounded; no wildcard or arbitrary
+many-device fan-out and no unbounded client-message queue. Reconnect resubscribes
+explicitly and receives a fresh snapshot; WS transport connection is not device
+readiness. Service stream recovery uses its own scoped snapshot/cursor.
+
+**Alternatives and rationale.** Adding `device_id` to legacy frames is insufficient
+when old clients ignore it and apply every frame. One socket per device multiplies
+session limits and lifecycle complexity. Unbounded subscription sets are not
+needed for a selected-device dashboard. Generation/sequence/token serve distinct
+purposes: runtime replacement, delta ordering, and A -> B -> A selection races.
+
+**Migration sequence and compatibility.** Implement `/ws/v2` and migrate bundled
+frontend consumers on the task branch before enabling multi-device operation.
+The release removes `/ws`; no unscoped compatibility stream or default-device
+shim ships. An old tab fails/reloads rather than seeing combined data. Backend
+and frontend roll out together; document the protocol break and cache/reload
+behavior. Do not expose both old and new singleton writers during rollout.
+
+**Rollback.** R2 or R0/R1; close upgraded sessions during coordinated rollback
+and require fresh authentication/subscription. Never translate multi-device
+frames into untagged `/ws` messages for an arbitrary router.
+
+**Acceptance tests (C2).** Subscribe A then B then A with delayed A frames from the
+first token; none can overwrite the new subscription. Race initial snapshot,
+delta enqueue, lag recovery, generation replacement and deletion. Recovery is
+only for the subscribed ID; deleted/unknown IDs produce no live snapshot. Revoke
+auth, exceed existing connection/frame bounds and stall sends; limits and drain
+still work. With no device selected, service probes may update but no device is
+implicitly subscribed. Test protocol mismatch/reload during paired deployment.
+
+## D. Frontend state and concurrency decisions
+
+### D1. Partition Pinia state and all historical/live merge keys
+
+**Decision.** Keep Pinia. Use one registry/selection store and device-keyed state
+in the dashboard domain, not dynamically registered stores per device and not a
+single mutable dashboard reset on switch. Device actions require explicit IDs;
+computed active-view selectors are read-only conveniences, never write targets.
+
+| State/cache | Required key or owner |
+| --- | --- |
+| Snapshot, connection/readiness/freshness, terminal lists | `[device_id, resource]` |
+| Interface metadata, live WAN buffers and selected WAN | `[device_id, interface_key]`; selection stores canonical key, not display name |
+| History response/in-flight controller/error/loaded key | `[device_id, selector, start_ms, end_ms, max_points]` |
+| Terminal selection, override acknowledgement and reconciliation version | `[device_id, lowercase_mac]`, with reconciliation epoch per device |
+| Config revision/queue/epoch and draft/test state | `[device_id]` |
+| Auth/session, theme/localStorage, OUI, WS transport and service probes | Global, outside device dashboard records |
+
+History selector is tagged `['aggregate']` or `['interface', interface_key]`.
+Resolve a WAN name only within the target device; never conflate an aggregate
+marker with an interface name. Preserve stable history metadata `router.id` and
+`interface.id` (the device's interface key) rather than inventing global interface
+IDs. Dashboard `TrafficChart` and `TrafficView`, including CSV export, both use
+explicit router ID. Request and `loadedHistoryKey` include the complete key,
+including actual time bounds and point budget, not only a range label or name.
+
+Merge API and WS points only after matching device identity and selector/domain;
+then preserve existing timestamp ordering and live-point precedence. Never
+reuse A's backfill for B even when names/interface keys/timestamps coincide.
+No selected ID yields selection/empty state, not first-source data. History-only
+and deleted sources have an explicit read-only history view separate from active
+selection; visiting it cannot start a worker/subscription.
+
+Switching devices aborts old view requests and increments a view epoch. Capture
+`device_id`, epoch, selector and request key before every await; only a matching
+completion may change the current view, its loading/error state or navigation.
+If background caching is retained, a valid late response can update only its
+captured device record. It cannot create an evicted/deleted/logged-out record.
+WS dispatch checks ID, current subscription token, generation and sequence;
+updates never resolve their target from the current dropdown value.
+
+Scope the existing override acknowledgement bridge, rather than converting it
+to a stale authoritative Map. An authoritative A terminal snapshot reconciles
+only A; B's snapshot must not clear A's pending acknowledgement. On deletion,
+evict live record, controllers, pending overrides and subscription; if selected,
+clear selection and leave the live view without choosing B. Logout/session
+expiry clears all device records, drafts, queues and transport state. Abort view
+requests on switch; evict no-longer-used live buffers on unsubscribe, keeping
+per-device UI preferences only for known non-deleted IDs, so state is bounded by
+the known registry rather than all IDs ever visited.
+
+**Alternatives and rationale.** Resetting one singleton dashboard still races
+with late HTTP/WS callbacks. A store factory per device complicates disposal and
+shares module-level state unless every helper also changes. A keyed Pinia domain
+matches existing patterns and permits explicit, auditable action targets.
+No query library is necessary to implement these keys.
+
+**Migration sequence.** Add scoped types/store actions and service-state store;
+then migrate WS dispatch, history components, terminal composables and all
+consuming views/layout. Add explicit URL device context such as
+`/managed-devices/:deviceId/...`; keep existing terminal UI terminology distinct.
+Replace global wizard/config guard with service authentication plus selected
+device onboarding checks. App startup loads the registry, not global overrides
+for an implicit router. Remove singleton fields/actions after all consumers move.
+
+**Rollback.** R2. Clear client device caches and reconnect after a paired rollback;
+never hydrate a singleton UI from whichever device record was most recent.
+No credentials or sensitive drafts are persisted in browser storage.
+
+**Acceptance tests (D1).** A/B share MAC, `ether1`, interface key and timestamps;
+assert different rates, backfill, overrides and selections. Exercise A -> B and
+A -> B -> A with HTTP success/error/finally callbacks and WS frames resolved in
+reverse order. Verify only matching keys/tokens affect the view. Delete selected
+A, logout during load, reconnect, recover lag, visit unknown/deleted/history-only
+URLs and use back/forward: no default-device selection or live resurrection.
+Inspect desktop/mobile running UI with long labels, offline/loading/empty/error
+states and historical read-only mode; preserve accessible controls/focus.
+
+### D2. Per-device config queues and revisions; immutable mutation targets
+
+**Decision.** Replace API module singleton `latestConfigRevision`,
+`configMutationQueue`, `configMutationEpoch` with device-keyed entries. Service
+config has a separate revision/queue. Each queued mutation captures its device
+ID, patch and epoch when enqueued; it never reads the selected device later.
+Serialize writes within A; A and B proceed independently. Capture request epochs
+for config reads too: an old GET must not lower a revision after a newer PUT.
+
+Keep backend optimistic concurrency authoritative. A worker-config update uses
+that device's `expected_revision`. On 409, advance only its mutation epoch,
+reject unsent work captured under the old epoch, and refetch that device without
+implicitly replaying a password change. Epoch checks must run again after any
+await inside a queued operation, including revision fetch, before sending it.
+A same-epoch read may advance, never regress, the known revision; responses from
+an obsolete epoch/session cannot modify it at all.
+
+On a view switch, invalidate unsent form mutations and draft/test completions
+for the old editing context; abort its requests where possible. Already-sent
+writes may still commit only to their captured A target, never to B. Report the
+outcome against A, do not show success/change fields on B. Deletion or logout
+invalidates queued work and cannot recreate an entry in a late catch/finally.
+Server mutation success means config is committed and the obsolete worker is
+drained/replaced or stopped under B2, not that the router has passed a poll.
+Readiness/connection success is displayed separately.
+
+Complete draft tests remain self-contained; never combine A's draft host with
+B's saved username/password or current revision. Abort alone is not a rollback
+of a sent mutation; refetch captured A state when its outcome is uncertain.
+
+**Alternatives and rationale.** A global queue blocks B behind A and reuses the
+wrong revision. Removing serialization yields avoidable stale writes; silently
+retrying 409 replays user intent against unknown state. Dropdown-derived targets
+at send/response time make fast switching unsafe even with an AbortController.
+
+**Migration sequence.** Add ID-required API functions and the keyed queue owner;
+migrate Settings/Wizard, navigation guards, connection tests and override callers.
+Preserve current keep/replace/clear UI semantics. Remove module singleton helpers
+and test reset state; do not keep an unscoped overload. Wire session/device/view
+invalidation into the same lifecycle as D1.
+
+**Rollback.** R2 with client state reset. Do not replay pending mutations across
+protocol/schema rollback; reload and obtain a new scoped revision before editing.
+
+**Acceptance tests (D2).** Block A's queue and complete B's write independently;
+conflict A while its second patch awaits revision fetch and assert no stale send.
+Resolve an old GET after a newer PUT, and resolve a 409 refetch after deletion or
+logout: revision never regresses and evicted state stays absent. Switch devices
+before dispatch, during send and before completion; only captured A can be
+written, with no B form/error/success contamination. Interleave global probe
+settings with device credential edits and verify independent revisions. Incomplete
+draft tests never borrow fields; aborting a request does not claim server undo.
+
+## Dependency-ordered implementation issue list
+
+All issues below are **future work**, not completion claims. Dependencies refer
+to these issue identifiers; this is a topological order, not a requirement to
+serialize independent branches. Assemble and test the cutover on a task branch;
+do not deploy intermediate schemas/writers/contracts separately. Each issue
+includes the acceptance scenarios referenced above and its R0/R1/R2 limits.
+
+| Issue | Depends on | Deliverable and completion gate |
+| --- | --- | --- |
+| **RV-003 - Preserve identity and migrate managed registry** | RV-002 | A1/A2 schema, lifecycle/active hardware uniqueness, explicit bound resolver, durable singleton import and generation storage. Remove automatic managed-path legacy adoption; preserve every existing traffic identity. A1/A2 migration and identity fixtures pass. |
+| **RV-004 - Migrate encrypted credentials and MAC ownership** | RV-003 | A3/A4 device config/revision/secret transaction, scoped cipher fields, override composite key, complete import integrated into offline migration, key verification/rotation/restore coverage. No plaintext/global password fallback remains. |
+| **RV-005 - Extract independent workers and service tasks** | RV-003, RV-004 | B1 coordinator/runtime ownership, unchanged RouterBackend and exact counter behavior; one host-probe scheduler and one timed maintenance task. One-device parity and two-device failure-isolation smoke pass. |
+| **RV-006 - Fence configuration, deletion and shutdown** | RV-005 | B2 per-device gate and durable generation at every side-effect boundary; cancellation/drain including blocking jobs, tombstone transaction, crash reconciliation. Barrier-based races and no-post-delete-write smoke pass before exposing CRUD. |
+| **RV-007 - Add managed-device and service configuration APIs** | RV-004, RV-006 | C1 registry CRUD, scoped config/test/draft endpoints, global config split and service/device readiness. Preserve auth/origin/CSRF/network policy, password semantics and scoped 409 behavior. |
+| **RV-008 - Require scoped history and terminal operations** | RV-006, RV-007 | C1 traffic scope/archived directory and explicit MAC scope; all helper ownership checks and per-device publication. A/B same-key isolation, history precision/coverage and bounds remain correct. |
+| **RV-009 - Add scoped WS v2 and recovery** | RV-006, RV-007, RV-008 | C2 subscription/token/generation/sequence protocol, service stream, lag/reset/deletion behavior and global limits. Initial/lag/deletion race and auth/drain scenarios pass. |
+| **RV-010 - Partition Pinia and historical/live state** | RV-007, RV-008, RV-009 | D1 keyed dashboard/registry/service state and scoped API/WS dispatch, full history/export keys, acknowledgement bridge, cancellation and eviction. Deferred-response/token tests prove isolation. |
+| **RV-011 - Isolate config queues and editing contexts** | RV-007, RV-010 | D2 revision/queue/epoch per device plus independent global settings; migrate settings/wizard/tests and all mutations. 409/read-regression/fast-switch/logout races pass. |
+| **RV-012 - Complete selected-device navigation and surfaces** | RV-010, RV-011 | Explicit URL context, selector/empty/archive views, scoped onboarding, dashboard/terminals/settings/history/layout callers. Desktop/mobile runtime proof includes identical and long labels, failure/loading/deletion and back/forward. No Workspace/Topology work. |
+| **RV-013 - Rehearse rollback and update operations** | RV-004, RV-008 | Extend compatibility export to require an explicit router when projection could be ambiguous; document its lossy scope, override filtering and credential recreation. Full new-schema backup remains canonical. Rehearse R0/R1 and key rotation/restore with offline commands and matched images; update operations for import/env and readiness/API/WS changes. |
+| **RV-014 - Perform integrated cutover and remove singleton paths** | RV-012, RV-013 | All A1-D2 scenarios pass end-to-end; update external-client/release migration notes, remove old `/ws`, singleton config test/fields, implicit history scope and obsolete frontend/backend helpers. Run relevant complete backend/frontend matrices once integrated, exercise real two-device poll/API/WS/UI plus deletion/restart and rollback deployment. Preserve global security/resource invariants; publish no release with old singleton writers or partial compatibility. |
+
+## Verification of this ADR
+
+This delivery is documentation-only. Source paths/symbols and current behavior
+were inspected at the stated baseline; alternatives, schema/routes/protocols,
+issue gates and acceptance tests are design requirements, **not executed tests**.
+No application, migration, deployment, UI or multi-device scenario was exercised
+for this ADR. Documentation validation checks local links, section/issue coverage
+and dependency order, and runs `git diff --check`; production test suites are
+intentionally not required for this non-executable change.
