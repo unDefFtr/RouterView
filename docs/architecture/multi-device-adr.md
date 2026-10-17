@@ -1434,11 +1434,130 @@ absence of a Docker engine in the build environment.
 
 ### Remaining work after RV-010
 
-- **RV-011:** per-device config queues, revisions, drafts and epochs.
+- **RV-011:** completed; see `## RV-011 implementation status` below.
 - **RV-012:** browser URL/history device context and the device selector and
   navigation surfaces; selection remains in-memory and is lost on reload.
 - **RV-014:** remove `/ws`, and delete the remaining singleton compatibility
   paths and helpers.
+
+## RV-011 implementation status
+
+RV-011 implements ADR D2 for the existing Settings and Wizard editors. A
+configuration mutation stays bound to the device and editing session that
+created it, so a later selection change can never retarget a pending request,
+its `expected_revision`, or the form it updates. It is frontend-only: the backend
+CAS contract (`PUT /api/managed-devices/{device_id}/config` with
+`expected_revision`, HTTP 409 on a stale or moved revision) is authoritative and
+unchanged.
+
+**Ownership model.** `frontend/src/api/index.ts` keeps the service revision,
+mutation epoch and queue as service-scoped variables, and each device ID owns one
+`{ revision, mutationEpoch, queue }` entry in a single map. Reads and writes go
+through `requireManagedDeviceConfigState`, which creates an entry on demand and
+rejects any tombstoned ID with a local `409 device_config_invalidated` error
+without an HTTP request. `isCurrentManagedDeviceConfigState` requires the same
+global `configSessionEpoch`, the same map-entry identity and no tombstone, and
+never creates or restores an entry. Revisions advance only upward
+(`advanceRevision`), so a read that resolves after a newer write cannot lower a
+known revision; the service revision follows the same advance-only rule.
+
+**Queue scheduling.** `updateManagedDeviceConfig` captures the device state, the
+session epoch and that device's `mutationEpoch` before enqueueing, then
+re-validates them before its first request and after any internal revision fetch.
+Each device serializes its own queue, and a blocked device never delays another:
+per-device chains are independent. A 409 bumps only that device's epoch, refetches
+only that device and rethrows without replaying the patch, so work queued before
+the conflict is rejected with `409 stale_config_mutation`. A settled chain is
+written back only while the map still maps that ID to the same state object, so a
+deleted or reset device cannot receive a resurrected queue. In-flight requests may
+finish against their captured device, but they cannot advance a revision after
+deletion or logout.
+
+**Lifecycle exports.** `invalidateQueuedManagedDeviceConfig(deviceId)` bumps one
+epoch and keeps the revision, which ends an edit session while allowing
+already-sent work to complete. `invalidateManagedDeviceConfig(deviceId)` bumps
+the epoch, deletes the entry and tombstones the ID. `retainManagedDeviceConfig`
+bounds state by the managed registry and clears tombstones for allowed IDs, and
+`resetConfigState` is the logout/session-expiry boundary that bumps the global
+session epoch, resets the service revision, epoch and queue, and clears every
+device entry and tombstone. `__resetApiStateForTests` delegates to
+`resetConfigState`.
+
+**Editor lifecycle.** `frontend/src/utils/configEditSession.ts` provides a
+`{ deviceId, generation }` tracker whose `begin`/`end` increment a counter, so
+A -> B -> A yields a new A generation and a late response from the first A
+session never matches. `SettingsView` captures one session per device, aborts the
+previous device load, and applies a response only when its session still matches
+and its controller is not aborted; `applyDeviceConfig` always clears the password
+draft and test/save feedback, so no draft crosses devices. Device field saves
+capture the session and use `session.deviceId`; feedback timers are session-scoped;
+service field saves use a separate `serviceEditGeneration`, and a service conflict
+reloads only service configuration. Leaving a session (switch, unmount, deletion,
+conflict reload) aborts loads and tests, clears device drafts and timers, and
+invalidates unsent queued device work. `activeDeviceId` derives from the registry
+selection, never promotes another device when the selection is missing or unknown,
+and the multi-device notice now appears only while no device is selected, so a
+programmatically selected device can be edited without adding a selector.
+`WizardView` captures the target device ID and a load generation before its first
+await, checks the generation after every await, and never re-reads
+`deviceConfig.value` after awaiting. Unmount stops saves and navigation, clears the
+password and invalidates unsent queued device work.
+
+**Deletion and logout wiring.** `frontend/src/App.vue` calls `resetConfigState()`
+before the started guard in `stopApplication`, so logout and session expiry clear
+configuration state even when startup never completed, and its managed-registry
+watcher calls `retainManagedDeviceConfig`. `frontend/src/stores/websocket.ts`
+calls `invalidateManagedDeviceConfig` on `device_deleted` and on the fatal device
+admission errors (`device_deleted`, `unknown_device`, `not_managed`).
+`stores/deviceRegistry.ts` is unchanged: it owns selection, not configuration.
+
+**Backend contract.** No backend file changed. The device revision remains the
+`number` from `ManagedDeviceConfigView.revision` /
+`ManagedDeviceSummary.config_revision`; there is no second revision store and no
+frontend-only revision format.
+
+### RV-011 acceptance
+
+| Scenario | Coverage |
+| --- | --- |
+| A mutation sends the revision of its captured target device, never another device's | `api/index.test.ts`: `sends each queued mutation to its explicit device endpoint` |
+| Two mutations for one device serialize and the second uses the first's revision | `api/index.test.ts`: `serializes queued device mutations and advances only their own revision` |
+| A blocked device mutation never blocks another device | `api/index.test.ts`: `runs a blocked device mutation without blocking another device` |
+| A 409 rejects work queued before the conflict without replaying it | `api/index.test.ts`: `rejects device mutations queued before a device conflict` |
+| A read that resolves late never lowers a known revision | `api/index.test.ts`: `never regresses a device revision when an older read finishes after a newer write` |
+| A new editing session for the same device is distinguishable | `utils/configEditSession.test.ts`: `distinguishes a new editing session for the same device` |
+| A late response from the first A session is not applied after A -> B -> A | `views/SettingsView.test.ts`: `never applies a late response from the first A editing session after A to B to A` |
+| Leaving a session keeps in-flight work on its device and rejects unsent work | `api/index.test.ts`: `keeps a late in-flight write bound to its captured device after queued-edit invalidation` |
+| Deletion rejects queued and future mutations without a request | `api/index.test.ts`: `invalidates queued and future mutations when a device is deleted` |
+| A late read after deletion cannot recreate device state | `api/index.test.ts`: `does not recreate evicted device state from a late read after deletion` |
+| Logout/session expiry clears every configuration session without regression | `api/index.test.ts`: `resetConfigState clears every configuration session without regressing a later fetch`; `App.test.ts`: `discards a startup load that finished after logout`, `resets every configuration revision when the session expires over the websocket` |
+| Service configuration stays independent of device invalidation and selection | `api/index.test.ts`: `keeps service configuration revisions independent of device invalidation`; `views/SettingsView.test.ts`: `keeps global service settings independent when the selected device changes` |
+| A device switch drops the pending save and the password draft of the previous device | `views/SettingsView.test.ts`: `keeps device A pending save and password out of device B`, `drops a late device load when the registry refresh selects another device` |
+| Connection save is atomic, clears the draft, and field patches carry no password | `views/SettingsView.test.ts`: `clears sensitive drafts on device switch and after a successful connection save` |
+| The wizard binds to its loaded device and stops after editor disposal | `views/WizardView.test.ts`: `captures the loaded device id and stops after editor disposal` |
+| A stale wizard load cannot overwrite a newer reload | `views/WizardView.test.ts`: `ignores a stale load result after a newer reload` |
+| Deletion and registry retention drive configuration invalidation | `stores/websocket.test.ts`: `clears a deleted device without selecting or subscribing another one`; `App.test.ts`: `retains device state and overrides for the managed registry` |
+
+RV-011 verification ran the frontend matrix with the available toolchain
+(`node v24.18.0`, pnpm `10.24.0` via the repository `packageManager` pin; the
+repository pins Node `24.4.0`, so the Node version differs by patch/minor):
+
+- `pnpm --dir frontend install --frozen-lockfile` - pass, lockfile already up to
+  date, no lockfile change.
+- `pnpm --dir frontend typecheck` - pass (`vue-tsc --noEmit` and the node
+  project).
+- `pnpm --dir frontend test --run` - 26 files, 205 tests passed, including the
+  focused API, edit-session, Settings, Wizard, App and WebSocket suites listed
+  above.
+- `pnpm --dir frontend build` - pass, including the bundle-budget check
+  (873.81 kB JavaScript / 294.33 kB gzip, 343.56 kB CSS / 141.19 kB gzip).
+- `git diff --check` - pass.
+
+No backend command was run because no backend file changed. No live RouterOS
+device, browser session, or Compose deployment was exercised: no router, route,
+container or CSS behavior changed, and the only template change (editor
+visibility under a pre-existing registry selection) is covered by the component
+tests, since RV-012 owns the selector.
 
 ## Verification of the original RV-002 ADR
 
