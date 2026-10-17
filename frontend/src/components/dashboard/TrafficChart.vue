@@ -20,6 +20,10 @@ import {
   type TrafficInterfaceMetadata,
 } from '@/api/index';
 import { trafficHistoryErrorMessage } from '@/utils/trafficHistory';
+import {
+  resolveSingleManagedDeviceScope,
+  type SingleManagedDeviceScope,
+} from '@/utils/deviceScope';
 
 const dashboardStore = useDashboardStore();
 const themeStore = useThemeStore();
@@ -46,6 +50,7 @@ const selectedInterfaceId = ref<string | null>(null);
 let historyController: AbortController | null = null;
 let historyGeneration = 0;
 let loadedHistoryKey: string | null = null;
+const activeDeviceId = ref<string | null>(null);
 let ignoreNextWanSelection = false;
 
 const interfaceOptions = computed(() => {
@@ -88,10 +93,10 @@ const uploadRateStr = computed(() => formatBitrate(
     : currentUploadBps.value,
 ));
 
-function historySelector(): TrafficHistorySelector | undefined {
-  if (selectedInterfaceId.value) return { interfaceId: selectedInterfaceId.value };
-  if (selectedWan.value) return { wanName: selectedWan.value };
-  return undefined;
+function historySelector(routerId: string): TrafficHistorySelector {
+  if (selectedInterfaceId.value) return { routerId, interfaceId: selectedInterfaceId.value };
+  if (selectedWan.value) return { routerId, wanName: selectedWan.value };
+  return { routerId };
 }
 
 function applyInterfaceMetadata(response: TrafficHistoryResponse): void {
@@ -112,10 +117,32 @@ async function loadHistory(range: TimeRange) {
   const controller = new AbortController();
   historyController = controller;
   const generation = ++historyGeneration;
-  const selector = historySelector();
-  const historyKey = `${range}\u0000${selector?.interfaceId ?? selector?.wanName ?? ''}`;
   historyLoading.value = true;
   historyError.value = null;
+  let scope: SingleManagedDeviceScope;
+  try {
+    scope = await resolveSingleManagedDeviceScope(controller.signal);
+  } catch (error: unknown) {
+    if (controller.signal.aborted || generation !== historyGeneration) return;
+    historyLoading.value = false;
+    historyError.value = trafficHistoryErrorMessage(error);
+    return;
+  }
+  if (generation !== historyGeneration) return;
+  if (scope.state !== 'ready') {
+    // Backfill is single-device only: no implicit device is ever chosen.
+    activeDeviceId.value = null;
+    historyPoints.value = [];
+    loadedHistoryKey = null;
+    historyLoading.value = false;
+    historyError.value = scope.state === 'empty'
+      ? '暂无受管设备，历史回填已停用'
+      : '检测到多台受管设备，历史回填需要明确设备';
+    return;
+  }
+  activeDeviceId.value = scope.deviceId;
+  const selector = historySelector(scope.deviceId);
+  const historyKey = `${range}\u0000${scope.deviceId}\u0000${selector.interfaceId ?? selector.wanName ?? ''}`;
   if (loadedHistoryKey !== historyKey) historyPoints.value = [];
   try {
     const endMs = Date.now();
@@ -126,7 +153,7 @@ async function loadHistory(range: TimeRange) {
       selector,
       controller.signal,
     );
-    if (generation !== historyGeneration) return;
+    if (generation !== historyGeneration || activeDeviceId.value !== scope.deviceId) return;
     applyInterfaceMetadata(resp);
     historyPoints.value = resp.points.map((p) => ({
       timestamp: new Date(p.timestamp_ms).toISOString(),
@@ -136,7 +163,11 @@ async function loadHistory(range: TimeRange) {
     }));
     loadedHistoryKey = historyKey;
   } catch (error: unknown) {
-    if (controller.signal.aborted || generation !== historyGeneration) return;
+    if (
+      controller.signal.aborted
+      || generation !== historyGeneration
+      || activeDeviceId.value !== scope.deviceId
+    ) return;
     historyError.value = trafficHistoryErrorMessage(error);
   } finally {
     if (generation === historyGeneration) historyLoading.value = false;

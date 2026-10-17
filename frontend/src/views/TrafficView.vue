@@ -22,6 +22,10 @@ import {
   type TrafficRouterSource,
 } from '@/api/index';
 import {
+  resolveSingleManagedDeviceScope,
+  type SingleManagedDeviceScope,
+} from '@/utils/deviceScope';
+import {
   buildTrafficCsv,
   formatByteCount,
   isAbortError,
@@ -46,6 +50,7 @@ const directoryLoading = ref(true);
 const directoryError = ref<string | null>(null);
 const routerSources = ref<TrafficRouterSource[]>([]);
 const selectedRouterId = ref<string | null>(null);
+const deviceScopeState = ref<SingleManagedDeviceScope['state'] | 'loading'>('loading');
 const trafficInterfaces = ref<TrafficInterfaceMetadata[]>([]);
 const selectedInterfaceId = ref<string | null>(null);
 const exporting = ref(false);
@@ -189,32 +194,61 @@ function applyRouterSource(source: TrafficRouterSource): void {
   selectedInterfaceId.value = matchingInterfaces.length === 1 ? matchingInterfaces[0].id : null;
 }
 
+function clearSelectedDevice(): void {
+  selectedRouterId.value = null;
+  trafficInterfaces.value = [];
+  selectedInterfaceId.value = null;
+  resetHistoryData();
+}
+
+/**
+ * The traffic view is a single-device compatibility surface: it only ever
+ * queries the one managed device. Zero and multiple devices are explicit
+ * states with no implicit fallback.
+ */
+function applyDeviceScope(scope: SingleManagedDeviceScope): void {
+  deviceScopeState.value = scope.state;
+  if (scope.state !== 'ready') {
+    clearSelectedDevice();
+    return;
+  }
+  const source = routerSources.value.find(candidate => candidate.router.id === scope.deviceId);
+  if (!source) {
+    clearSelectedDevice();
+    return;
+  }
+  applyRouterSource(source);
+  void loadHistory(selectedRange.value);
+}
+
+const deviceScopeNotice = computed(() => {
+  if (deviceScopeState.value === 'empty') return '暂无受管设备，无法加载流量历史';
+  if (deviceScopeState.value === 'multiple') {
+    return '检测到多台受管设备，请明确选择设备后再查看流量历史';
+  }
+  if (deviceScopeState.value === 'ready' && selectedRouterId.value === null) {
+    return '所选设备尚无流量历史';
+  }
+  return null;
+});
+
 async function loadRouterDirectory(): Promise<void> {
   directoryController?.abort();
   const controller = new AbortController();
   directoryController = controller;
   directoryLoading.value = true;
   directoryError.value = null;
+  deviceScopeState.value = 'loading';
   cancelHistoryRequest();
   cancelExportRequest();
   try {
-    const response = await fetchTrafficRouters(controller.signal);
+    const [response, scope] = await Promise.all([
+      fetchTrafficRouters(controller.signal),
+      resolveSingleManagedDeviceScope(controller.signal),
+    ]);
     if (controller.signal.aborted || directoryController !== controller) return;
     routerSources.value = response.routers;
-    const initialId = response.current_router_id
-      && response.routers.some(source => source.router.id === response.current_router_id)
-      ? response.current_router_id
-      : response.routers[0]?.router.id;
-    const source = response.routers.find(candidate => candidate.router.id === initialId);
-    if (source) {
-      applyRouterSource(source);
-      void loadHistory(selectedRange.value);
-    } else {
-      selectedRouterId.value = null;
-      trafficInterfaces.value = [];
-      selectedInterfaceId.value = null;
-      resetHistoryData();
-    }
+    applyDeviceScope(scope);
   } catch (caught: unknown) {
     if (controller.signal.aborted || isAbortError(caught)) return;
     directoryError.value = '设备列表加载失败，请稍后重试';
@@ -376,7 +410,7 @@ onUnmounted(() => {
               class="wan-select"
               aria-label="选择 WAN 接口"
               :value="selectedInterfaceValue"
-              :disabled="directoryLoading || routerSources.length === 0"
+              :disabled="directoryLoading || routerSources.length === 0 || selectedRouterId === null"
               @change="selectInterface"
             >
               <option value="">全部 (合计)</option>
@@ -432,6 +466,9 @@ onUnmounted(() => {
       <div v-if="directoryError" class="page-error" role="alert">
         <span>{{ directoryError }}</span>
         <button class="retry-btn" type="button" @click="loadRouterDirectory">重试</button>
+      </div>
+      <div v-else-if="deviceScopeNotice" class="page-error" role="status">
+        {{ deviceScopeNotice }}
       </div>
       <div v-else-if="!directoryLoading && routerSources.length === 0" class="page-error">
         暂无可用的 RouterOS 流量设备

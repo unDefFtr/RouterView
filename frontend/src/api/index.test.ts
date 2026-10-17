@@ -6,6 +6,7 @@ import {
   __resetApiStateForTests,
   createPairing,
   fetchAuthStatus,
+  fetchDeviceOverrides,
   fetchManagedDeviceConfig,
   fetchHealth,
   fetchMe,
@@ -13,6 +14,7 @@ import {
   fetchServiceConfig,
   fetchSessions,
   fetchTrafficHistory,
+  fetchTrafficRouters,
   listManagedDevices,
   registerManagedDevice,
   setupAdmin,
@@ -98,10 +100,17 @@ describe('central API client', () => {
     vi.stubGlobal('fetch', fetchMock);
     const controller = new AbortController();
 
-    await fetchTrafficHistory(100, 200, { wanName: 'wan/a + backup' }, controller.signal);
+    await fetchTrafficHistory(
+      100,
+      200,
+      { routerId: 'router-uuid', wanName: 'wan/a + backup' },
+      controller.signal,
+    );
 
     const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('/api/traffic?start=100&end=200&wan_name=wan%2Fa+%2B+backup');
+    expect(url).toBe(
+      '/api/traffic?start=100&end=200&router_id=router-uuid&wan_name=wan%2Fa+%2B+backup',
+    );
     expect(options.credentials).toBe('same-origin');
     expect(options.method).toBe('GET');
     expect(options.signal).toBeInstanceOf(AbortSignal);
@@ -127,7 +136,7 @@ describe('central API client', () => {
       } as Response);
     }));
 
-    const request = fetchTrafficHistory(100, 200, undefined, controller.signal);
+    const request = fetchTrafficHistory(100, 200, { routerId: 'router-uuid' }, controller.signal);
     const rejection = expect(request).rejects.toMatchObject({ name: 'AbortError' });
     await started;
     controller.abort();
@@ -153,7 +162,7 @@ describe('central API client', () => {
       } as Response);
     }));
 
-    const request = fetchTrafficHistory(100, 200);
+    const request = fetchTrafficHistory(100, 200, { routerId: 'router-uuid' });
     const rejection = expect(request).rejects.toMatchObject({ name: 'TimeoutError' });
     await started;
     await vi.advanceTimersByTimeAsync(15_000);
@@ -167,9 +176,10 @@ describe('central API client', () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
     vi.stubGlobal('fetch', fetchMock);
 
-    await updateDeviceOverride('AA:BB', { custom_name: 'AP' });
+    await updateDeviceOverride('device-a', 'AA:BB', { custom_name: 'AP' });
 
-    const options = fetchMock.mock.calls[0][1] as RequestInit;
+    const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/devices/AA%3ABB?device_id=device-a');
     expect(new Headers(options.headers).get('X-CSRF-Token')).toBe('correct-token');
     expect(options.credentials).toBe('same-origin');
   });
@@ -527,6 +537,8 @@ describe('traffic v4 schema', () => {
       identity_source: 'hardware',
       first_seen_at_ms: 10,
       last_seen_at_ms: 20,
+      lifecycle: 'managed',
+      deleted_at_ms: null,
     },
     interface: {
       id: '*2',
@@ -594,9 +606,14 @@ describe('traffic v4 schema', () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(trafficV4Fixture()));
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await fetchTrafficHistory(100, 200, { interfaceId: '*2' });
+    const response = await fetchTrafficHistory(100, 200, {
+      routerId: 'router-uuid',
+      interfaceId: '*2',
+    });
 
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/traffic?start=100&end=200&interface_id=*2');
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/traffic?start=100&end=200&router_id=router-uuid&interface_id=*2',
+    );
     expect(response.schema_version).toBe(4);
     expect(response.router?.id).toBe('router-uuid');
     expect(response.interface?.id).toBe('*2');
@@ -614,11 +631,77 @@ describe('traffic v4 schema', () => {
     }));
   });
 
+  it('parses lifecycle metadata and never invents a default traffic device', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({
+      current_router_id: null,
+      routers: [
+        {
+          router: {
+            id: 'router-a',
+            hardware_identity: null,
+            fallback_target: '192.168.88.1',
+            identity_source: 'fallback',
+            first_seen_at_ms: 1,
+            last_seen_at_ms: 2,
+            lifecycle: 'deleted',
+            deleted_at_ms: 3,
+          },
+          wan_interfaces: [],
+        },
+      ],
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const sources = await fetchTrafficRouters();
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/traffic/routers');
+    expect(sources.current_router_id).toBeNull();
+    expect(sources.routers[0].router.lifecycle).toBe('deleted');
+    expect(sources.routers[0].router.deleted_at_ms).toBe(3);
+  });
+
+  it('rejects an unknown router lifecycle value', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
+      current_router_id: null,
+      routers: [{
+        router: {
+          id: 'router-a',
+          hardware_identity: null,
+          fallback_target: '192.168.88.1',
+          identity_source: 'fallback',
+          first_seen_at_ms: 1,
+          last_seen_at_ms: 2,
+          lifecycle: 'unknown',
+          deleted_at_ms: null,
+        },
+        wan_interfaces: [],
+      }],
+    })));
+
+    await expect(fetchTrafficRouters()).rejects.toBeInstanceOf(ApiSchemaError);
+  });
+
+  it('scopes override reads and writes to one device', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse([]));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchDeviceOverrides('device-a');
+    await updateDeviceOverride('device-a', 'aa:bb:cc:dd:ee:ff', { custom_name: 'AP' });
+
+    const [getUrl] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(getUrl).toBe('/api/devices?device_id=device-a');
+    const [putUrl, putInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(putUrl).toBe('/api/devices/aa%3Abb%3Acc%3Add%3Aee%3Aff?device_id=device-a');
+    expect(putInit.method).toBe('PUT');
+    expect(JSON.parse(String(putInit.body))).toEqual({ custom_name: 'AP' });
+  });
+
   it('rejects a schema-versioned response with missing canonical metadata', async () => {
     const fixture = trafficV4Fixture();
     const invalid = { ...fixture, coverage: undefined };
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(invalid)));
 
-    await expect(fetchTrafficHistory(100, 200)).rejects.toBeInstanceOf(ApiSchemaError);
+    await expect(fetchTrafficHistory(100, 200, { routerId: 'router-uuid' }))
+      .rejects.toBeInstanceOf(ApiSchemaError);
   });
 });

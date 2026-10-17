@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
+import type { ManagedDeviceSummary } from '@/api';
 import type { Device } from '@/types/dashboard';
 import DeviceDetail from '@/components/devices/DeviceDetail.vue';
 import { useDashboardStore } from '@/stores/dashboard';
@@ -12,10 +13,26 @@ import {
 
 const apiMocks = vi.hoisted(() => ({
   fetchDeviceOverrides: vi.fn(),
+  listManagedDevices: vi.fn(),
   updateDeviceOverride: vi.fn(),
 }));
 
 vi.mock('@/api', () => apiMocks);
+
+function managedDevice(deviceId: string): ManagedDeviceSummary {
+  return {
+    device_id: deviceId,
+    display_name: null,
+    lifecycle: 'managed',
+    hardware_identity: null,
+    configured: true,
+    onboarding_complete: true,
+    config_revision: 0,
+    poll_interval_secs: 3,
+    deleted_at_ms: null,
+    readiness: null,
+  };
+}
 
 const device: Device = {
   mac: 'AA:BB:CC:DD:EE:FF',
@@ -40,7 +57,11 @@ describe('useDeviceOverrides', () => {
       session_kind: 'standard', auth_method: 'password', provider_name: null,
       capabilities: ['read', 'configure', 'manage_devices', 'manage_sessions'],
     };
+    apiMocks.listManagedDevices.mockReset();
+    apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
+    apiMocks.fetchDeviceOverrides.mockReset();
     apiMocks.fetchDeviceOverrides.mockResolvedValue([]);
+    apiMocks.updateDeviceOverride.mockReset();
     apiMocks.updateDeviceOverride.mockResolvedValue([]);
     await useDeviceOverrides().loadOverrides();
   });
@@ -56,6 +77,22 @@ describe('useDeviceOverrides', () => {
     expect(overrides.displayName(serverDevice)).toBe('Office PC');
     expect(overrides.displayType(serverDevice)).toBe('laptop');
     expect(overrides.hasOverride(serverDevice)).toBe(true);
+  });
+
+  it('loads and saves overrides for the single managed device', async () => {
+    const overrides = useDeviceOverrides();
+
+    await overrides.loadOverrides();
+    expect(apiMocks.fetchDeviceOverrides).toHaveBeenLastCalledWith('device-a');
+    expect(overrides.scopeState.value).toBe('ready');
+    expect(overrides.scopeDeviceId.value).toBe('device-a');
+
+    await overrides.saveOverride(device.mac, 'Office PC', 'desktop');
+    expect(apiMocks.updateDeviceOverride).toHaveBeenCalledWith('device-a', device.mac, {
+      custom_name: 'Office PC',
+      custom_type: 'desktop',
+    });
+    expect(overrides.overrideMap.value.size).toBe(1);
   });
 
   it('uses a successful save only until the next server device state arrives', async () => {
@@ -119,6 +156,32 @@ describe('useDeviceOverrides', () => {
     expect(overrides.overrideMap.value.size).toBe(0);
   });
 
+  it('keeps a pending write bound to the device it was captured for', async () => {
+    let finishRequest!: () => void;
+    apiMocks.updateDeviceOverride.mockReturnValueOnce(new Promise<void>((resolve) => {
+      finishRequest = resolve;
+    }));
+    const overrides = useDeviceOverrides();
+    const saving = overrides.saveOverride(device.mac, 'Office PC', 'desktop');
+    expect(overrides.scopeDeviceId.value).toBe('device-a');
+
+    // A later scope resolution points at another device while the PUT is open.
+    apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-b')]);
+    await overrides.loadOverrides();
+    expect(overrides.scopeDeviceId.value).toBe('device-b');
+
+    finishRequest();
+    await saving;
+
+    expect(apiMocks.updateDeviceOverride).toHaveBeenCalledTimes(1);
+    expect(apiMocks.updateDeviceOverride).toHaveBeenCalledWith('device-a', device.mac, {
+      custom_name: 'Office PC',
+      custom_type: 'desktop',
+    });
+    // The authoritative reload already reconciled this write away.
+    expect(overrides.overrideMap.value.size).toBe(0);
+  });
+
   it('clears pending state when a complete REST override list arrives', async () => {
     const overrides = useDeviceOverrides();
     await overrides.saveOverride(device.mac, 'Office PC', 'desktop');
@@ -127,6 +190,41 @@ describe('useDeviceOverrides', () => {
     await overrides.loadOverrides();
 
     expect(overrides.overrideMap.value.size).toBe(0);
+  });
+
+  it('refuses writes without exactly one managed device', async () => {
+    apiMocks.fetchDeviceOverrides.mockClear();
+    apiMocks.updateDeviceOverride.mockClear();
+    apiMocks.listManagedDevices.mockResolvedValue([]);
+    const overrides = useDeviceOverrides();
+    await overrides.loadOverrides();
+    expect(overrides.scopeState.value).toBe('empty');
+    expect(overrides.scopeDeviceId.value).toBeNull();
+    await expect(overrides.saveOverride(device.mac, 'Office PC', 'desktop'))
+      .rejects.toThrow('设备上下文不可用');
+
+    apiMocks.listManagedDevices.mockResolvedValue([
+      managedDevice('device-a'),
+      managedDevice('device-b'),
+    ]);
+    await overrides.loadOverrides();
+    expect(overrides.scopeState.value).toBe('multiple');
+    expect(overrides.scopeDeviceId.value).toBeNull();
+
+    expect(apiMocks.fetchDeviceOverrides).not.toHaveBeenCalled();
+    expect(apiMocks.updateDeviceOverride).not.toHaveBeenCalled();
+  });
+
+  it('exposes the failure state when the device scope cannot be resolved', async () => {
+    apiMocks.listManagedDevices.mockRejectedValue(new Error('scope failed'));
+    const overrides = useDeviceOverrides();
+    await overrides.loadOverrides();
+
+    expect(overrides.scopeState.value).toBe('error');
+    expect(overrides.scopeDeviceId.value).toBeNull();
+    await expect(overrides.saveOverride(device.mac, 'Office PC', 'desktop'))
+      .rejects.toThrow('设备上下文不可用');
+    expect(apiMocks.updateDeviceOverride).not.toHaveBeenCalled();
   });
 
   it('updates the detail panel immediately after a successful edit', async () => {
@@ -141,11 +239,25 @@ describe('useDeviceOverrides', () => {
     await wrapper.get('.save-btn').trigger('click');
     await flushPromises();
 
-    expect(apiMocks.updateDeviceOverride).toHaveBeenCalledWith(device.mac, {
+    expect(apiMocks.updateDeviceOverride).toHaveBeenCalledWith('device-a', device.mac, {
       custom_name: 'Camera Hall',
       custom_type: 'camera',
     });
     expect(wrapper.get('.detail-hostname').text()).toBe('Camera Hall');
     expect(wrapper.get('.detail-type').text()).toBe('摄像头');
+  });
+
+  it('disables terminal edits when no single device scope is available', async () => {
+    apiMocks.listManagedDevices.mockResolvedValue([]);
+    await useDeviceOverrides().loadOverrides();
+    const wrapper = mount(DeviceDetail, {
+      props: { device, isOverlay: false },
+      global: { stubs: { FeatherIcon: true } },
+    });
+
+    const button = wrapper.get('.edit-btn');
+    expect(button.attributes('disabled')).toBeDefined();
+    expect(button.attributes('title')).toBe('暂无受管设备，无法保存自定义名称');
+    expect(wrapper.get('[role="status"]').text()).toBe('暂无受管设备，无法保存自定义名称');
   });
 });

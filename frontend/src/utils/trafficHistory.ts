@@ -232,6 +232,9 @@ export function trafficHistoryErrorMessage(error: unknown): string {
     if (error.detail.code === 'traffic_history_not_found') {
       return '所选范围或接口尚无流量历史数据';
     }
+    if (error.detail.code === 'traffic_interface_ambiguous') {
+      return '接口名称匹配多个接口，请刷新后重试';
+    }
     if (error.status === 429 || error.detail.code === 'rate_limited') {
       return '历史数据查询繁忙，请稍后重试';
     }

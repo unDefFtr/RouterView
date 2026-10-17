@@ -223,6 +223,11 @@ describe('traffic history helpers', () => {
     expect(trafficHistoryErrorMessage(new ApiError(404, detail))).toBe(
       '所选范围或接口尚无流量历史数据',
     );
+    expect(trafficHistoryErrorMessage(new ApiError(409, {
+      ...detail,
+      code: 'traffic_interface_ambiguous',
+      message: 'ambiguous',
+    }))).toBe('接口名称匹配多个接口，请刷新后重试');
     expect(trafficHistoryErrorMessage(new Error('Failed to fetch'))).toBe(
       '历史数据加载失败，请稍后重试',
     );

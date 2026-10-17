@@ -10,17 +10,24 @@ import {
   fetchDeviceOverrides,
   updateDeviceOverride as apiUpdateOverride,
 } from '@/api';
+import { resolveSingleManagedDeviceScope, type SingleManagedDeviceScope } from '@/utils/deviceScope';
 
 interface OverrideEntry {
   custom_name: string | null;
   custom_type: string | null;
 }
 
+export type DeviceOverrideScopeState = 'loading' | 'ready' | 'empty' | 'multiple' | 'error';
+
 // This map is deliberately only an acknowledgement bridge. The WebSocket
 // device list remains authoritative, so a later update from another session
 // cannot be hidden by stale client state.
 const overrideMap = ref<Map<string, OverrideEntry>>(new Map());
 const loaded = ref(false);
+// The terminal override namespace is device-scoped: these refs are the only
+// authority for which device an override write belongs to.
+const scopeState = ref<DeviceOverrideScopeState>('loading');
+const scopeDeviceId = ref<string | null>(null);
 let reconciliationVersion = 0;
 
 function clearPendingOverrides() {
@@ -43,10 +50,34 @@ export function useDeviceOverrides() {
     };
   }
 
-  /** Load all overrides from the backend. Call once on app mount. */
+  /**
+   * Load all overrides for the single managed device. Zero, multiple, or
+   * unresolvable device scope never falls back to another device.
+   */
   async function loadOverrides() {
+    scopeState.value = 'loading';
+    let scope: SingleManagedDeviceScope;
     try {
-      await fetchDeviceOverrides();
+      scope = await resolveSingleManagedDeviceScope();
+    } catch (e) {
+      console.error('[DeviceOverrides] Failed to resolve device scope:', e);
+      scopeState.value = 'error';
+      scopeDeviceId.value = null;
+      clearPendingOverrides();
+      loaded.value = true;
+      return;
+    }
+    if (scope.state !== 'ready') {
+      scopeState.value = scope.state;
+      scopeDeviceId.value = null;
+      clearPendingOverrides();
+      loaded.value = true;
+      return;
+    }
+    scopeState.value = 'ready';
+    scopeDeviceId.value = scope.deviceId;
+    try {
+      await fetchDeviceOverrides(scope.deviceId);
       clearPendingOverrides();
       loaded.value = true;
     } catch (e) {
@@ -60,8 +91,15 @@ export function useDeviceOverrides() {
     custom_name: string | null,
     custom_type: string | null,
   ) {
+    // Capture the scope before any await: a concurrent scope reload must not
+    // redirect this write to a different device.
+    const capturedState = scopeState.value;
+    const capturedDeviceId = scopeDeviceId.value;
+    if (capturedState !== 'ready' || !capturedDeviceId) {
+      throw new Error('设备上下文不可用，无法保存自定义名称');
+    }
     const versionBeforeRequest = reconciliationVersion;
-    await apiUpdateOverride(mac, { custom_name, custom_type });
+    await apiUpdateOverride(capturedDeviceId, mac, { custom_name, custom_type });
 
     // The broadcast can beat the HTTP response. Do not recreate a pending
     // entry after an authoritative device list has already arrived.
@@ -92,6 +130,8 @@ export function useDeviceOverrides() {
   return {
     overrideMap,
     loaded,
+    scopeState,
+    scopeDeviceId,
     loadOverrides,
     saveOverride,
     getOverride,

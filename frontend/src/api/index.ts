@@ -434,6 +434,8 @@ export interface TrafficRouterMetadata {
   identity_source: string;
   first_seen_at_ms: number;
   last_seen_at_ms: number;
+  lifecycle: 'managed' | 'deleted' | 'history_only';
+  deleted_at_ms: number | null;
 }
 
 export interface TrafficInterfaceMetadata {
@@ -514,8 +516,8 @@ export interface TrafficHistoryResponse {
 }
 
 export type TrafficHistorySelector =
-  | { routerId?: string; interfaceId: string; wanName?: never }
-  | { routerId?: string; wanName: string; interfaceId?: never }
+  | { routerId: string; interfaceId: string; wanName?: never }
+  | { routerId: string; wanName: string; interfaceId?: never }
   | { routerId: string; interfaceId?: never; wanName?: never };
 
 function asDecimalString(value: unknown, path: string): string {
@@ -525,6 +527,10 @@ function asDecimalString(value: unknown, path: string): string {
 
 function parseTrafficRouter(value: unknown, path: string): TrafficRouterMetadata {
   const record = asRecord(value, path);
+  const lifecycle = asString(record.lifecycle, `${path}.lifecycle`);
+  if (!['managed', 'deleted', 'history_only'].includes(lifecycle)) {
+    return schemaError(`${path}.lifecycle`, 'known lifecycle');
+  }
   return {
     id: asString(record.id, `${path}.id`),
     hardware_identity: asNullableString(record.hardware_identity, `${path}.hardware_identity`),
@@ -532,6 +538,10 @@ function parseTrafficRouter(value: unknown, path: string): TrafficRouterMetadata
     identity_source: asString(record.identity_source, `${path}.identity_source`),
     first_seen_at_ms: asInteger(record.first_seen_at_ms, `${path}.first_seen_at_ms`),
     last_seen_at_ms: asInteger(record.last_seen_at_ms, `${path}.last_seen_at_ms`),
+    lifecycle: lifecycle as TrafficRouterMetadata['lifecycle'],
+    deleted_at_ms: record.deleted_at_ms === null
+      ? null
+      : asInteger(record.deleted_at_ms, `${path}.deleted_at_ms`),
   };
 }
 
@@ -729,14 +739,17 @@ function parseTrafficHistory(value: unknown): TrafficHistoryResponse {
 export async function fetchTrafficHistory(
   start: number,
   end: number,
-  selector?: TrafficHistorySelector,
+  selector: TrafficHistorySelector,
   signal?: AbortSignal,
   maxPoints?: number,
 ): Promise<TrafficHistoryResponse> {
-  const query = new URLSearchParams({ start: String(start), end: String(end) });
-  if (selector?.routerId) query.set('router_id', selector.routerId);
-  if (selector?.interfaceId) query.set('interface_id', selector.interfaceId);
-  if (selector?.wanName) query.set('wan_name', selector.wanName);
+  const query = new URLSearchParams({
+    start: String(start),
+    end: String(end),
+    router_id: selector.routerId,
+  });
+  if (selector.interfaceId) query.set('interface_id', selector.interfaceId);
+  if (selector.wanName) query.set('wan_name', selector.wanName);
   if (maxPoints !== undefined) query.set('max_points', String(maxPoints));
   return apiRequest(`/traffic?${query.toString()}`, parseTrafficHistory, { signal });
 }
@@ -769,18 +782,25 @@ function parseDeviceOverrides(value: unknown): DeviceOverride[] {
   return arrayOf(value, 'response', parseDeviceOverride);
 }
 
-export async function fetchDeviceOverrides(): Promise<DeviceOverride[]> {
-  return apiRequest('/devices', parseDeviceOverrides);
+export async function fetchDeviceOverrides(deviceId: string): Promise<DeviceOverride[]> {
+  const query = new URLSearchParams({ device_id: deviceId });
+  return apiRequest(`/devices?${query.toString()}`, parseDeviceOverrides);
 }
 
 export async function updateDeviceOverride(
+  deviceId: string,
   mac: string,
   data: UpdateOverrideRequest,
 ): Promise<DeviceOverride[]> {
-  return apiRequest(`/devices/${encodeURIComponent(mac)}`, parseDeviceOverrides, {
-    method: 'PUT',
-    body: data,
-  });
+  const query = new URLSearchParams({ device_id: deviceId });
+  return apiRequest(
+    `/devices/${encodeURIComponent(mac)}?${query.toString()}`,
+    parseDeviceOverrides,
+    {
+      method: 'PUT',
+      body: data,
+    },
+  );
 }
 
 export interface OuiEntry {

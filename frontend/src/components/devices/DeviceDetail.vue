@@ -22,6 +22,7 @@ const {
   getOverride,
   hasOverride,
   saveOverride,
+  scopeState,
 } = useDeviceOverrides();
 const auth = useAuthStore();
 
@@ -51,7 +52,19 @@ const isSaving = ref(false);
 const saveError = ref<string | null>(null);
 const editingMac = ref<string | null>(null);
 
+const SCOPE_NOTICES = {
+  empty: '暂无受管设备，无法保存自定义名称',
+  multiple: '检测到多台受管设备，无法保存自定义名称',
+  error: '设备上下文加载失败',
+  loading: '正在加载设备上下文',
+} as const;
+
+const scopeNotice = computed<string | null>(() =>
+  scopeState.value === 'ready' ? null : SCOPE_NOTICES[scopeState.value],
+);
+
 function startEditing() {
+  if (scopeState.value !== 'ready') return;
   if (!props.device) return;
   const override = getOverride(props.device);
   editName.value = override.custom_name || '';
@@ -203,13 +216,16 @@ function signalWidth(dbm: number | null | undefined): string {
         v-if="!isEditing && auth.can('manage_devices')"
         class="edit-btn"
         type="button"
-        title="编辑备注和类型"
-        aria-label="编辑备注和类型"
+        :title="scopeNotice ?? '编辑备注和类型'"
+        :aria-label="scopeNotice ?? '编辑备注和类型'"
+        :disabled="scopeState !== 'ready'"
         @click="startEditing"
       >
         <FeatherIcon name="edit-2" :size="14" />
       </button>
     </div>
+
+    <div v-if="scopeNotice" class="scope-notice" role="status">{{ scopeNotice }}</div>
 
     <!-- Edit form -->
     <div v-if="isEditing" class="edit-form">
@@ -579,6 +595,25 @@ function signalWidth(dbm: number | null | undefined): string {
 .edit-btn:hover {
   background: var(--color-bg-hover);
   color: var(--color-accent);
+}
+
+.edit-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.edit-btn:disabled:hover {
+  background: transparent;
+  color: var(--color-text-muted);
+}
+
+.scope-notice {
+  padding: 6px 10px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--border-radius-sm);
+  background: var(--color-bg-input);
+  color: var(--color-text-muted);
+  font-size: 0.72rem;
 }
 
 .detail-hostname-row {
