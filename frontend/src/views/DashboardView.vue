@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useWebSocketStore } from '@/stores/websocket';
 import { computed } from 'vue';
 import SystemStatusCard from '@/components/dashboard/SystemStatusCard.vue';
@@ -11,9 +12,20 @@ import ConnectedDevicesCard from '@/components/dashboard/ConnectedDevicesCard.vu
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 
 const dashboardStore = useDashboardStore();
+const registry = useDeviceRegistryStore();
 const wsStore = useWebSocketStore();
 
+const scopeNotice = computed(() => {
+  switch (registry.selectionState) {
+    case 'empty': return '暂无受管设备';
+    case 'selection_required': return '检测到多台受管设备，请选择设备后查看实时数据';
+    case 'error': return '受管设备列表加载失败';
+    default: return null;
+  }
+});
+
 const connectionLabel = computed(() => {
+  if (scopeNotice.value) return null;
   if (!dashboardStore.wsConnected) return 'WebSocket 未连接';
   if (!dashboardStore.routerosConnected) return 'RouterOS 未连接';
   if (!dashboardStore.isLive) return '实时数据已过期';
@@ -24,13 +36,17 @@ const connectionLabel = computed(() => {
 <template>
   <div class="dashboard-grid">
 
-    <!-- Connection Banner -->
+    <!-- Connection / selection Banner -->
     <div v-if="connectionLabel" class="connection-banner">
       <FeatherIcon name="alert-triangle" :size="16" />
       <span>{{ connectionLabel }}</span>
       <span class="banner-status">
         WS: {{ wsStore.connectionState }}
       </span>
+    </div>
+    <div v-else-if="scopeNotice" class="connection-banner" role="status">
+      <FeatherIcon name="alert-triangle" :size="16" />
+      <span>{{ scopeNotice }}</span>
     </div>
 
     <!-- Left Column: 30% -->

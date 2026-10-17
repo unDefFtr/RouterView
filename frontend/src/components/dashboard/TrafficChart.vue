@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, watch, ref, nextTick, onMounted, onUnmounted } from 'vue';
 import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useThemeStore } from '@/stores/theme';
 import { storeToRefs } from 'pinia';
 import { useECharts } from '@/composables/useECharts';
@@ -20,14 +21,13 @@ import {
   type TrafficInterfaceMetadata,
 } from '@/api/index';
 import { trafficHistoryErrorMessage } from '@/utils/trafficHistory';
-import {
-  resolveSingleManagedDeviceScope,
-  type SingleManagedDeviceScope,
-} from '@/utils/deviceScope';
+import { trafficHistoryRequestKey, trafficSelectorKey } from '@/utils/trafficScope';
 
 const dashboardStore = useDashboardStore();
+const registry = useDeviceRegistryStore();
 const themeStore = useThemeStore();
 const {
+  activeDeviceId,
   trafficPoints,
   trafficTimeRange,
   currentDownloadBps,
@@ -35,23 +35,32 @@ const {
   hasMultipleWans,
   wanNames,
   selectedWan,
+  selectedInterfaceKey,
   wanTrafficPoints,
 } = storeToRefs(dashboardStore);
 
 const isDark = computed(() => themeStore.mode === 'dark');
 const { chartRef, initChart, updateOption, hasInstance } = useECharts(isDark);
 
-// Historical backfill from API — survives server restarts
+// Historical backfill from API - always scoped to the explicit device.
 const historyPoints = ref<TrafficChartData[]>([]);
 const historyLoading = ref(false);
 const historyError = ref<string | null>(null);
 const trafficInterfaces = ref<TrafficInterfaceMetadata[]>([]);
-const selectedInterfaceId = ref<string | null>(null);
 let historyController: AbortController | null = null;
 let historyGeneration = 0;
 let loadedHistoryKey: string | null = null;
-const activeDeviceId = ref<string | null>(null);
-let ignoreNextWanSelection = false;
+const historyDeviceId = ref<string | null>(null);
+const historyScopeKey = ref<string | null>(null);
+
+const scopeNotice = computed(() => {
+  switch (registry.selectionState) {
+    case 'empty': return '暂无受管设备，历史回填已停用';
+    case 'selection_required': return '检测到多台受管设备，历史回填需要明确设备';
+    case 'error': return '受管设备列表加载失败';
+    default: return null;
+  }
+});
 
 const interfaceOptions = computed(() => {
   if (trafficInterfaces.value.length > 0) {
@@ -69,17 +78,17 @@ const interfaceOptions = computed(() => {
   return wanNames.value.map((name) => ({ value: `legacy:${name}`, label: name }));
 });
 const hasInterfaceSelector = computed(() => interfaceOptions.value.length > 1 || hasMultipleWans.value);
-const selectedInterfaceValue = computed(() => selectedInterfaceId.value
+const selectedInterfaceValue = computed(() => selectedInterfaceKey.value
   ?? (selectedWan.value ? `legacy:${selectedWan.value}` : ''));
 const selectedInterfaceHasDuplicateName = computed(() => {
-  if (!selectedInterfaceId.value) return false;
+  if (!selectedInterfaceKey.value) return false;
   const selected = trafficInterfaces.value.find(
-    (candidate) => candidate.id === selectedInterfaceId.value,
+    (candidate) => candidate.id === selectedInterfaceKey.value,
   );
   return selected !== undefined
     && trafficInterfaces.value.filter((candidate) => candidate.name === selected.name).length > 1;
 });
-const useHistoricalRate = computed(() => selectedInterfaceId.value !== null
+const useHistoricalRate = computed(() => selectedInterfaceKey.value !== null
   && (!selectedWan.value || selectedInterfaceHasDuplicateName.value));
 const latestHistoryPoint = computed(() => historyPoints.value.at(-1));
 const downloadRateStr = computed(() => formatBitrate(
@@ -93,80 +102,88 @@ const uploadRateStr = computed(() => formatBitrate(
     : currentUploadBps.value,
 ));
 
-function historySelector(routerId: string): TrafficHistorySelector {
-  if (selectedInterfaceId.value) return { routerId, interfaceId: selectedInterfaceId.value };
-  if (selectedWan.value) return { routerId, wanName: selectedWan.value };
-  return { routerId };
+function historySelector(deviceId: string): TrafficHistorySelector {
+  if (selectedInterfaceKey.value) return { routerId: deviceId, interfaceId: selectedInterfaceKey.value };
+  if (selectedWan.value) return { routerId: deviceId, wanName: selectedWan.value };
+  return { routerId: deviceId };
 }
 
-function applyInterfaceMetadata(response: TrafficHistoryResponse): void {
+const currentSelectorKey = computed(() => {
+  const deviceId = activeDeviceId.value;
+  return deviceId ? trafficSelectorKey(historySelector(deviceId)) : null;
+});
+
+function applyInterfaceMetadata(response: TrafficHistoryResponse, deviceId: string): void {
   if (!response.wan_interfaces || response.wan_interfaces.length === 0) return;
   trafficInterfaces.value = response.wan_interfaces;
-  if (response.interface && !response.interface.aggregate) {
-    selectedInterfaceId.value = response.interface.id;
-  } else if (
-    selectedInterfaceId.value
-    && !trafficInterfaces.value.some((candidate) => candidate.id === selectedInterfaceId.value)
-  ) {
-    selectedInterfaceId.value = null;
+  if (activeDeviceId.value !== deviceId) return;
+  const key = dashboardStore.selectedInterfaceKey;
+  if (key) {
+    if (!trafficInterfaces.value.some((candidate) => candidate.id === key)) {
+      dashboardStore.selectInterface(null, dashboardStore.selectedWan);
+    }
+    return;
   }
+  // A WAN name resolves to a canonical key only when this device has exactly
+  // one interface with that name; duplicates stay on the WAN fallback.
+  const wanName = dashboardStore.selectedWan;
+  if (!wanName) return;
+  const matches = trafficInterfaces.value.filter((candidate) => candidate.name === wanName);
+  if (matches.length === 1) dashboardStore.selectInterface(matches[0].id, wanName);
 }
 
 async function loadHistory(range: TimeRange) {
   historyController?.abort();
+  historyController = null;
+  const generation = ++historyGeneration;
+  const deviceId = activeDeviceId.value;
+  if (!deviceId) {
+    historyPoints.value = [];
+    trafficInterfaces.value = [];
+    loadedHistoryKey = null;
+    historyScopeKey.value = null;
+    historyDeviceId.value = null;
+    historyLoading.value = false;
+    historyError.value = null;
+    return;
+  }
+
+  const selector = historySelector(deviceId);
+  const selectorKey = trafficSelectorKey(selector);
+  if (historyDeviceId.value !== deviceId || historyScopeKey.value !== selectorKey) {
+    historyPoints.value = [];
+    historyScopeKey.value = selectorKey;
+    historyDeviceId.value = deviceId;
+  }
+
   const controller = new AbortController();
   historyController = controller;
-  const generation = ++historyGeneration;
   historyLoading.value = true;
   historyError.value = null;
-  let scope: SingleManagedDeviceScope;
-  try {
-    scope = await resolveSingleManagedDeviceScope(controller.signal);
-  } catch (error: unknown) {
-    if (controller.signal.aborted || generation !== historyGeneration) return;
-    historyLoading.value = false;
-    historyError.value = trafficHistoryErrorMessage(error);
-    return;
-  }
-  if (generation !== historyGeneration) return;
-  if (scope.state !== 'ready') {
-    // Backfill is single-device only: no implicit device is ever chosen.
-    activeDeviceId.value = null;
-    historyPoints.value = [];
-    loadedHistoryKey = null;
-    historyLoading.value = false;
-    historyError.value = scope.state === 'empty'
-      ? '暂无受管设备，历史回填已停用'
-      : '检测到多台受管设备，历史回填需要明确设备';
-    return;
-  }
-  activeDeviceId.value = scope.deviceId;
-  const selector = historySelector(scope.deviceId);
-  const historyKey = `${range}\u0000${scope.deviceId}\u0000${selector.interfaceId ?? selector.wanName ?? ''}`;
-  if (loadedHistoryKey !== historyKey) historyPoints.value = [];
   try {
     const endMs = Date.now();
     const startMs = endMs - timeRangeToMs(range);
-    const resp: TrafficHistoryResponse = await fetchTrafficHistory(
+    const response: TrafficHistoryResponse = await fetchTrafficHistory(
       startMs,
       endMs,
       selector,
       controller.signal,
     );
-    if (generation !== historyGeneration || activeDeviceId.value !== scope.deviceId) return;
-    applyInterfaceMetadata(resp);
-    historyPoints.value = resp.points.map((p) => ({
-      timestamp: new Date(p.timestamp_ms).toISOString(),
-      download_bps: p.download_bps,
-      upload_bps: p.upload_bps,
-      wan_name: p.wan_name ?? undefined,
+    if (generation !== historyGeneration || activeDeviceId.value !== deviceId) return;
+    if (currentSelectorKey.value !== selectorKey) return;
+    applyInterfaceMetadata(response, deviceId);
+    historyPoints.value = response.points.map((point) => ({
+      timestamp: new Date(point.timestamp_ms).toISOString(),
+      download_bps: point.download_bps,
+      upload_bps: point.upload_bps,
+      wan_name: point.wan_name ?? undefined,
     }));
-    loadedHistoryKey = historyKey;
+    loadedHistoryKey = trafficHistoryRequestKey(deviceId, selector, startMs, endMs);
   } catch (error: unknown) {
     if (
       controller.signal.aborted
       || generation !== historyGeneration
-      || activeDeviceId.value !== scope.deviceId
+      || activeDeviceId.value !== deviceId
     ) return;
     historyError.value = trafficHistoryErrorMessage(error);
   } finally {
@@ -176,26 +193,33 @@ async function loadHistory(range: TimeRange) {
 
 // Merge WS live data with API history. WS timestamps take priority.
 // When a specific WAN is selected, uses per-WAN traffic; otherwise aggregate.
-const mergedPoints = computed<TrafficChartData[]>(() => {
-  const livePoints = selectedInterfaceId.value
-    ? selectedWan.value && !selectedInterfaceHasDuplicateName.value
+const livePoints = computed<TrafficChartData[]>(() => {
+  if (selectedInterfaceKey.value) {
+    return selectedWan.value && !selectedInterfaceHasDuplicateName.value
       ? wanTrafficPoints.value
-      : []
-    : selectedWan.value
-      ? wanTrafficPoints.value
-      : trafficPoints.value;
+      : [];
+  }
+  return selectedWan.value ? wanTrafficPoints.value : trafficPoints.value;
+});
 
+const mergedPoints = computed<TrafficChartData[]>(() => {
   const merged = new Map<number, TrafficChartData>();
   const cutoff = Date.now() - timeRangeToMs(trafficTimeRange.value);
-  // API history first (base layer)
-  for (const p of historyPoints.value) {
-    const timestamp = Date.parse(p.timestamp);
-    if (Number.isFinite(timestamp) && timestamp >= cutoff) merged.set(timestamp, p);
+  const historyMatchesScope = activeDeviceId.value !== null
+    && historyDeviceId.value === activeDeviceId.value
+    && historyScopeKey.value === currentSelectorKey.value;
+
+  // API history first (base layer), only for the current device and selector.
+  if (historyMatchesScope) {
+    for (const point of historyPoints.value) {
+      const timestamp = Date.parse(point.timestamp);
+      if (Number.isFinite(timestamp) && timestamp >= cutoff) merged.set(timestamp, point);
+    }
   }
   // WS data overwrites (more real-time)
-  for (const p of livePoints) {
-    const timestamp = Date.parse(p.timestamp);
-    if (Number.isFinite(timestamp) && timestamp >= cutoff) merged.set(timestamp, p);
+  for (const point of livePoints.value) {
+    const timestamp = Date.parse(point.timestamp);
+    if (Number.isFinite(timestamp) && timestamp >= cutoff) merged.set(timestamp, point);
   }
   return Array.from(merged.entries())
     .sort(([a], [b]) => a - b)
@@ -225,56 +249,48 @@ watch(
   { deep: true },
 );
 
-watch(trafficTimeRange, (range) => {
-  loadHistory(range);
+watch(activeDeviceId, (deviceId) => {
+  historyGeneration++;
+  historyController?.abort();
+  historyController = null;
+  historyPoints.value = [];
+  trafficInterfaces.value = [];
+  loadedHistoryKey = null;
+  historyScopeKey.value = null;
+  historyError.value = null;
+  historyDeviceId.value = deviceId;
+  if (deviceId) void loadHistory(trafficTimeRange.value);
+  else historyLoading.value = false;
 });
 
-watch(selectedWan, (wanName) => {
-  if (ignoreNextWanSelection) {
-    ignoreNextWanSelection = false;
-    return;
-  }
-  if (!wanName) {
-    selectedInterfaceId.value = null;
-  } else {
-    const selected = trafficInterfaces.value.find(
-      (candidate) => candidate.id === selectedInterfaceId.value,
-    );
-    if (selected?.name !== wanName) {
-      selectedInterfaceId.value = trafficInterfaces.value.find(
-        (candidate) => candidate.name === wanName,
-      )?.id ?? null;
+watch(
+  [selectedWan, selectedInterfaceKey, trafficTimeRange],
+  ([wanName, interfaceKey], [previousWan]) => {
+    // A WAN chosen elsewhere resolves through this device's canonical keys;
+    // duplicate or unknown names stay on the device-scoped WAN fallback.
+    if (wanName && wanName !== previousWan && !interfaceKey) {
+      const matches = trafficInterfaces.value.filter((candidate) => candidate.name === wanName);
+      if (matches.length === 1) {
+        dashboardStore.selectInterface(matches[0].id, wanName);
+        return;
+      }
     }
-  }
-  loadHistory(trafficTimeRange.value);
-});
+    void loadHistory(trafficTimeRange.value);
+  },
+);
 
 function selectInterface(event: Event): void {
   const value = (event.target as HTMLSelectElement).value;
   if (!value) {
-    selectedInterfaceId.value = null;
-    updateLiveWanSelection(null);
-    loadHistory(trafficTimeRange.value);
+    dashboardStore.selectInterface(null, null);
     return;
   }
   if (value.startsWith('legacy:')) {
-    selectedInterfaceId.value = null;
-    updateLiveWanSelection(value.slice('legacy:'.length) || null);
-    loadHistory(trafficTimeRange.value);
+    dashboardStore.selectWan(value.slice('legacy:'.length) || null);
     return;
   }
-
-  selectedInterfaceId.value = value;
   const selected = trafficInterfaces.value.find((candidate) => candidate.id === value);
-  updateLiveWanSelection(selected?.name ?? null);
-  loadHistory(trafficTimeRange.value);
-}
-
-function updateLiveWanSelection(wanName: string | null): void {
-  const liveWanName = wanName && wanNames.value.includes(wanName) ? wanName : null;
-  if (selectedWan.value === liveWanName) return;
-  ignoreNextWanSelection = true;
-  dashboardStore.selectWan(liveWanName);
+  dashboardStore.selectInterface(value, selected?.name ?? null);
 }
 
 function selectTimeRange(range: TimeRange) {
@@ -321,6 +337,7 @@ onUnmounted(() => {
           class="wan-select"
           aria-label="选择 WAN 接口"
           :value="selectedInterfaceValue"
+          :disabled="activeDeviceId === null"
           @change="selectInterface"
         >
           <option value="">全部 (合计)</option>
@@ -343,6 +360,11 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+    </div>
+
+    <div v-if="scopeNotice" class="scope-notice" role="status">
+      <FeatherIcon name="info" :size="13" />
+      <span>{{ scopeNotice }}</span>
     </div>
 
     <!-- Chart Area -->
@@ -479,6 +501,17 @@ onUnmounted(() => {
   background: var(--color-accent);
   color: var(--color-text-inverse);
   font-weight: 600;
+}
+
+.scope-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, transparent);
+  border-radius: var(--border-radius-sm);
+  color: var(--color-warning);
+  font-size: 0.72rem;
 }
 
 .chart-container {

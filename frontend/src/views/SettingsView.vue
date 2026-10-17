@@ -69,7 +69,7 @@ const activeDeviceId = computed(() =>
   devices.value.length === 1 ? devices.value[0].device_id : null,
 );
 const multiDeviceNotice =
-  '检测到多个受管设备。在设备选择与切换（RV-010/RV-012）交付前，本版本不提供连接设置编辑，也不会自动选择设备。';
+  '检测到多个受管设备。完整的设备选择与切换导航（RV-012）尚未交付；本页不提供连接设置编辑，也不会自动选择设备。';
 
 function applyDeviceConfig(device: ManagedDeviceConfigView): void {
   deviceConfig.value = device;

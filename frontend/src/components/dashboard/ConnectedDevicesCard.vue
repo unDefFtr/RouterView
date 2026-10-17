@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { storeToRefs } from 'pinia';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import {
@@ -14,12 +15,14 @@ import { useDeviceOverrides } from '@/composables/useDeviceOverrides';
 const { displayName, displayType } = useDeviceOverrides();
 
 const store = useDashboardStore();
+const registry = useDeviceRegistryStore();
 const { wifi } = storeToRefs(store);
+const deviceId = computed(() => registry.selectedDeviceId);
 
 const devicesByType = computed(() => {
   const groups: Record<string, typeof wifi.value.devices> = {};
   for (const d of wifi.value.devices) {
-    const t = displayType(d) || 'desktop';
+    const t = displayType(deviceId.value, d) || 'desktop';
     if (!groups[t]) groups[t] = [];
     groups[t].push(d);
   }
@@ -55,9 +58,9 @@ const totalDevices = computed(() => wifi.value.devices.length);
           :title="`${device.hostname}\n${device.ip}\n${device.mac}`"
         >
           <div class="device-left">
-            <FeatherIcon :name="deviceIcon(displayType(device))" :size="16" />
+            <FeatherIcon :name="deviceIcon(displayType(deviceId, device))" :size="16" />
             <div class="device-info">
-              <span class="device-hostname">{{ displayName(device) }}</span>
+              <span class="device-hostname">{{ displayName(deviceId, device) }}</span>
               <span class="device-ip mono">{{ device.ip }}</span>
             </div>
           </div>

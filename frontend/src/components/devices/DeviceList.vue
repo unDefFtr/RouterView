@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import type { Device } from '@/types/dashboard';
 import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import {
   deviceIcon,
@@ -26,7 +27,18 @@ const emit = defineEmits<{
 }>();
 
 const store = useDashboardStore();
+const registry = useDeviceRegistryStore();
+const deviceId = computed(() => registry.selectedDeviceId);
 const searchQuery = ref('');
+
+const selectionNotice = computed(() => {
+  switch (registry.selectionState) {
+    case 'empty': return '暂无受管设备';
+    case 'selection_required': return '请选择受管设备';
+    case 'error': return '受管设备列表加载失败';
+    default: return null;
+  }
+});
 
 // ── Preload vendor lookups when device list changes ──────
 watch(
@@ -51,7 +63,7 @@ const groupedDevices = computed(() => {
   if (q) {
     list = list.filter(
       (d) =>
-        displayName(d).toLowerCase().includes(q) ||
+        displayName(deviceId.value, d).toLowerCase().includes(q) ||
         d.hostname.toLowerCase().includes(q) ||
         d.ip.toLowerCase().includes(q) ||
         d.mac.toLowerCase().includes(q),
@@ -60,7 +72,7 @@ const groupedDevices = computed(() => {
 
   const groups: Record<string, Device[]> = {};
   for (const d of list) {
-    const t = displayType(d) || 'desktop';
+    const t = displayType(deviceId.value, d) || 'desktop';
     if (!groups[t]) groups[t] = [];
     groups[t].push(d);
   }
@@ -103,8 +115,12 @@ function onClick(device: Device) {
       />
     </div>
 
-    <!-- Connection banner -->
-    <div v-if="!store.routerosConnected" class="connection-banner">
+    <!-- Selection / connection banner -->
+    <div v-if="selectionNotice" class="connection-banner" role="status">
+      <FeatherIcon name="alert-triangle" :size="14" />
+      <span>{{ selectionNotice }}</span>
+    </div>
+    <div v-else-if="!store.routerosConnected" class="connection-banner">
       <FeatherIcon name="alert-triangle" :size="14" />
       <span>RouterOS 未连接</span>
     </div>
@@ -133,14 +149,14 @@ function onClick(device: Device) {
           class="device-row"
           :class="{ selected: device.mac === selectedMac }"
           :aria-pressed="device.mac === selectedMac"
-          :aria-label="`查看设备 ${displayName(device)} 的详情`"
+          :aria-label="`查看设备 ${displayName(deviceId, device)} 的详情`"
           :data-device-mac="device.mac"
           @click="onClick(device)"
         >
           <div class="device-left">
-            <FeatherIcon :name="deviceIcon(displayType(device))" :size="18" />
+            <FeatherIcon :name="deviceIcon(displayType(deviceId, device))" :size="18" />
             <div class="device-info">
-              <span class="device-hostname">{{ displayName(device) }}</span>
+              <span class="device-hostname">{{ displayName(deviceId, device) }}</span>
               <span class="device-mac mono">{{ device.mac }}</span>
             </div>
           </div>

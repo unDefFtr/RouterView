@@ -140,9 +140,7 @@ export interface DashboardSnapshot {
   interfaces: InterfaceSummary;
   isp: IspInfo;
   traffic: TrafficSnapshot;
-  latency_probes: LatencyProbe[];
   wifi: WifiInfo;
-  stability: IspStability;
   interface_statuses: InterfaceStatus[];
   timestamp: string;
   wans: WanEntry[];
@@ -158,9 +156,7 @@ export interface DashboardUpdate {
   interfaces: InterfaceSummary | null;
   isp: IspInfo | null;
   traffic: TrafficPoint | null;
-  latency_probes: LatencyProbe[] | null;
   wifi: WifiInfo | null;
-  stability: IspStability | null;
   interface_statuses: InterfaceStatus[] | null;
   timestamp: string;
   wans: WanEntry[] | null;
@@ -168,19 +164,14 @@ export interface DashboardUpdate {
   wan_traffic_points: TrafficPoint[] | null;
 }
 
-// ── Connection Status ────────────────────────────────────
+// ── Service Probe Payload ────────────────────────────────
 
-export interface ConnectionStatus {
-  connected: boolean;
-  lastPoll: string | null;
+/** Host-level probe results; never part of a device snapshot or update. */
+export interface ServiceProbesPayload {
+  latency_probes: LatencyProbe[];
+  stability: IspStability;
+  timestamp: string;
 }
-
-// ── Server Message Envelope ──────────────────────────────
-
-export type ServerMessage =
-  | { type: 'snapshot'; data: DashboardSnapshot }
-  | { type: 'update'; data: DashboardUpdate }
-  | { type: 'connection_status'; connected: boolean; lastPoll: string | null };
 
 // ── Default / Placeholder Values ─────────────────────────
 

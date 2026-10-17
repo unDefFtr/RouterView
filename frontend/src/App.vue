@@ -4,13 +4,22 @@ import { useRoute, useRouter } from 'vue-router';
 import MainLayout from '@/components/layout/MainLayout.vue';
 import { useWebSocketStore } from '@/stores/websocket';
 import { useAuthStore } from '@/stores/auth';
-import { useDeviceOverrides } from '@/composables/useDeviceOverrides';
+import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import {
+  cancelOverrideLoads,
+  resetDeviceOverrides,
+  retainDeviceOverrides,
+  useDeviceOverrides,
+} from '@/composables/useDeviceOverrides';
 
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const wsStore = useWebSocketStore();
-const { loadOverrides } = useDeviceOverrides();
+const dashboard = useDashboardStore();
+const registry = useDeviceRegistryStore();
+const overrides = useDeviceOverrides();
 
 const isFullScreen = computed(() => !!route.meta.fullScreen);
 let applicationStarted = false;
@@ -26,9 +35,9 @@ async function startApplication(): Promise<void> {
   applicationStarting = true;
   try {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    wsStore.connect(`${protocol}//${window.location.host}/ws`);
+    wsStore.connect(`${protocol}//${window.location.host}/ws/v2`);
     applicationStarted = true;
-    await loadOverrides();
+    await registry.load();
   } finally {
     applicationStarting = false;
     if (
@@ -47,6 +56,9 @@ function stopApplication(): void {
   if (!applicationStarted) return;
   applicationStarted = false;
   wsStore.disconnect();
+  dashboard.clearAll();
+  resetDeviceOverrides();
+  registry.clear();
 }
 
 watch(
@@ -73,7 +85,39 @@ watch(
 watch(
   () => route.name,
   () => {
-    if (auth.authenticated) void startApplication();
+    if (!auth.authenticated) return;
+    // A wizard run or an external change may have added or removed devices.
+    if (applicationStarted) {
+      void registry.load();
+      return;
+    }
+    void startApplication();
+  },
+);
+
+// Explicit selection drives the live subscription and the override list. The
+// previous device keeps only its UI preferences, never live buffers.
+watch(
+  () => registry.selectedDeviceId,
+  (deviceId, previousDeviceId) => {
+    if (!applicationStarted) return;
+    if (previousDeviceId && previousDeviceId !== deviceId) {
+      dashboard.evictDeviceLive(previousDeviceId);
+    }
+    wsStore.setSelectedDevice(deviceId);
+    if (deviceId) void overrides.loadOverrides(deviceId);
+    else cancelOverrideLoads();
+  },
+);
+
+// Bound device state by the managed registry, so a device removed by an
+// external refresh cannot keep live buffers or pending overrides.
+watch(
+  () => registry.devices.map(device => device.device_id),
+  (deviceIds) => {
+    if (!applicationStarted) return;
+    dashboard.retainDevices(deviceIds);
+    retainDeviceOverrides(deviceIds);
   },
 );
 

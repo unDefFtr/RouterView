@@ -24,6 +24,7 @@ import {
   updateDeviceOverride,
   updateServiceConfig,
 } from './index';
+import { deferred } from '@/test/deferred';
 
 const configFixture = (revision: number) => ({
   revision,
@@ -681,19 +682,45 @@ describe('traffic v4 schema', () => {
     await expect(fetchTrafficRouters()).rejects.toBeInstanceOf(ApiSchemaError);
   });
 
-  it('scopes override reads and writes to one device', async () => {
+  it('scopes override reads and writes to one device and forwards abort signals', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => jsonResponse([]));
     vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
 
-    await fetchDeviceOverrides('device-a');
-    await updateDeviceOverride('device-a', 'aa:bb:cc:dd:ee:ff', { custom_name: 'AP' });
+    await fetchDeviceOverrides('device-a', controller.signal);
+    await updateDeviceOverride(
+      'device-a',
+      'aa:bb:cc:dd:ee:ff',
+      { custom_name: 'AP' },
+      controller.signal,
+    );
 
-    const [getUrl] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [getUrl, getInit] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(getUrl).toBe('/api/devices?device_id=device-a');
+    expect(getInit.signal).toBeInstanceOf(AbortSignal);
     const [putUrl, putInit] = fetchMock.mock.calls[1] as [string, RequestInit];
     expect(putUrl).toBe('/api/devices/aa%3Abb%3Acc%3Add%3Aee%3Aff?device_id=device-a');
     expect(putInit.method).toBe('PUT');
+    expect(putInit.signal).toBeInstanceOf(AbortSignal);
     expect(JSON.parse(String(putInit.body))).toEqual({ custom_name: 'AP' });
+  });
+
+  it('propagates an override read abort to the underlying request', async () => {
+    const { promise } = deferred<Response>();
+    const fetchMock = vi.fn().mockReturnValue(promise);
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
+
+    const request = fetchDeviceOverrides('device-a', controller.signal);
+    request.catch(() => undefined);
+    await Promise.resolve();
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const requestSignal = init.signal as AbortSignal;
+    expect(requestSignal.aborted).toBe(false);
+
+    controller.abort();
+
+    expect(requestSignal.aborted).toBe(true);
   });
 
   it('rejects a schema-versioned response with missing canonical metadata', async () => {

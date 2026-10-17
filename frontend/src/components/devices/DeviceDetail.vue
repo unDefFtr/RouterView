@@ -14,6 +14,7 @@ import {
   arpStatusLabel,
 } from '@/composables/useDeviceHelpers';
 import { useDeviceOverrides } from '@/composables/useDeviceOverrides';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useAuthStore } from '@/stores/auth';
 
 const {
@@ -22,9 +23,10 @@ const {
   getOverride,
   hasOverride,
   saveOverride,
-  scopeState,
 } = useDeviceOverrides();
 const auth = useAuthStore();
+const registry = useDeviceRegistryStore();
+const deviceId = computed(() => registry.selectedDeviceId);
 
 // ── Device type options for the edit dropdown ────────────────
 
@@ -51,25 +53,30 @@ const editType = ref('');
 const isSaving = ref(false);
 const saveError = ref<string | null>(null);
 const editingMac = ref<string | null>(null);
+const editingDeviceId = ref<string | null>(null);
 
 const SCOPE_NOTICES = {
   empty: '暂无受管设备，无法保存自定义名称',
-  multiple: '检测到多台受管设备，无法保存自定义名称',
+  selection_required: '检测到多台受管设备，请先选择受管设备',
   error: '设备上下文加载失败',
   loading: '正在加载设备上下文',
 } as const;
 
-const scopeNotice = computed<string | null>(() =>
-  scopeState.value === 'ready' ? null : SCOPE_NOTICES[scopeState.value],
-);
+const scopeNotice = computed<string | null>(() => {
+  const state = registry.selectionState;
+  if (state === 'selected') return null;
+  return SCOPE_NOTICES[state];
+});
 
 function startEditing() {
-  if (scopeState.value !== 'ready') return;
+  const activeDeviceId = registry.selectedDeviceId;
+  if (!activeDeviceId) return;
   if (!props.device) return;
-  const override = getOverride(props.device);
+  const override = getOverride(activeDeviceId, props.device);
   editName.value = override.custom_name || '';
   editType.value = override.custom_type || '';
   editingMac.value = props.device.mac;
+  editingDeviceId.value = activeDeviceId;
   saveError.value = null;
   isEditing.value = true;
 }
@@ -77,25 +84,30 @@ function startEditing() {
 function cancelEditing() {
   isEditing.value = false;
   editingMac.value = null;
+  editingDeviceId.value = null;
   saveError.value = null;
 }
 
 async function saveEdit() {
   const mac = editingMac.value;
-  if (!mac || props.device?.mac !== mac) return;
+  const targetDeviceId = editingDeviceId.value;
+  if (!mac || !targetDeviceId || props.device?.mac !== mac) return;
   isSaving.value = true;
   saveError.value = null;
   try {
     const name = editName.value.trim() || null;
     const type = editType.value || null;
-    await saveOverride(mac, name, type);
-    if (props.device?.mac === mac) {
+    await saveOverride(targetDeviceId, mac, name, type);
+    if (registry.selectedDeviceId === targetDeviceId && props.device?.mac === mac) {
       isEditing.value = false;
       editingMac.value = null;
+      editingDeviceId.value = null;
     }
   } catch (e) {
     console.error('[DeviceDetail] Save override failed:', e);
-    saveError.value = '保存失败，请重试';
+    if (registry.selectedDeviceId === targetDeviceId && props.device?.mac === mac) {
+      saveError.value = '保存失败，请重试';
+    }
   } finally {
     isSaving.value = false;
   }
@@ -113,10 +125,11 @@ const emit = defineEmits<{
 const panelRef = ref<HTMLElement | null>(null);
 
 watch(
-  () => props.device?.mac,
+  [() => props.device?.mac, () => registry.selectedDeviceId],
   () => {
     isEditing.value = false;
     editingMac.value = null;
+    editingDeviceId.value = null;
     saveError.value = null;
     if (props.isOverlay && props.device) nextTick(() => panelRef.value?.focus());
   },
@@ -196,15 +209,15 @@ function signalWidth(dbm: number | null | undefined): string {
 
     <!-- Device header -->
     <div class="detail-header">
-      <FeatherIcon :name="deviceIcon(displayType(device))" :size="22" />
+      <FeatherIcon :name="deviceIcon(displayType(deviceId, device))" :size="22" />
       <div class="detail-header-info">
         <div class="detail-hostname-row">
-          <span id="device-detail-title" class="detail-hostname">{{ displayName(device) }}</span>
-          <span v-if="hasOverride(device)" class="override-badge" title="已自定义">
+          <span id="device-detail-title" class="detail-hostname">{{ displayName(deviceId, device) }}</span>
+          <span v-if="hasOverride(deviceId, device)" class="override-badge" title="已自定义">
             <FeatherIcon name="edit-2" :size="10" />
           </span>
         </div>
-        <span class="detail-type">{{ typeLabel(displayType(device)) }}</span>
+        <span class="detail-type">{{ typeLabel(displayType(deviceId, device)) }}</span>
       </div>
       <!-- Signal quality indicator for wireless -->
       <div v-if="device.signal != null" class="detail-signal-pill" :style="{ color: signalColor(device.signal) }">
@@ -218,7 +231,7 @@ function signalWidth(dbm: number | null | undefined): string {
         type="button"
         :title="scopeNotice ?? '编辑备注和类型'"
         :aria-label="scopeNotice ?? '编辑备注和类型'"
-        :disabled="scopeState !== 'ready'"
+        :disabled="registry.selectionState !== 'selected'"
         @click="startEditing"
       >
         <FeatherIcon name="edit-2" :size="14" />

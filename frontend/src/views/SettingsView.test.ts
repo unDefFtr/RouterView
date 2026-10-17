@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import SettingsView from './SettingsView.vue';
 import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 
 const apiMocks = vi.hoisted(() => {
   class TestApiError extends Error {
@@ -120,6 +121,7 @@ describe('SettingsView', () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const dashboard = useDashboardStore();
+    const registry = useDeviceRegistryStore();
     const wrapper = mount(SettingsView, {
       global: {
         plugins: [pinia],
@@ -136,7 +138,21 @@ describe('SettingsView', () => {
     expect(statuses[1].text()).toContain('ok');
     expect(statuses[2].text()).toContain('0.2.0');
 
-    dashboard.routerosConnected = true;
+    registry.devices = [{
+      device_id: 'device-a',
+      display_name: null,
+      lifecycle: 'managed',
+      hardware_identity: null,
+      configured: true,
+      onboarding_complete: true,
+      config_revision: 2,
+      poll_interval_secs: 5,
+      deleted_at_ms: null,
+      readiness: null,
+    }];
+    registry.state = 'ready';
+    expect(registry.selectDevice('device-a')).toBe(true);
+    dashboard.applyConnectionStatus('device-a', true, null);
     await nextTick();
 
     expect(statuses[0].text()).toContain('已连接');

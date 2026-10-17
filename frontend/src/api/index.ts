@@ -782,15 +782,19 @@ function parseDeviceOverrides(value: unknown): DeviceOverride[] {
   return arrayOf(value, 'response', parseDeviceOverride);
 }
 
-export async function fetchDeviceOverrides(deviceId: string): Promise<DeviceOverride[]> {
+export async function fetchDeviceOverrides(
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<DeviceOverride[]> {
   const query = new URLSearchParams({ device_id: deviceId });
-  return apiRequest(`/devices?${query.toString()}`, parseDeviceOverrides);
+  return apiRequest(`/devices?${query.toString()}`, parseDeviceOverrides, { signal });
 }
 
 export async function updateDeviceOverride(
   deviceId: string,
   mac: string,
   data: UpdateOverrideRequest,
+  signal?: AbortSignal,
 ): Promise<DeviceOverride[]> {
   const query = new URLSearchParams({ device_id: deviceId });
   return apiRequest(
@@ -799,6 +803,7 @@ export async function updateDeviceOverride(
     {
       method: 'PUT',
       body: data,
+      signal,
     },
   );
 }

@@ -3,7 +3,11 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, reactive } from 'vue';
 import App from './App.vue';
+import type { ManagedDeviceSummary } from '@/api';
 import { useAuthStore } from '@/stores/auth';
+import { useDashboardStore } from '@/stores/dashboard';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { deferred } from '@/test/deferred';
 
 const appMocks = vi.hoisted(() => ({
   route: {
@@ -13,12 +17,18 @@ const appMocks = vi.hoisted(() => ({
   },
   replace: vi.fn(),
   loadOverrides: vi.fn(),
+  cancelOverrideLoads: vi.fn(),
+  resetDeviceOverrides: vi.fn(),
+  retainDeviceOverrides: vi.fn(),
+  setSelectedDevice: vi.fn(),
   fetchAuthStatus: vi.fn(),
   fetchMe: vi.fn(),
+  listManagedDevices: vi.fn(),
   websocketStore: null as null | {
     sessionExpired: boolean;
     connect: ReturnType<typeof vi.fn>;
     disconnect: ReturnType<typeof vi.fn>;
+    setSelectedDevice: ReturnType<typeof vi.fn>;
   },
 }));
 
@@ -29,6 +39,9 @@ vi.mock('vue-router', () => ({
 
 vi.mock('@/composables/useDeviceOverrides', () => ({
   useDeviceOverrides: () => ({ loadOverrides: appMocks.loadOverrides }),
+  cancelOverrideLoads: appMocks.cancelOverrideLoads,
+  resetDeviceOverrides: appMocks.resetDeviceOverrides,
+  retainDeviceOverrides: appMocks.retainDeviceOverrides,
 }));
 
 vi.mock('@/stores/websocket', () => ({
@@ -39,22 +52,70 @@ vi.mock('@/api', () => ({
   API_UNAUTHORIZED_EVENT: 'routerview:unauthorized',
   fetchAuthStatus: appMocks.fetchAuthStatus,
   fetchMe: appMocks.fetchMe,
+  listManagedDevices: appMocks.listManagedDevices,
   login: vi.fn(),
   logout: vi.fn(),
   pair: vi.fn(),
   setupAdmin: vi.fn(),
 }));
 
+function managedDevice(deviceId: string): ManagedDeviceSummary {
+  return {
+    device_id: deviceId,
+    display_name: null,
+    lifecycle: 'managed',
+    hardware_identity: null,
+    configured: true,
+    onboarding_complete: true,
+    config_revision: 0,
+    poll_interval_secs: 3,
+    deleted_at_ms: null,
+    readiness: null,
+  };
+}
+
+function authenticate(): void {
+  const auth = useAuthStore();
+  auth.user = {
+    username: 'admin',
+    display_name: 'Local administrator',
+    role: 'admin',
+    session_kind: 'standard',
+    auth_method: 'password',
+    provider_name: null,
+    capabilities: ['read', 'configure'],
+  };
+  auth.state = 'authenticated';
+}
+
+function mountApp(pinia: ReturnType<typeof createPinia>) {
+  return mount(App, {
+    global: {
+      plugins: [pinia],
+      stubs: {
+        MainLayout: { template: '<main><slot /></main>' },
+        RouterView: true,
+      },
+    },
+  });
+}
+
 describe('App authenticated lifecycle', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     appMocks.replace.mockReset();
     appMocks.loadOverrides.mockReset();
+    appMocks.cancelOverrideLoads.mockReset();
+    appMocks.resetDeviceOverrides.mockReset();
+    appMocks.retainDeviceOverrides.mockReset();
+    appMocks.setSelectedDevice.mockReset();
     appMocks.fetchAuthStatus.mockReset();
     appMocks.fetchMe.mockReset();
+    appMocks.listManagedDevices.mockReset();
     appMocks.fetchAuthStatus.mockResolvedValue({
       setup_required: false, authenticated: false, oidc: null,
     });
+    appMocks.listManagedDevices.mockResolvedValue([]);
     appMocks.route.name = 'dashboard';
     appMocks.route.fullPath = '/';
     appMocks.route.meta = { fullScreen: false, requiresAuth: true };
@@ -62,67 +123,90 @@ describe('App authenticated lifecycle', () => {
       sessionExpired: false,
       connect: vi.fn(),
       disconnect: vi.fn(),
+      setSelectedDevice: appMocks.setSelectedDevice,
     });
   });
 
-  it('starts the new session after a pending old startup finishes', async () => {
-    let resolveOldStartup!: () => void;
-    appMocks.loadOverrides
-      .mockImplementationOnce(() => new Promise<void>((resolve) => {
-        resolveOldStartup = resolve;
-      }))
-      .mockResolvedValueOnce(undefined);
-
+  it('loads the registry, selects the sole device and subscribes over /ws/v2', async () => {
+    appMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
     const pinia = createPinia();
     setActivePinia(pinia);
-    const auth = useAuthStore();
-    auth.user = {
-      username: 'admin',
-      display_name: 'Local administrator',
-      role: 'admin',
-      session_kind: 'standard',
-      auth_method: 'password',
-      provider_name: null,
-      capabilities: ['read', 'configure'],
-    };
-    auth.state = 'authenticated';
+    authenticate();
 
-    mount(App, {
-      global: {
-        plugins: [pinia],
-        stubs: {
-          MainLayout: { template: '<main><slot /></main>' },
-          RouterView: true,
-        },
-      },
-    });
+    mountApp(pinia);
+    await flushPromises();
+
+    expect(appMocks.websocketStore?.connect).toHaveBeenCalledTimes(1);
+    expect(appMocks.websocketStore?.connect.mock.calls[0][0]).toMatch(/\/ws\/v2$/);
+    expect(appMocks.setSelectedDevice).toHaveBeenCalledWith('device-a');
+    expect(appMocks.loadOverrides).toHaveBeenCalledWith('device-a');
+    expect(useDeviceRegistryStore().selectedDeviceId).toBe('device-a');
+  });
+
+  it('does not select a device when several are managed', async () => {
+    appMocks.listManagedDevices.mockResolvedValue([
+      managedDevice('device-a'),
+      managedDevice('device-b'),
+    ]);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    authenticate();
+
+    mountApp(pinia);
+    await flushPromises();
+
+    expect(useDeviceRegistryStore().selectedDeviceId).toBeNull();
+    expect(useDeviceRegistryStore().selectionState).toBe('selection_required');
+    expect(appMocks.setSelectedDevice).not.toHaveBeenCalledWith('device-a');
+    expect(appMocks.setSelectedDevice).not.toHaveBeenCalledWith('device-b');
+    expect(appMocks.loadOverrides).not.toHaveBeenCalled();
+  });
+
+  it('discards a startup load that finished after logout', async () => {
+    const { promise, resolve } = deferred<ManagedDeviceSummary[]>();
+    appMocks.listManagedDevices
+      .mockReturnValueOnce(promise)
+      .mockResolvedValueOnce([]);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    authenticate();
+    const auth = useAuthStore();
+    const dashboard = useDashboardStore();
+
+    mountApp(pinia);
     await nextTick();
     await flushPromises();
     expect(appMocks.websocketStore?.connect).toHaveBeenCalledOnce();
+    dashboard.wsConnected = true;
 
     auth.state = 'anonymous';
     auth.user = null;
     await nextTick();
     expect(appMocks.websocketStore?.disconnect).toHaveBeenCalledOnce();
+    expect(appMocks.resetDeviceOverrides).toHaveBeenCalledOnce();
+    expect(appMocks.cancelOverrideLoads).not.toHaveBeenCalled();
 
-    auth.user = {
-      username: 'admin',
-      display_name: 'Local administrator',
-      role: 'admin',
-      session_kind: 'standard',
-      auth_method: 'password',
-      provider_name: null,
-      capabilities: ['read', 'configure'],
-    };
-    auth.state = 'authenticated';
-    await nextTick();
-    expect(appMocks.websocketStore?.connect).toHaveBeenCalledOnce();
-
-    resolveOldStartup();
+    resolve([managedDevice('device-a')]);
     await flushPromises();
 
-    expect(appMocks.websocketStore?.connect).toHaveBeenCalledTimes(2);
-    expect(appMocks.loadOverrides).toHaveBeenCalledTimes(2);
+    expect(useDeviceRegistryStore().selectedDeviceId).toBeNull();
+    expect(appMocks.setSelectedDevice).not.toHaveBeenCalledWith('device-a');
+    expect(appMocks.loadOverrides).not.toHaveBeenCalled();
+    expect(dashboard.wsConnected).toBe(false);
+    expect(useDeviceRegistryStore().devices).toEqual([]);
+  });
+
+  it('retains device state and overrides for the managed registry', async () => {
+    appMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    authenticate();
+
+    mountApp(pinia);
+    await flushPromises();
+
+    expect(appMocks.retainDeviceOverrides).toHaveBeenLastCalledWith(['device-a']);
+    expect(useDashboardStore().deviceState('device-a')).toBeNull();
   });
 
   it('leaves OIDC completion initialization to the dedicated completion view', async () => {
@@ -132,15 +216,7 @@ describe('App authenticated lifecycle', () => {
     const pinia = createPinia();
     setActivePinia(pinia);
 
-    mount(App, {
-      global: {
-        plugins: [pinia],
-        stubs: {
-          MainLayout: { template: '<main><slot /></main>' },
-          RouterView: true,
-        },
-      },
-    });
+    mountApp(pinia);
     await flushPromises();
 
     expect(appMocks.fetchAuthStatus).not.toHaveBeenCalled();

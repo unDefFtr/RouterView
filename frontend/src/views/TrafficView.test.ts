@@ -8,11 +8,12 @@ import {
   type TrafficHistoryResponse,
   type TrafficRouterSourcesResponse,
 } from '@/api/index';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { deferred } from '@/test/deferred';
 
 const apiMocks = vi.hoisted(() => ({
   fetchTrafficHistory: vi.fn(),
   fetchTrafficRouters: vi.fn(),
-  listManagedDevices: vi.fn(),
 }));
 
 vi.mock('@/api/index', async (importOriginal) => {
@@ -21,7 +22,6 @@ vi.mock('@/api/index', async (importOriginal) => {
     ...actual,
     fetchTrafficHistory: apiMocks.fetchTrafficHistory,
     fetchTrafficRouters: apiMocks.fetchTrafficRouters,
-    listManagedDevices: apiMocks.listManagedDevices,
   };
 });
 vi.mock('@/composables/useECharts', async () => {
@@ -85,15 +85,11 @@ function routerSources(routerId = 'router-1'): TrafficRouterSourcesResponse {
 }
 
 function twoRouterSources(): TrafficRouterSourcesResponse {
-  const second = routerSources('router-2');
   return {
     current_router_id: null,
     routers: [
       ...routerSources().routers,
-      {
-        ...second.routers[0],
-        router: { ...second.routers[0].router, hardware_identity: 'serial-2' },
-      },
+      routerSources('router-2').routers[0],
     ],
   };
 }
@@ -166,9 +162,16 @@ function trafficResponse(routerId = 'router-1', downloadBytes = '0'): TrafficHis
   };
 }
 
+let pinia: ReturnType<typeof createPinia>;
+
+function setRegistry(deviceIds: string[], selected: string | null = null): void {
+  const registry = useDeviceRegistryStore();
+  registry.devices = deviceIds.map(managedDevice);
+  registry.state = 'ready';
+  if (selected) expect(registry.selectDevice(selected)).toBe(true);
+}
+
 function mountView() {
-  const pinia = createPinia();
-  setActivePinia(pinia);
   return mount(TrafficView, {
     global: {
       plugins: [pinia],
@@ -179,16 +182,16 @@ function mountView() {
 
 describe('TrafficView interface selection', () => {
   beforeEach(() => {
-    setActivePinia(createPinia());
+    pinia = createPinia();
+    setActivePinia(pinia);
     apiMocks.fetchTrafficRouters.mockReset();
     apiMocks.fetchTrafficRouters.mockResolvedValue(routerSources());
-    apiMocks.listManagedDevices.mockReset();
-    apiMocks.listManagedDevices.mockResolvedValue([managedDevice('router-1')]);
     apiMocks.fetchTrafficHistory.mockReset();
     apiMocks.fetchTrafficHistory.mockResolvedValue(trafficResponse());
   });
 
   it('disambiguates duplicate names and queries by canonical interface id', async () => {
+    setRegistry(['router-1'], 'router-1');
     const wrapper = mountView();
     await flushPromises();
     expect(wrapper.find('select[aria-label="选择流量设备"]').exists()).toBe(false);
@@ -212,7 +215,8 @@ describe('TrafficView interface selection', () => {
     );
   });
 
-  it('queries the single managed device instead of any directory default', async () => {
+  it('queries the explicitly selected managed device', async () => {
+    setRegistry(['router-1'], 'router-1');
     const wrapper = mountView();
     await flushPromises();
 
@@ -230,8 +234,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('shows an explicit notice and loads nothing when no device is managed', async () => {
-    apiMocks.listManagedDevices.mockResolvedValue([]);
-
+    setRegistry([]);
     const wrapper = mountView();
     await flushPromises();
 
@@ -241,13 +244,9 @@ describe('TrafficView interface selection', () => {
       .toBeDefined();
   });
 
-  it('requires an explicit device when several are managed', async () => {
-    apiMocks.listManagedDevices.mockResolvedValue([
-      managedDevice('router-1'),
-      managedDevice('router-2'),
-    ]);
+  it('requires an explicit selection when several devices are managed', async () => {
+    setRegistry(['router-1', 'router-2']);
     apiMocks.fetchTrafficRouters.mockResolvedValue(twoRouterSources());
-
     const wrapper = mountView();
     await flushPromises();
 
@@ -259,8 +258,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('reports a managed device that has no traffic history', async () => {
-    apiMocks.listManagedDevices.mockResolvedValue([managedDevice('router-missing')]);
-
+    setRegistry(['router-missing'], 'router-missing');
     const wrapper = mountView();
     await flushPromises();
 
@@ -269,20 +267,17 @@ describe('TrafficView interface selection', () => {
   });
 
   it('discards a late response for a previous device selection', async () => {
-    let resolveFirst!: (value: TrafficHistoryResponse) => void;
-    apiMocks.fetchTrafficHistory.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveFirst = resolve;
-    }));
+    const { promise, resolve } = deferred<TrafficHistoryResponse>();
+    apiMocks.fetchTrafficHistory.mockReturnValueOnce(promise);
+    setRegistry(['router-1', 'router-2'], 'router-1');
+    apiMocks.fetchTrafficRouters.mockResolvedValue(twoRouterSources());
     const wrapper = mountView();
     await flushPromises();
     expect(apiMocks.fetchTrafficHistory).toHaveBeenCalledTimes(1);
 
-    // The scope changes while the first request is still in flight.
-    apiMocks.listManagedDevices.mockResolvedValue([managedDevice('router-2')]);
-    apiMocks.fetchTrafficRouters.mockResolvedValue(routerSources('router-2'));
-    apiMocks.fetchTrafficHistory.mockResolvedValueOnce(trafficResponse('router-2', '2048'));
-    const vm = wrapper.vm as unknown as { loadRouterDirectory: () => Promise<void> };
-    await vm.loadRouterDirectory();
+    apiMocks.fetchTrafficHistory.mockResolvedValue(trafficResponse('router-2', '2048'));
+    const registry = useDeviceRegistryStore();
+    expect(registry.selectDevice('router-2')).toBe(true);
     await flushPromises();
 
     expect(apiMocks.fetchTrafficHistory).toHaveBeenLastCalledWith(
@@ -293,19 +288,14 @@ describe('TrafficView interface selection', () => {
     );
     expect(wrapper.get('.summary-item.download .summary-value').text()).toContain('2 KB');
 
-    resolveFirst(trafficResponse('router-1', '1024'));
+    resolve(trafficResponse('router-1', '1024'));
     await flushPromises();
 
     expect(wrapper.get('.summary-item.download .summary-value').text()).toContain('2 KB');
-    expect(apiMocks.fetchTrafficHistory).toHaveBeenLastCalledWith(
-      expect.any(Number),
-      expect.any(Number),
-      { routerId: 'router-2' },
-      expect.any(AbortSignal),
-    );
   });
 
   it('announces a localized empty-history error', async () => {
+    setRegistry(['router-1'], 'router-1');
     apiMocks.fetchTrafficHistory.mockRejectedValue(new ApiError(404, {
       code: 'traffic_history_not_found',
       message: 'traffic history has not been initialized',
@@ -322,6 +312,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('exports CSV for the selected device with the exact-point ceiling', async () => {
+    setRegistry(['router-1'], 'router-1');
     const wrapper = mountView();
     await flushPromises();
     apiMocks.fetchTrafficHistory.mockClear();
@@ -337,5 +328,28 @@ describe('TrafficView interface selection', () => {
       expect.any(AbortSignal),
       5_000,
     );
+  });
+
+  it('never downloads a CSV whose device was switched away', async () => {
+    const createObjectURL = vi.fn(() => 'blob:traffic');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const { promise, resolve } = deferred<TrafficHistoryResponse>();
+    setRegistry(['router-1', 'router-2'], 'router-1');
+    apiMocks.fetchTrafficRouters.mockResolvedValue(twoRouterSources());
+    const wrapper = mountView();
+    await flushPromises();
+
+    apiMocks.fetchTrafficHistory.mockReturnValueOnce(promise);
+    await wrapper.get('button.export-btn').trigger('click');
+    expect(useDeviceRegistryStore().selectDevice('router-2')).toBe(true);
+    await flushPromises();
+
+    resolve(trafficResponse('router-1'));
+    await flushPromises();
+
+    expect(click).not.toHaveBeenCalled();
+    expect(createObjectURL).not.toHaveBeenCalled();
+    wrapper.unmount();
   });
 });
