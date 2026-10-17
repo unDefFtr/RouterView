@@ -749,7 +749,15 @@ impl CoordinatorControl {
             .map_err(DeviceDeleteError::Database)?;
         let slot = command.slot.clone();
         let deletion = {
-            let _gate = command.apply().await;
+            // Wait for any in-flight publication, but never forever: a wedged gate
+            // must fail before the tombstone commits.
+            let _gate = tokio::time::timeout(self.inner.options.drain_timeout, command.apply())
+                .await
+                .map_err(|_| {
+                    DeviceDeleteError::DrainFailed(
+                        "the device apply gate did not release within the lifecycle timeout".into(),
+                    )
+                })?;
             let outcome = self
                 .inner
                 .traffic_db
