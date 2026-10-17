@@ -28,9 +28,9 @@ fn default_max_points() -> usize {
 #[derive(Debug, Deserialize)]
 pub struct TrafficQueryParams {
     pub start: i64,
-    /// Stable RouterOS device UUID. Omit to preserve current-router behavior.
-    #[serde(default)]
-    pub router_id: Option<String>,
+    /// Stable RouterOS device UUID. Always required: a traffic query never
+    /// falls back to an implicit device.
+    pub router_id: String,
     pub end: i64,
     /// Omit to query the synthetic all-WAN aggregate interface.
     #[serde(default)]
@@ -53,6 +53,9 @@ pub struct RouterMetadataResponse {
     pub identity_source: String,
     pub first_seen_at_ms: i64,
     pub last_seen_at_ms: i64,
+    /// Device lifecycle: `managed`, `deleted`, or `history_only`.
+    pub lifecycle: String,
+    pub deleted_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +77,7 @@ pub struct TrafficRouterSourceResponse {
 
 #[derive(Debug, Serialize)]
 pub struct TrafficRouterSourcesResponse {
+    /// Retained for compatibility; scoped queries never imply a default device.
     pub current_router_id: Option<String>,
     pub routers: Vec<TrafficRouterSourceResponse>,
 }
@@ -226,12 +230,15 @@ pub async fn query_traffic(
             "interface_id must contain between 1 and 255 characters".into(),
         ));
     }
-    let router_id = params.router_id.as_deref().map(str::trim);
-    if router_id.is_some_and(|value| value.is_empty() || value.len() > 64) {
-        return Err(AppError::InvalidData(
-            "router_id must contain between 1 and 64 bytes".into(),
-        ));
+    let router_id = params.router_id.trim();
+    if router_id.is_empty() || router_id.len() > 64 {
+        return Err(AppError::InvalidRequest {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_query",
+            message: "router_id must contain between 1 and 64 bytes".into(),
+        });
     }
+    let router_id = router_id.to_string();
 
     let permit = state
         .traffic_query_limit
@@ -243,7 +250,6 @@ pub async fn query_traffic(
     let traffic_db = state.traffic_db.clone();
     let wan_name = wan_name.map(str::to_string);
     let interface_id = interface_id.map(str::to_string);
-    let router_id = router_id.map(str::to_string);
     let start = params.start;
     let end = params.end;
     let max_points = params.max_points;
@@ -263,7 +269,7 @@ pub async fn query_traffic(
             match traffic_db
                 .query_traffic_history_cancellable(
                     &TrafficHistoryRequest {
-                        router_id: router_id.as_deref(),
+                        router_id: &router_id,
                         selector,
                         from_ms: start,
                         to_ms: end,
@@ -274,12 +280,17 @@ pub async fn query_traffic(
                 .map_err(map_database_error)?
             {
                 TrafficHistoryLookup::RouterNotFound => {
-                    let message = router_id.as_deref().map_or_else(
-                        || "traffic history has not been initialized".into(),
-                        |router_id| format!("selected router '{router_id}' has no traffic history"),
-                    );
+                    let message = format!("selected router '{router_id}' has no traffic history");
                     Err(traffic_not_found(message))
                 }
+                TrafficHistoryLookup::AmbiguousInterface => Err(AppError::InvalidRequest {
+                    status: StatusCode::CONFLICT,
+                    code: "traffic_interface_ambiguous",
+                    message: format!(
+                        "WAN interface name '{}' matches multiple interfaces; use interface_id",
+                        wan_name.as_deref().unwrap_or_default()
+                    ),
+                }),
                 TrafficHistoryLookup::InterfaceNotFound => {
                     let message = if let Some(interface_id) = interface_id.as_deref() {
                         format!("interface '{interface_id}' has no traffic history")
@@ -383,7 +394,7 @@ fn build_traffic_router_sources_response(
     sources: TrafficRouterSources,
 ) -> TrafficRouterSourcesResponse {
     TrafficRouterSourcesResponse {
-        current_router_id: sources.current_router_id,
+        current_router_id: None,
         routers: sources
             .routers
             .into_iter()
@@ -406,6 +417,8 @@ fn router_metadata_response(router: RouterRecord) -> RouterMetadataResponse {
         identity_source: router.identity_source,
         first_seen_at_ms: router.first_seen_at_ms,
         last_seen_at_ms: router.last_seen_at_ms,
+        lifecycle: router.management_state,
+        deleted_at_ms: router.deleted_at_ms,
     }
 }
 
@@ -691,6 +704,8 @@ mod tests {
                 identity_source: "hardware".into(),
                 first_seen_at_ms: 10,
                 last_seen_at_ms: 20,
+                management_state: "managed".into(),
+                deleted_at_ms: None,
             },
             RouterInterfaceRecord {
                 id: 2,
