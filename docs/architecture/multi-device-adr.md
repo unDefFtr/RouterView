@@ -1375,6 +1375,11 @@ explicit `暂无受管设备` / `检测到多台受管设备...` / `受管设备
 without adding a selector. `SettingsView` keeps its single-device config form and
 now words its multi-device notice as a remaining RV-012 navigation limitation.
 
+RV-012 update: `SettingsView` now takes `auto|device|global` scope, lives at
+`/managed-devices/:deviceId/settings` for device configuration, and keeps
+`/settings` for service settings only; the multi-device notice points at the
+selector and directory. See `## RV-012 implementation status`.
+
 ### RV-010 acceptance
 
 | Scenario | Coverage |
@@ -1437,6 +1442,9 @@ absence of a Docker engine in the build environment.
 - **RV-011:** completed; see `## RV-011 implementation status` below.
 - **RV-012:** browser URL/history device context and the device selector and
   navigation surfaces; selection remains in-memory and is lost on reload.
+  Delivered by RV-012 - see `## RV-012 implementation status`: canonical
+  `/managed-devices/:deviceId` routes, the selector, the directory and
+  device-aware navigation now carry that context.
 - **RV-014:** remove `/ws`, and delete the remaining singleton compatibility
   paths and helpers.
 
@@ -1503,6 +1511,11 @@ await, checks the generation after every await, and never re-reads
 `deviceConfig.value` after awaiting. Unmount stops saves and navigation, clears the
 password and invalidates unsent queued device work.
 
+RV-012 update: the selector, canonical device routes and directory now supply
+that navigation, and Settings gained an explicit `global` scope for the service
+page. The editing-leave policy above is unchanged and is stated in
+`## RV-012 implementation status`.
+
 **Deletion and logout wiring.** `frontend/src/App.vue` calls `resetConfigState()`
 before the started guard in `stopApplication`, so logout and session expiry clear
 configuration state even when startup never completed, and its managed-registry
@@ -1558,6 +1571,249 @@ device, browser session, or Compose deployment was exercised: no router, route,
 container or CSS behavior changed, and the only template change (editor
 visibility under a pre-existing registry selection) is covered by the component
 tests, since RV-012 owns the selector.
+
+## RV-012 implementation status
+
+RV-012 exposes the completed multi-device model through normal use: canonical
+device-aware URLs, a compact selector, a managed-device directory with the
+supported management actions, route-owned Dashboard/Traffic/Terminals/Settings
+context, and Settings scopes. It is frontend-only; no backend, schema, REST or
+WebSocket protocol change was required.
+
+**Canonical routes.** `/managed-devices` is the managed-router namespace because
+`/devices` already means discovered terminal clients (ADR C1/D1).
+
+| Path | Name | Component | Meta |
+| --- | --- | --- | --- |
+| `/managed-devices` | `managed-devices` | `ManagedDevicesView.vue` (lazy) | `受管设备`, auth, no wizard gate |
+| `/managed-devices/new` | `managed-device-add` | `ManagedDeviceAddView.vue` (lazy) | `添加受管设备`, auth, `manage_devices` |
+| `/managed-devices/:deviceId` | - | `DeviceRouteLayout.vue` (lazy) | auth, wizard gate, `deviceScoped` |
+| `.../dashboard` | `device-dashboard` | `DashboardView.vue` | `网络概况` |
+| `.../traffic` | `device-traffic` | `TrafficView.vue` | `流量历史` |
+| `.../terminals` | `device-terminals` | `DevicesView.vue` | `终端设备` |
+| `.../settings` | `device-settings` | `SettingsView.vue` (`scope: 'device'`) | `设备设置`, `configure` |
+
+The parent device record redirects its empty path to `device-dashboard` with the
+same `deviceId`. `/settings` stays the global service page (`scope: 'global'`,
+`configure`) and is not a device route. The directory deliberately has no wizard
+gate so a zero-device installation can reach the directory and Add Device.
+
+**Legacy redirects.** `/` (`dashboard`), `/traffic` (`traffic`) and `/devices`
+(`devices`) keep their components and names as fallbacks with
+`meta.legacyDeviceTarget`. `deviceNavigationGuard` force-loads the directory and
+redirects to `device-<target>` only when exactly one managed device exists; zero
+or several devices redirect to `managed-devices`. Selection, recency, list order
+and any default are never used to pick a device. A failed directory read also
+goes to `managed-devices` instead of inventing a target.
+
+**Direction of authority.** Route -> registry -> WebSocket/overrides.
+
+- `stores/deviceRegistry.ts` is the only device-scope authority and never writes
+  a route. `resolveDeviceRoute(deviceId)` owns the URL-to-selection decision:
+  empty/unknown ids classify as `unknown` without a request; a terminal state for
+  the same id is reused so section navigation and history are cheap; every
+  `await` is followed by both a generation and an id check, so a stale
+  completion writes nothing.
+- Resolution order: `ensureLoaded()` (coalesced load), managed -> select,
+  otherwise one forced `load()` to pick up devices created by a wizard or another
+  session, then `fetchManagedDevice` classification: `deleted` lifecycle ->
+  `deleted`, 404 -> `unknown`, 409 `not_managed` -> `history_only`, a managed row
+  the directory still omits -> `error` with
+  `设备列表尚未包含该设备，请重试`, anything else -> `error`. A managed id is never
+  selected outside the registry list.
+- `unknown`, `deleted` and `history_only` clear the selection and suppress the
+  sole-device bootstrap, so an invalid URL never leaves another device live
+  behind it. `deleted` also sets the unavailable notice.
+- `routeDeviceState` reports `deleted` when a route that had already resolved is
+  removed by a later refresh or `removeDevice`; the URL is not rewritten.
+- `ensureLoaded()` returns `ready -> true`, `error -> false` (an explicit
+  `load()` or a forced resolution retries) and otherwise joins the in-flight
+  promise; a guard, App startup and the route shell therefore share one list
+  request instead of aborting each other.
+- App keeps one idempotent `applySelection(deviceId)` guarded by
+  `appliedSelection`; it applies the startup/deep-link selection once after
+  `/ws/v2` connects, evicts the previous device's live buffers, moves the
+  subscription and loads or cancels overrides. A route change alone no longer
+  reloads the registry, so navigation cannot abort a resolution.
+
+**Shell states.** `DeviceRouteLayout.vue` renders the child only for `selected`
+and otherwise one status card with a directory link: resolving, `error` (with
+`重试` forcing a resolution), `unknown`, `deleted` (history is retained) and
+`history_only`.
+
+**Selector and directory.** `DeviceSelector.vue` is a native
+`<select aria-label="选择受管设备">` listing only `registry.devices` (trimmed
+display name, else `设备 <id8>`; full id in `title`). It shows `加载设备…`,
+`暂无受管设备` or a non-selectable `选择受管设备` placeholder in those states,
+never invents a device option, and pushes `device-<current section>` without
+calling `selectDevice`. The RouterOS readiness label (`在线`, `数据已过期`,
+`未连接`, `启动中`, `已停止`, `状态未知`) stays separate from transport state. A
+`管理受管设备` link is always present and the unavailable notice appears as a
+compact warning button while nothing is selected. `useNavigation` derives all
+three section links from the selection (directory when none) and leaves the
+directory unhighlighted. `TopNavbar` passes a `LiveIndicator` title naming the
+exact missing layer.
+
+`ManagedDevicesView.vue` lists the directory with refresh, loading, error and
+empty states, per-row name, short id, onboarding state and readiness. Actions:
+`打开`, `配置` (`configure`), `测试连接` (`manage_devices`, uses the saved
+connection and renders success with model/version or the failure text in that
+row), and `删除` (`manage_devices`) behind one inline `role="alertdialog"`
+confirmation that focuses the confirm button, returns focus to the trigger on
+cancel/Escape and sends nothing before confirmation. Action state, controllers
+and results are keyed by device id, so one pending action never blocks another
+and a removed device aborts its test. A successful delete calls
+`registry.removeDevice` and keeps the directory; `503 device_drain_failed` is
+reported and the registry is refreshed without claiming success. A deletion that
+leaves one unselected device shows the suppressed auto-selection notice.
+
+The supported connectivity operation is testing the saved connection. A
+reconnect action is omitted because no reconnect endpoint exists.
+
+`ManagedDeviceAddView.vue` registers a device with the exact
+`RegisterManagedDeviceRequest` fields (no hardware identity, endpoint or device
+id). It reads only `allow_insecure_router_http` from the service config and falls
+back to HTTPS-only with a notice when that read fails. Validation mirrors the
+wizard (host/username/password byte limits, password <= 1024 bytes, integer port
+1..65535, poll interval 1..30). The connection test binds to a draft generation,
+submit stays disabled until that exact draft succeeded, and any draft change
+invalidates the test. Submit suppresses duplicates, ignores stale completions,
+reloads the registry, selects the created device if visible, and replaces the
+route with `device-dashboard` even when the refresh failed (the route guard then
+retries and classifies). The password is cleared on success, on failure and on
+unmount, and failures render `ApiError.detail.message` in `role="alert"`.
+
+**Settings scopes.** `SettingsView.vue` takes `scope?: 'auto' | 'device' |
+'global'` (default `auto`, the pre-RV-012 behavior). `global` fetches only the
+service config: no `listManagedDevices`, no `fetchManagedDeviceConfig`, no
+`activateDevice`, no device inputs. Its `RouterOS 连接` section states that device
+connections belong to a managed device and links to the selected device's
+`device-settings`, or to the directory when nothing is selected. Theme, probe
+targets, retention, revisions and health stay global. `device` and `auto` keep
+the existing device editor, which still edits the registry selection and never
+re-reads the route after an await.
+
+Editing-leave policy (unchanged from RV-011, now reachable through routes):
+leaving a device settings session — A -> B, directory, global settings, unmount,
+logout, deletion — calls `endDeviceSession`, aborting loads and tests, clearing
+drafts and the password, and invalidating unsent queued patches. Already-sent
+writes stay bound to the captured device id and never update another device's
+form; conflicts reload only the captured device or the service config. A device
+that is deleted ends the editor and no remaining device is promoted.
+
+**Auto-selection.** RV-011's suppression rule is preserved and now exposed as
+`registry.autoSelectionSuppressed`: after any removal, or when a selected id
+disappears, the sole-device bootstrap stays suppressed for the session and the
+directory explains that the surviving device is not selected automatically. The
+Wizard and Settings multi-device notices now point at the selector and directory
+instead of an unimplemented navigation surface.
+
+### RV-012 acceptance
+
+| Behavior | Coverage |
+| --- | --- |
+| Managed detail and DELETE helpers parse, encode the id and classify 404/409/503 | `api/index.test.ts`: `parses managed and deleted detail and classifies unavailable devices`, `deletes one device by encoded id and accepts the empty 204 body`, `propagates a delete failure without claiming success` |
+| A managed deep link selects exactly that device; nothing is reported unavailable before resolution completes | `stores/deviceRegistry.test.ts`: `selects exactly the device named by a managed deep link`, `reports no unavailable state while the resolution is still loading` |
+| Deleted/unknown/history-only classification clears the selection and only `deleted` notifies | `stores/deviceRegistry.test.ts`: `classifies a deleted device, clears the selection and notifies removal`, `classifies an unknown device without selecting anything`, `classifies a history-only device and clears the previous selection` |
+| A managed id missing from the directory is never selected | `stores/deviceRegistry.test.ts`: `never selects a managed device that the directory still omits` |
+| A stale A resolution cannot overwrite B | `stores/deviceRegistry.test.ts`: `ignores a stale A resolution once B started resolving` |
+| Failed loads retry only on a forced resolution; aborted loads stay unresolved | `stores/deviceRegistry.test.ts`: `retries a failed directory load only when the resolution is forced`, `reports an aborted caller load as unresolved instead of selecting` |
+| Removal exposes suppression and the notice; a refresh marks the routed device deleted | `stores/deviceRegistry.test.ts`: `exposes auto-selection suppression and a notice after a removal`, `reports the routed device as deleted when a refresh removes it` |
+| Concurrent startup/guard/recovery loads share one request | `stores/deviceRegistry.test.ts`: `shares one directory request between concurrent ensureLoaded callers` |
+| Legacy paths redirect canonically for one device and to the directory for zero or several | `router/deviceRoutes.test.ts`: `redirects legacy device paths to the canonical URL for one device`, `sends legacy paths to the directory with zero devices`, `never redirects a legacy path from an existing selection with several devices` |
+| A bare device URL opens the dashboard section | `router/deviceRoutes.test.ts`: `redirects a bare device URL to its dashboard section` |
+| A deep link sets the selection; an unknown URL keeps its URL and state; history moves the selection | `router/deviceRoutes.test.ts`: `selects the deep-linked device and keeps an unknown URL with its state`, `follows history between two devices and back to the first` |
+| A deferred directory load resolves only the latest navigation | `router/deviceRoutes.test.ts`: `resolves only the latest device when a deferred directory load completes` |
+| A device deep link survives login as the redirect target; non-device routes release device scope | `router/deviceRoutes.test.ts`: `keeps a device deep link as the login redirect for anonymous sessions`, `releases device scope when a non-device route is opened` |
+| Traffic section navigation moves the selection; a deleted URL is not rewritten | `router/deviceRoutes.test.ts`: `updates the selection when the traffic section moves to another device`, `keeps the deleted device URL and selects nothing else` |
+| The shell renders loading, error+retry, unknown, deleted and history-only states and reveals the child only when selected | `components/layout/DeviceRouteLayout.test.ts`: `renders a resolving status before the store knows the route device`, `retries a failed resolution and renders the child afterwards`, `explains an unknown device and links back to the directory`, `states that history survives after a device is deleted`, `reports a history-only device without device controls`, `renders the child route once the device is selected`, `switches to the deleted status when the selected device is removed` |
+| The selector lists only managed devices, exposes load/empty/unselected states and never selects directly | `components/layout/DeviceSelector.test.ts`: `lists only the managed devices with their trimmed names`, `disables the select while the directory is loading`, `reports an empty directory without inventing an option`, `shows a non-selectable placeholder while nothing is selected`, `pushes the same section for the newly chosen device without selecting it`, `defaults to the dashboard section outside a device route`, `ignores a value that is not a managed device` |
+| Selector readiness text/tone and the removal notice button | `components/layout/DeviceSelector.test.ts`: `shows the RouterOS readiness of the selected device`, `offers the removal notice only while nothing is selected` |
+| Navigation items follow the selection and the directory highlights nothing | `composables/useNavigation.test.ts`: `points every device section at the directory without a selection`, `builds section routes from the selected device`, `maps canonical route names to section ids and leaves others unhighlighted`, `shows settings only for a capability that may configure it` |
+| Startup applies a pre-mount selection once; A -> B -> A moves the subscription without a route rewrite | `App.test.ts`: `applies a registry selection made before mount exactly once`, `moves the subscription with A to B to A and never rewrites the route` |
+| Logout during a pending startup load leaves no subscription and a late load cannot select | `App.test.ts`: `discards a startup load that finished after logout` |
+| Directory empty/viewer/add and row readiness/onboarding rendering | `views/ManagedDevicesView.test.ts`: `offers the add-device path in an empty installation`, `asks a viewer to contact an administrator instead of adding devices`, `lists every device with its readiness and onboarding state` |
+| Per-row test results stay in their row; unrelated actions run independently | `views/ManagedDevicesView.test.ts`: `shows test success and failure in their own rows`, `runs unrelated per-device actions independently` |
+| Delete requires confirmation, clears the selection, never promotes the survivor, reports drain failure, and manages focus | `views/ManagedDevicesView.test.ts`: `deletes only after inline confirmation and never promotes the survivor`, `reports a drain failure and keeps the device listed`, `moves focus to the confirmation and returns it to the trigger on cancel` |
+| Directory load failure retries | `views/ManagedDevicesView.test.ts`: `retries a failed directory load` |
+| Add form validation, exact-draft test requirement, draft invalidation and duplicate-submit suppression | `views/ManagedDeviceAddView.test.ts`: `keeps the draft unusable until every required field is valid`, `requires a successful test of the exact current draft`, `suppresses duplicate submits while the first one is pending` |
+| Registration payload has no hardware field; refresh failure still navigates; password cleared; API error rendered | `views/ManagedDeviceAddView.test.ts`: `registers the canonical draft and opens the created device`, `navigates even when the directory refresh fails`, `shows the API error, keeps the form usable and clears the password` |
+| Add view honours the deployment HTTP policy and the policy-read failure | `views/ManagedDeviceAddView.test.ts`: `keeps plain HTTP disabled when the deployment policy forbids it`, `enables plain HTTP when the deployment policy allows it`, `falls back to HTTPS-only when the deployment policy cannot be read` |
+| Global settings read no device state and link to the device editor or directory | `views/SettingsView.test.ts`: `renders the global page without reading any device state`, `links the global page to the selected device editor`, `keeps global service edits independent while devices exist` |
+| Device scope edits the registry-selected device after A -> B | `views/SettingsView.test.ts`: `edits the registry-selected device in device scope` |
+| Deletion, session clear and unmount end the editor without promoting another device | `views/SettingsView.test.ts`: `ends the editor when the active device is deleted and promotes nothing`, `drops a pending device edit when the session is cleared`, `invalidates unsent device edits when the view unmounts` |
+| Terminals follow the selection and never resurrect the previous device's selection | `views/DevicesView.test.ts`: `renders only the selected device terminals and replaces them on a switch`, `shows no terminals and the scope notice without a selection` |
+| WebSocket, RouterOS and stale-data conditions stay distinguishable | `views/DashboardView.test.ts`: `names a missing WebSocket transport`, `names an unreachable RouterOS device while the transport is up`, `reports stale live data when both layers are up` |
+
+### RV-012 verification
+
+Run from the repository root with Node `24.18.0` and pnpm `10.28.0` (the
+repository pins Node `24.4.0` and pnpm `10.24.0`; the toolchain available here
+differs by patch/minor):
+
+- `pnpm --dir frontend install --frozen-lockfile` - pass, no lockfile change.
+- `pnpm --dir frontend typecheck` - pass (`vue-tsc --noEmit` and the node
+  project).
+- `pnpm --dir frontend test --run` - 33 files, 282 tests passed.
+- `pnpm --dir frontend build` - pass, including the bundle-budget check:
+  899.84 kB JavaScript / 304.42 kB gzip and 356.62 kB CSS / 144.50 kB gzip.
+  The JavaScript budget stays at 900,000 bytes and its headroom is now consumed:
+  the new lazy views (directory 7.3 kB, add view 8.4 kB, route shell 2.4 kB) plus
+  the selector, router and registry code add ~26 kB over the 873.81 kB baseline.
+  No threshold was raised.
+- `git diff --check` - pass.
+- The new views build as separate chunks (`ManagedDevicesView`, `ManagedDeviceAddView`,
+  `DeviceRouteLayout`), and `DeviceSelector` stays inside the shared index chunk
+  with registry-only imports (no dashboard store).
+
+Runtime smoke (no Docker engine here, so no Compose/Caddy deployment): a
+throwaway backend was started from `target/debug/routerview-backend` with a
+temporary database, master key and setup token under `/tmp/rv012-smoke`,
+`PUBLIC_ORIGIN=http://localhost:5173` on port 3001, plus `pnpm dev` on port 5173.
+It was driven with a real Chromium-family browser at 1024x879 and 390x844:
+
+- An anonymous `/managed-devices` deep link landed on
+  `/login?redirect=/managed-devices`, and after login returned to the directory.
+- The empty directory showed `尚未添加受管设备`, the disabled
+  `暂无受管设备` selector and the `添加设备` link; the add form kept submit
+  disabled, reported the failed `192.0.2.1` test (`Router connection failed`) and
+  kept submit disabled afterwards.
+- Two devices created through the REST API rendered as directory rows; the
+  selector listed both, switched to device B and produced
+  `/managed-devices/<B>/dashboard` with device-scoped sidebar links and the
+  `未连接` readiness label.
+- A direct `.../traffic` deep link survived a full reload with the same
+  selection; sidebar section navigation, `back`, `forward` and a selector-driven
+  A -> B switch all landed on the canonical URLs and moved the selection back
+  with history.
+- The row test action rendered `连接失败：Router connection failed` in its own
+  row. The delete dialog showed the mandated copy, focused the confirm button,
+  closed on Escape and returned focus to the trigger; confirming removed the row,
+  showed `已删除受管设备。历史流量仍可查询。` plus
+  `已删除一台设备；剩余设备不会自动选中，请手动选择。`, and left the selector on
+  the placeholder.
+- With one completed device, `/`, `/devices` and `/traffic` redirected to
+  `.../dashboard`, `.../terminals` and `.../traffic`; with two devices they
+  redirected to `/managed-devices`.
+- The deleted device URL kept its address and rendered `受管设备已删除` with the
+  history copy; an unknown id rendered `受管设备不存在`.
+- `/settings` rendered only global sections with the device-connection notice and
+  a `/managed-devices` link, while `.../settings` for device B prefilled its host,
+  name and poll interval.
+- At 390x844 the directory collapsed to one column with wrapped actions, no
+  horizontal overflow, and the selector capped at 120 px.
+
+No backend command was run because no backend file changed. Compose, Caddy and
+GHCR verification remain unavailable without a container engine.
+
+### Remaining work after RV-012
+
+- **RV-013:** the remaining multi-device integration work defined by the
+  dependency-ordered issue list below (aggregate/topology decisions and any
+  remaining compatibility surface).
+- **RV-014:** remove `/ws` and the remaining singleton compatibility paths,
+  helpers and legacy device redirects, which also recovers JavaScript budget
+  headroom.
 
 ## Verification of the original RV-002 ADR
 
