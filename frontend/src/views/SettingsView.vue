@@ -31,6 +31,12 @@ const registry = useDeviceRegistryStore();
 const { routerosConnected } = storeToRefs(dashboardStore);
 const { isPortrait } = useViewport();
 
+const props = withDefaults(defineProps<{ scope?: 'auto' | 'device' | 'global' }>(), {
+  scope: 'auto',
+});
+// /settings is the global service page: it never reads or edits a device.
+const globalScope = computed(() => props.scope === 'global');
+
 // ── Connection status ─────────────────────────────────────
 
 const health = ref<HealthResponse | null>(null);
@@ -89,7 +95,14 @@ const activeDeviceId = computed<string | null>(() => {
   return knownDevices.value.length === 1 ? knownDevices.value[0].device_id : null;
 });
 const multiDeviceNotice =
-  '检测到多个受管设备。完整的设备选择与切换导航（RV-012）尚未交付；本页不提供连接设置编辑，也不会自动选择设备。';
+  '检测到多个受管设备。请从设备选择器或受管设备页面打开目标设备后编辑其连接设置；本页不会自动选择设备。';
+// The global page points at the device editor instead of embedding one.
+const deviceSettingsTarget = computed(() => {
+  const deviceId = registry.selectedDeviceId;
+  return deviceId === null
+    ? { name: 'managed-devices' }
+    : { name: 'device-settings', params: { deviceId } };
+});
 
 const deviceSession = createConfigEditSessionTracker();
 let deviceLoadController: AbortController | null = null;
@@ -155,6 +168,7 @@ async function activateDevice(
   deviceId: string | null,
   options: { force?: boolean } = {},
 ): Promise<void> {
+  if (globalScope.value) return;
   const current = deviceSession.current();
   const alreadyActive = deviceId === null ? current === null : current?.deviceId === deviceId;
   if (!(options.force ?? false) && alreadyActive) return;
@@ -191,6 +205,16 @@ async function loadConfig(): Promise<boolean> {
   configLoading.value = true;
   serviceError.value = null;
   try {
+    if (globalScope.value) {
+      // /settings owns service settings only: no device directory read, no
+      // device configuration request, and no device activation.
+      const service = await fetchServiceConfig(controller.signal);
+      if (generation !== serviceLoadGeneration || controller.signal.aborted) return false;
+      config.value = service;
+      devices.value = [];
+      deviceConfig.value = null;
+      return true;
+    }
     const [service, list] = await Promise.all([
       fetchServiceConfig(controller.signal),
       listManagedDevices(controller.signal),
@@ -644,7 +668,15 @@ onUnmounted(() => {
           <span v-if="configLoading || deviceConfigLoading" class="section-hint">加载中...</span>
         </div>
 
-        <p v-if="deviceMode === 'empty'" class="field-hint">
+        <template v-if="globalScope">
+          <p class="field-hint" role="status">
+            设备连接、名称与凭据属于具体受管设备。
+          </p>
+          <RouterLink class="settings-device-link" :to="deviceSettingsTarget">
+            在设备设置中编辑连接参数
+          </RouterLink>
+        </template>
+        <p v-else-if="deviceMode === 'empty'" class="field-hint">
           尚未配置受管设备。创建第一个设备后，此处会显示连接设置。
         </p>
         <p v-else-if="deviceMode === 'multiple' && !activeDeviceId" class="field-hint" role="status">
@@ -807,7 +839,7 @@ onUnmounted(() => {
 
         <template v-if="config">
           <div class="field-group">
-            <div v-if="deviceConfig" class="field">
+            <div v-if="!globalScope && deviceConfig" class="field">
               <label class="field-label" for="settings-poll-interval">设备轮询间隔 (秒)</label>
               <div class="field-control">
                 <input
@@ -825,7 +857,7 @@ onUnmounted(() => {
               </div>
               <span class="field-hint">数据采集频率，1–30 秒。越低越实时但 RouterOS 负载更大。</span>
             </div>
-            <p v-else class="field-hint" role="status">
+            <p v-else-if="!globalScope" class="field-hint" role="status">
               {{ deviceMode === 'multiple'
                 ? multiDeviceNotice
                 : '尚未配置受管设备，轮询间隔在设备创建后设置。' }}
@@ -1169,6 +1201,25 @@ onUnmounted(() => {
 .field-hint {
   font-size: 0.68rem;
   color: var(--color-text-muted);
+}
+
+.settings-device-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  margin-top: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--border-radius-sm);
+  background: var(--color-bg-input);
+  color: var(--color-accent);
+  font-size: 0.8rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.settings-device-link:hover {
+  background: var(--color-bg-hover);
 }
 
 .restart-hint {

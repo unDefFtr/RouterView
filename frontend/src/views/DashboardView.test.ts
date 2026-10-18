@@ -132,3 +132,55 @@ describe('DashboardView device scope', () => {
     expect(wrapper.find('select').exists()).toBe(false);
   });
 });
+
+describe('DashboardView connection banner', () => {
+  beforeEach(() => {
+    pinia = createPinia();
+    setActivePinia(pinia);
+  });
+
+  function selectDeviceA(): void {
+    const registry = useDeviceRegistryStore();
+    registry.devices = [managedDevice('device-a')];
+    registry.state = 'ready';
+    expect(registry.selectDevice('device-a')).toBe(true);
+  }
+
+  it('names a missing WebSocket transport', () => {
+    selectDeviceA();
+    useDashboardStore().wsConnected = false;
+
+    const wrapper = mountView();
+
+    expect(wrapper.get('.connection-banner').text()).toContain('WebSocket 未连接');
+  });
+
+  it('names an unreachable RouterOS device while the transport is up', () => {
+    selectDeviceA();
+    const dashboard = useDashboardStore();
+    dashboard.wsConnected = true;
+    dashboard.applyConnectionStatus('device-a', false, null);
+
+    const wrapper = mountView();
+
+    const banner = wrapper.get('.connection-banner');
+    expect(banner.text()).toContain('RouterOS 未连接');
+    expect(banner.text()).not.toContain('WebSocket 未连接');
+  });
+
+  it('reports stale live data when both layers are up', () => {
+    selectDeviceA();
+    const dashboard = useDashboardStore();
+    dashboard.applySnapshot('device-a', {
+      ...snapshot(),
+      timestamp: '2020-01-01T00:00:00Z',
+    });
+    dashboard.wsConnected = true;
+
+    const wrapper = mountView();
+
+    const banner = wrapper.get('.connection-banner');
+    expect(banner.text()).toContain('实时数据已过期');
+    expect(banner.text()).not.toContain('RouterOS 未连接');
+  });
+});

@@ -268,7 +268,7 @@ async function loadCurrentConfig(generation: number): Promise<void> {
     return;
   }
   if (registry.length > 1) {
-    wizardUnavailable.value = '检测到多个受管设备。设备选择与切换（RV-010/RV-012）交付前，向导不会自动选择设备。';
+    wizardUnavailable.value = '检测到多个受管设备。请在受管设备页面选择设备并编辑其配置；向导不会自动选择设备。';
     return;
   }
   if (registry[0].onboarding_complete) {

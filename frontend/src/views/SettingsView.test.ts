@@ -664,3 +664,167 @@ describe('SettingsView device edit sessions', () => {
     expect(passwordValue(wrapper)).toBe('');
   });
 });
+
+describe('SettingsView route scope', () => {
+  function scopedMount(scope: 'auto' | 'device' | 'global', deviceIds: string[], selected: string | null) {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const registry = useDeviceRegistryStore();
+    registry.devices = deviceIds.map(deviceId => deviceSummaryFixture({
+      device_id: deviceId,
+    })) as unknown as ManagedDeviceSummary[];
+    registry.state = 'ready';
+    if (selected !== null) registry.selectDevice(selected);
+    const wrapper = mount(SettingsView, {
+      props: { scope },
+      global: {
+        plugins: [pinia],
+        stubs: {
+          FeatherIcon: true,
+          ProbeTargetEditor: true,
+          RouterLink: {
+            props: ['to'],
+            template: '<a class="router-link" :data-name="to && to.name" :data-params="JSON.stringify(to && to.params)"><slot /></a>',
+          },
+        },
+      },
+    });
+    return { wrapper, registry };
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    apiMocks.fetchServiceConfig.mockReset();
+    apiMocks.fetchHealth.mockReset();
+    apiMocks.fetchManagedDeviceConfig.mockReset();
+    apiMocks.listManagedDevices.mockReset();
+    apiMocks.updateManagedDeviceConfig.mockReset();
+    apiMocks.invalidateQueuedManagedDeviceConfig.mockReset();
+    apiMocks.updateServiceConfig.mockReset();
+    apiMocks.testManagedDeviceDraft.mockReset();
+    apiMocks.fetchHealth.mockResolvedValue({ status: 'ok', version: '0.2.0' });
+    apiMocks.fetchServiceConfig.mockResolvedValue(serviceFixture());
+    apiMocks.listManagedDevices.mockResolvedValue([
+      deviceSummaryFixture({ device_id: 'device-a' }),
+      deviceSummaryFixture({ device_id: 'device-b' }),
+    ]);
+    apiMocks.fetchManagedDeviceConfig.mockImplementation((deviceId: string) => Promise.resolve(
+      deviceId === 'device-b'
+        ? deviceConfigFixture({ device_id: 'device-b', router_host: '10.0.0.2' })
+        : deviceConfigFixture({ device_id: 'device-a', router_host: '10.0.0.1' }),
+    ));
+    apiMocks.updateServiceConfig.mockResolvedValue({
+      saved: ['probe_interval_secs'], requires_restart: [], revision: 5,
+    });
+  });
+
+  it('renders the global page without reading any device state', async () => {
+    const { wrapper } = scopedMount('global', ['device-a', 'device-b'], null);
+    await flushPromises();
+
+    expect(apiMocks.listManagedDevices).not.toHaveBeenCalled();
+    expect(apiMocks.fetchManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(wrapper.find('#settings-router-host').exists()).toBe(false);
+    expect(wrapper.find('#settings-router-password').exists()).toBe(false);
+    expect(wrapper.find('#settings-poll-interval').exists()).toBe(false);
+    expect(wrapper.find('button.btn-secondary').exists()).toBe(false);
+    expect(wrapper.text()).toContain('设备连接、名称与凭据属于具体受管设备');
+    expect(wrapper.text()).toContain('主题');
+    expect(wrapper.find('#settings-probe-interval').exists()).toBe(true);
+    expect(wrapper.get('.settings-device-link').attributes('data-name')).toBe('managed-devices');
+  });
+
+  it('links the global page to the selected device editor', async () => {
+    const { wrapper } = scopedMount('global', ['device-a', 'device-b'], 'device-b');
+    await flushPromises();
+
+    const link = wrapper.get('.settings-device-link');
+    expect(link.attributes('data-name')).toBe('device-settings');
+    expect(link.attributes('data-params')).toContain('device-b');
+    expect(apiMocks.fetchManagedDeviceConfig).not.toHaveBeenCalled();
+  });
+
+  it('keeps global service edits independent while devices exist', async () => {
+    const { wrapper } = scopedMount('global', ['device-a'], 'device-a');
+    await flushPromises();
+    vi.useFakeTimers();
+
+    await wrapper.get('#settings-probe-interval').setValue('90');
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+
+    expect(apiMocks.updateServiceConfig).toHaveBeenCalledWith({ probe_interval_secs: 90 });
+    expect(apiMocks.updateManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(apiMocks.testManagedDeviceDraft).not.toHaveBeenCalled();
+  });
+
+  it('edits the registry-selected device in device scope', async () => {
+    const { wrapper, registry } = scopedMount('device', ['device-a', 'device-b'], 'device-a');
+    await flushPromises();
+
+    await wrapper.get('#settings-router-password').setValue('a-secret');
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.1');
+
+    registry.selectDevice('device-b');
+    await flushPromises();
+
+    expect((wrapper.get('#settings-router-host').element as HTMLInputElement).value)
+      .toBe('10.0.0.2');
+    expect((wrapper.get('#settings-router-password').element as HTMLInputElement).value).toBe('');
+    expect(apiMocks.fetchManagedDeviceConfig).toHaveBeenLastCalledWith(
+      'device-b',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('ends the editor when the active device is deleted and promotes nothing', async () => {
+    const { wrapper, registry } = scopedMount('device', ['device-a', 'device-b'], 'device-a');
+    await flushPromises();
+
+    await wrapper.get('#settings-router-password').setValue('a-secret');
+    registry.removeDevice('device-a');
+    await flushPromises();
+
+    expect(registry.selectedDeviceId).toBeNull();
+    expect(wrapper.find('#settings-router-host').exists()).toBe(false);
+    expect(wrapper.find('#settings-router-password').exists()).toBe(false);
+    expect(apiMocks.invalidateQueuedManagedDeviceConfig).toHaveBeenCalledWith('device-a');
+    expect(apiMocks.fetchManagedDeviceConfig).not.toHaveBeenCalledWith(
+      'device-b',
+      expect.anything(),
+    );
+  });
+
+  it('drops a pending device edit when the session is cleared', async () => {
+    const { wrapper, registry } = scopedMount('device', ['device-a'], 'device-a');
+    await flushPromises();
+
+    await wrapper.get('#settings-router-password').setValue('a-secret');
+    vi.useFakeTimers();
+    await wrapper.get('#settings-poll-interval').setValue('9');
+    registry.clear();
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+
+    expect(apiMocks.updateManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(apiMocks.invalidateQueuedManagedDeviceConfig).toHaveBeenCalledWith('device-a');
+    expect(wrapper.find('#settings-router-password').exists()).toBe(false);
+  });
+
+  it('invalidates unsent device edits when the view unmounts', async () => {
+    const { wrapper } = scopedMount('device', ['device-a'], 'device-a');
+    await flushPromises();
+
+    await wrapper.get('#settings-router-password').setValue('a-secret');
+    vi.useFakeTimers();
+    await wrapper.get('#settings-poll-interval').setValue('9');
+    wrapper.unmount();
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+
+    expect(apiMocks.updateManagedDeviceConfig).not.toHaveBeenCalled();
+    expect(apiMocks.invalidateQueuedManagedDeviceConfig).toHaveBeenCalledWith('device-a');
+  });
+});
