@@ -8,6 +8,13 @@ fn fixture() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     schema::create_pre_registry_fixture(&conn, 7).unwrap();
+    populate_legacy_fixture(&conn, &SecretCipher::from_bytes([7; 32]));
+    conn
+}
+
+/// Legacy v7 content shared by the in-memory import tests and the on-disk
+/// upgrade rehearsal, including the encrypted single-device credential.
+fn populate_legacy_fixture(conn: &Connection, cipher: &SecretCipher) {
     conn.execute_batch("INSERT INTO config VALUES('instance_id','fixture-instance'),('config_revision','9'),('theme','dark'),('router_host','ROUTER.LOCAL.'),('router_username','db-user'),('wizard_completed','true');
         INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms) VALUES(42,'opaque/router:legacy','router.local','fallback',1,2),(43,'other-history','other.local','fallback',1,2);
         INSERT INTO router_interfaces(id,router_id,interface_key,name,kind,first_seen_at_ms,last_seen_at_ms) VALUES(77,42,'wan:opaque','ether1','wan',1,2);
@@ -16,12 +23,54 @@ fn fixture() -> Connection {
         INSERT INTO traffic_gaps(id,router_id,interface_id,started_at_ms,ended_at_ms,reason,details,created_at_ms) VALUES(303,42,77,200,300,'fixture-gap','opaque',301);
         INSERT INTO counter_checkpoints(router_id,interface_id,rx_counter,tx_counter,observed_at_ms,reboot_marker) VALUES(42,77,'18446744073709551610','9007199254740993',400,'boot');
         INSERT INTO device_overrides VALUES('AA:BB:CC:DD:EE:FF','NAS','server',123);").unwrap();
-    let cipher = SecretCipher::from_bytes([7; 32]);
     let secret = cipher
         .encrypt("fixture-instance", "router_password", b"stored-password")
         .unwrap();
     conn.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id) VALUES('router_password',?1,?2,?3)",params![secret.ciphertext,secret.nonce,secret.key_id]).unwrap();
+}
+
+/// The same legacy fixture on a real file so backup, restore, and migration
+/// can be exercised against the paths production uses.
+fn on_disk_legacy_fixture(path: &Path, cipher: &SecretCipher) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    schema::create_pre_registry_fixture(&conn, 7).unwrap();
+    populate_legacy_fixture(&conn, cipher);
     conn
+}
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "routerview-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-wal", path.display()))
+}
+
+fn assert_no_plaintext_credential(text: &str) {
+    assert!(
+        !text.contains("stored-password"),
+        "error leaked the stored credential: {text}"
+    );
 }
 fn rows(c: &Connection, table: &str) -> Vec<Vec<Value>> {
     let mut stmt = c
@@ -337,4 +386,295 @@ fn deletion_and_replay_never_restore_credentials_from_environment() {
             .unwrap(),
         1
     );
+}
+
+/// RV-013: rehearse the documented upgrade, backup, restore, and rollback path
+/// against real files, including a WAL source snapshot and a failed upgrade
+/// under the wrong master key.
+#[test]
+fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
+    let directory = TestDirectory::new("rv013-rehearsal");
+    let source = directory.join("legacy.db");
+    let key_path = directory.join("master-key");
+    let wrong_key_path = directory.join("wrong-key");
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+    std::fs::write(&wrong_key_path, [8u8; 32]).unwrap();
+    let cipher = SecretCipher::from_file(&key_path).unwrap();
+    let wrong = SecretCipher::from_file(&wrong_key_path).unwrap();
+
+    // 1. A v7 source whose committed frames are still only in the WAL.
+    let writer = on_disk_legacy_fixture(&source, &cipher);
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    writer
+        .execute("INSERT INTO config VALUES('backup_marker','present')", [])
+        .unwrap();
+    assert!(
+        std::fs::metadata(wal_path(&source)).unwrap().len() > 0,
+        "the fixture must keep uncheckpointed WAL frames"
+    );
+
+    // 2. The online backup captures committed WAL state without touching it.
+    let pre_upgrade = directory.join("pre-upgrade.db");
+    let artifact = backup_database(&source, &pre_upgrade).unwrap();
+    assert_eq!(artifact.user_version, 7);
+    assert_eq!(
+        Connection::open(&pre_upgrade)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM config WHERE key='backup_marker'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "present"
+    );
+    assert_eq!(
+        schema::user_version(&Connection::open(&source).unwrap()).unwrap(),
+        7
+    );
+    drop(writer);
+
+    // 3. Restore the snapshot and run the production migration on the copy.
+    let preserved = |path: &Path| -> Vec<Vec<Vec<Value>>> {
+        let conn = Connection::open(path).unwrap();
+        [
+            "router_interfaces",
+            "traffic_samples",
+            "traffic_rollups",
+            "traffic_gaps",
+            "counter_checkpoints",
+        ]
+        .iter()
+        .map(|table| rows(&conn, table))
+        .collect()
+    };
+    let upgrade = directory.join("upgrade.db");
+    restore_database(
+        &upgrade,
+        &pre_upgrade,
+        Some(directory.0.as_path()),
+        Some(&cipher),
+    )
+    .unwrap();
+    let before_migration = preserved(&upgrade);
+    let report = migrate_database(
+        &upgrade,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &cipher,
+    )
+    .unwrap();
+    assert_eq!((report.from_version, report.to_version), (7, 8));
+    assert!(
+        report
+            .backup
+            .as_ref()
+            .is_some_and(|backup| backup.path.exists()),
+        "migration must keep a verified pre-migration backup"
+    );
+    assert_eq!(preserved(&upgrade), before_migration);
+
+    let conn = Connection::open(&upgrade).unwrap();
+    assert_eq!(schema::user_version(&conn).unwrap(), 8);
+    assert_eq!(
+        conn.query_row("SELECT router_id FROM managed_import_completion", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    let states: Vec<(i64, String)> = conn
+        .prepare("SELECT id,management_state FROM routers ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        states,
+        vec![
+            (42, "managed".to_string()),
+            (43, "history_only".to_string())
+        ]
+    );
+    assert_eq!(
+        conn.query_row("SELECT router_id,mac FROM device_overrides", [], |r| Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?
+        )))
+        .unwrap(),
+        (42, "aa:bb:cc:dd:ee:ff".to_string())
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM device_overrides WHERE router_id=43",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT username,revision FROM managed_device_config WHERE router_id=42",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        ("db-user".to_string(), 9)
+    );
+    let slot = device_password_slot("opaque/router:legacy");
+    let secrets: Vec<String> = conn
+        .prepare("SELECT name FROM encrypted_secrets ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(secrets, vec![slot.clone()]);
+    let stored = conn
+        .query_row(
+            "SELECT ciphertext,nonce,key_id FROM encrypted_secrets WHERE name=?1",
+            [&slot],
+            |r| {
+                Ok(EncryptedSecret {
+                    ciphertext: r.get(0)?,
+                    nonce: r.get(1)?,
+                    key_id: r.get(2)?,
+                })
+            },
+        )
+        .unwrap();
+    assert!(cipher.decrypt("fixture-instance", &slot, &stored).unwrap() == b"stored-password");
+    drop(conn);
+
+    // 4. Re-running the migration is a no-op without a second backup.
+    let counts = check_database(&upgrade).unwrap().table_counts;
+    let rerun = migrate_database(
+        &upgrade,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &cipher,
+    )
+    .unwrap();
+    assert_eq!(rerun.from_version, 8);
+    assert!(rerun.backup.is_none());
+    assert_eq!(check_database(&upgrade).unwrap().table_counts, counts);
+
+    // 5. Startup uses the imported device only and never resurrects history.
+    let mut env = Config::test_defaults();
+    env.router_host = "198.51.100.7".into();
+    env.router_password = "deployment-secret-that-must-be-ignored".into();
+    let db = TrafficDb::open_for_bootstrap(&upgrade).unwrap();
+    db.instance_id().unwrap();
+    ConfigStore::load(&db, &env, &cipher).unwrap();
+    assert_eq!(
+        db.legacy_device_id().unwrap().as_deref(),
+        Some("opaque/router:legacy")
+    );
+    let first = db
+        .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].device_id, "opaque/router:legacy");
+    assert_eq!(first[0].binding.router_id, 42);
+    assert_eq!(first[0].config.username, "db-user");
+    assert!(first[0].config.password.as_deref() == Some(&b"stored-password"[..]));
+    let second = db
+        .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
+        .unwrap();
+    // The import consumed generation 1, so each startup acquires the next one.
+    assert_eq!(first[0].binding.runtime_generation, 2);
+    assert_eq!(second[0].binding.runtime_generation, 3);
+    {
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT management_state FROM routers WHERE id=43",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "history_only"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM managed_device_config WHERE router_id=43",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    drop(db);
+
+    // 6. A wrong master key aborts the upgrade and restores the v7 database.
+    let failed = directory.join("failed.db");
+    restore_database(
+        &failed,
+        &pre_upgrade,
+        Some(directory.0.as_path()),
+        Some(&cipher),
+    )
+    .unwrap();
+    let v7_snapshot = snapshot(&Connection::open(&failed).unwrap());
+    let error = migrate_database(
+        &failed,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &wrong,
+    )
+    .unwrap_err();
+    assert_no_plaintext_credential(&error.to_string());
+    assert_eq!(check_database(&failed).unwrap().user_version, 7);
+    assert!(snapshot(&Connection::open(&failed).unwrap()) == v7_snapshot);
+
+    // 7. A missing key file is never silently replaced by a fresh key.
+    assert!(SecretCipher::from_file(directory.join("missing-key")).is_err());
+
+    // 8. Restoring over the failed database keeps a recovery copy of it.
+    let restored = restore_database(
+        &failed,
+        &pre_upgrade,
+        Some(directory.0.as_path()),
+        Some(&cipher),
+    )
+    .unwrap();
+    let recovery = restored
+        .recovery_backup
+        .expect("restore must preserve the replaced database");
+    assert!(recovery.path.exists());
+    assert!(snapshot(&Connection::open(&recovery.path).unwrap()) == v7_snapshot);
+    assert_eq!(check_database(&failed).unwrap().user_version, 7);
+    assert!(snapshot(&Connection::open(&failed).unwrap()) == v7_snapshot);
+    let db = TrafficDb::open_for_bootstrap(&failed).unwrap();
+    assert_eq!(verify_key(&db, &cipher).unwrap().secrets_verified, 1);
+    let wrong_error = verify_key(&db, &wrong).unwrap_err();
+    assert_no_plaintext_credential(&wrong_error.to_string());
+    drop(db);
+
+    // 9. The restored original is still upgradable with the matching key.
+    let retried = migrate_database(
+        &failed,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &cipher,
+    )
+    .unwrap();
+    assert_eq!(retried.to_version, 8);
+    assert_eq!(check_database(&failed).unwrap().user_version, 8);
+
+    // 10. No artifact on disk carries the plaintext credential.
+    for path in [&pre_upgrade, &upgrade, &failed] {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            !bytes
+                .windows(b"stored-password".len())
+                .any(|window| window == b"stored-password"),
+            "plaintext credential found in {}",
+            path.display()
+        );
+    }
 }

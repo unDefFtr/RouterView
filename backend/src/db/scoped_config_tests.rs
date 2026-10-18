@@ -530,3 +530,113 @@ fn registration_rejects_invalid_connection_metadata() {
         )
         .is_err());
 }
+
+struct TempDirectory(PathBuf);
+
+impl TempDirectory {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "routerview-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// RV-013: a restarted multi-device installation keeps both devices, their
+/// scoped credentials, and the original empty-import completion row even when
+/// the deployment still carries legacy connection variables.
+#[test]
+fn restart_of_a_two_device_database_does_not_reimport_legacy_state() {
+    let directory = TempDirectory::new("two-device-restart");
+    let path = directory.join("routerview.db");
+    let cipher = SecretCipher::from_bytes([17; 32]);
+
+    let completion = {
+        let db = TrafficDb::open(&path).unwrap();
+        let first = encrypt(&cipher, &db, "device/A", b"password-a");
+        let second = encrypt(&cipher, &db, "device/B", b"password-b");
+        db.register_managed_device("device/A", None, &connection("192.0.2.1"), &first, 10)
+            .unwrap();
+        db.register_managed_device("device/B", None, &connection("192.0.2.2"), &second, 20)
+            .unwrap();
+        assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
+        let completion = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT router_id,no_device,completed_at_ms
+                 FROM managed_import_completion WHERE id=1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(completion.0, None, "an empty import stays empty");
+        completion
+    };
+
+    let db = TrafficDb::open_for_bootstrap(&path).unwrap();
+    let mut env = Config::test_defaults();
+    env.legacy_connection_intent = true;
+    env.router_host = "198.51.100.9".into();
+    env.router_password = "must-not-reload".into();
+    ConfigStore::load(&db, &env, &cipher).unwrap();
+
+    assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
+    let runtime = db
+        .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
+        .unwrap();
+    let identities: Vec<(&str, &str)> = runtime
+        .iter()
+        .map(|device| (device.device_id.as_str(), device.config.host.as_str()))
+        .collect();
+    assert_eq!(
+        identities,
+        vec![("device/A", "192.0.2.1"), ("device/B", "192.0.2.2")]
+    );
+    assert!(runtime[0].config.password.as_deref() == Some(&b"password-a"[..]));
+    assert!(runtime[1].config.password.as_deref() == Some(&b"password-b"[..]));
+
+    let after = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT router_id,no_device,completed_at_ms
+             FROM managed_import_completion WHERE id=1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(after, completion);
+
+    let devices = db.list_managed_devices().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices
+        .iter()
+        .all(|device| device.management_state == "managed"));
+}
