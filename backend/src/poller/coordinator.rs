@@ -1838,6 +1838,92 @@ mod tests {
             harness.shutdown().await;
         }
     }
+
+    /// Every eligible managed device is scheduled from the durable startup list.
+    /// A configured history-only source is never activated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn startup_activates_every_configured_managed_device() {
+        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
+        let instance_id = db.instance_id().unwrap();
+        let cipher = crate::secrets::SecretCipher::from_bytes([21; 32]);
+
+        for (device_id, host) in [("device/A", "fake-a"), ("device/B", "fake-b")] {
+            let secret = cipher
+                .encrypt(
+                    &instance_id,
+                    &crate::secrets::device_password_slot(device_id),
+                    b"password",
+                )
+                .unwrap();
+            let connection = crate::db::device_config::ManagedDeviceConnection {
+                router_type: "routeros".into(),
+                host: host.into(),
+                port: 443,
+                scheme: "https".into(),
+                username: "admin".into(),
+                accept_invalid_certs: false,
+                poll_interval_secs: 1,
+            };
+            db.register_managed_device(device_id, None, &connection, &secret, 10)
+                .unwrap();
+        }
+        // A history-only row keeps its configuration but must not be scheduled.
+        db.test_connection()
+            .execute_batch(
+                "INSERT INTO routers(internal_uuid,fallback_target,identity_source,
+                     first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation)
+                 VALUES('device/C','fake-c','fallback',1,1,'history_only',0);
+                 INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,
+                     username,accept_invalid_certs,poll_interval_secs)
+                 SELECT id,'routeros','fake-c',443,'https','admin',0,1
+                 FROM routers WHERE internal_uuid='device/C';",
+            )
+            .unwrap();
+
+        let runtime = db
+            .list_managed_runtime_devices(true, &instance_id, &cipher)
+            .unwrap();
+        let ids: Vec<&str> = runtime
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(ids, ["device/A", "device/B"]);
+        let router_ids: Vec<i64> = runtime
+            .iter()
+            .map(|device| device.binding.router_id)
+            .collect();
+        let specs = runtime
+            .into_iter()
+            .map(|device| {
+                DeviceRuntimeSpec::from_device_config(
+                    device.device_id,
+                    device.binding,
+                    &device.config,
+                    false,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let device_a = FakeDevice::new("fake-a", "serial-a");
+        let device_b = FakeDevice::new("fake-b", "serial-b");
+        let devices = Arc::new(Mutex::new(HashMap::from([
+            ("fake-a".to_string(), device_a.clone()),
+            ("fake-b".to_string(), device_b.clone()),
+        ])));
+        let (options, _batches) = drain_options(Duration::from_secs(2));
+        let harness = start_harness(db.clone(), devices, specs, options);
+
+        wait_ready(&harness.control, "device/A").await;
+        wait_ready(&harness.control, "device/B").await;
+        wait_fetches(&device_a, 1).await;
+        wait_fetches(&device_b, 1).await;
+        for router_id in router_ids {
+            wait_until(|| router_sample_count(&db, router_id) > 0).await;
+        }
+        harness.shutdown().await;
+    }
+
     fn drain_options(drain_timeout: Duration) -> (CoordinatorOptions, Arc<AtomicUsize>) {
         let (mut options, batches) = fast_options();
         options.drain_timeout = drain_timeout;

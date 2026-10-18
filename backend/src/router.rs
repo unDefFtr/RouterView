@@ -2746,6 +2746,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn terminal_override_publishes_only_the_scoped_device_snapshot() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let a = register(&client, &server, &admin, "192.0.2.120").await;
+        let b = register(&client, &server, &admin, "192.0.2.121").await;
+        let a_id = a["device_id"].as_str().unwrap().to_string();
+        let b_id = b["device_id"].as_str().unwrap().to_string();
+        publish_snapshot(&server, &a_id, "a-state").await;
+        publish_snapshot(&server, &b_id, "b-state").await;
+
+        // One socket per device, each subscribed only to its own device.
+        let mut socket_a = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket_a,
+            json!({"type": "subscribe", "device_id": a_id, "subscription_id": "a1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut socket_a).await["type"], "snapshot");
+        let mut socket_b = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket_b,
+            json!({"type": "subscribe", "device_id": b_id, "subscription_id": "b1"}),
+        )
+        .await;
+        assert_eq!(next_json(&mut socket_b).await["type"], "snapshot");
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={a_id}"),
+            json!({"custom_name": "A-name"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let frame = next_json(&mut socket_a).await;
+        assert_eq!(frame["type"], "snapshot");
+        assert_eq!(frame["device_id"], a_id.as_str());
+        assert_eq!(frame["subscription_id"], "a1");
+        assert_quiet(&mut socket_b).await;
+
+        let (status, body) = put_override(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={b_id}"),
+            json!({"custom_name": "B-name"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let frame = next_json(&mut socket_b).await;
+        assert_eq!(frame["type"], "snapshot");
+        assert_eq!(frame["device_id"], b_id.as_str());
+        assert_eq!(frame["subscription_id"], "b1");
+        assert_quiet(&mut socket_a).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v2_revoked_session_closes_the_socket() {
         let _override = crate::ws::session_v2::revalidate_override::Guard::set(20);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
