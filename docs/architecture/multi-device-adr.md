@@ -1,6 +1,7 @@
 # RV-002: Managed-device identity, runtime isolation, and client contracts
 
-- Status: Proposed; decisions selected for implementation planning, not implemented.
+- Status: Accepted; RV-003 through RV-012 implemented. RV-013 operational
+  rehearsal complete; RV-014 cutover pending.
 - Date: 2026-10-17.
 - Input: [RV-001](../multi-device-architecture.md).
 - Source baseline: `c6a5563`. Inspected checkout `c9a6690` adds RV-001 only;
@@ -59,13 +60,17 @@ source of truth and must be updated by the implementation issues.
   matching backend/Caddy images. Never let an older binary open a newer schema.
 - **R1 - rollback after new writes:** retain a verified new-schema backup and its
   key first. Restoring the pre-upgrade pair discards post-upgrade changes; obtain
-  explicit operator acceptance of that loss. A compatibility export can salvage
-  one explicitly selected router, not represent a multi-device installation.
-  Extend and rehearse that projection before shipping; never merge device
-  streams or flatten colliding MAC overrides. Current `db export-legacy FILE`
-  is not a multi-device downgrade. Export excludes credentials/authentication;
-  recreate them on the old release. Exact-history fidelity is not guaranteed by
-  a legacy projection. Retain the full new-schema backup for recovery.
+  explicit operator acceptance of that loss. `db export-legacy FILE --router
+  DEVICE_ID` salvages exactly one explicitly selected device. It requires
+  `--router` whenever the database holds more than one router identity,
+  projects only that device's exact samples, minute rollups, quality rows and
+  MAC overrides, and omits unscoped legacy rows and every other device's
+  overrides instead of merging them; schema versions below 4 reject `--router`,
+  and versions below 8 cannot attribute their single global override table, so
+  multi-router exports from them omit overrides. Export excludes credentials and
+  authentication; recreate them on the old release. Exact-history fidelity is
+  not guaranteed by a legacy projection. Retain the full new-schema backup for
+  recovery.
 - **R2 - application rollback:** rollback backend and its bundled frontend/Caddy
   together. Reverting a UI commit or a worker implementation is safe on the new
   schema only to a build that understands these same scoped contracts. Do not
@@ -1808,12 +1813,116 @@ GHCR verification remain unavailable without a container engine.
 
 ### Remaining work after RV-012
 
-- **RV-013:** the remaining multi-device integration work defined by the
-  dependency-ordered issue list below (aggregate/topology decisions and any
-  remaining compatibility surface).
+- **RV-013:** delivered. See
+  [RV-013 implementation status](#rv-013-implementation-status). The
+  legacy-single-device to multi-device transition now has an explicit
+  single-device export, rehearsed backup/restore/rollback evidence, and an
+  operator acceptance matrix.
 - **RV-014:** remove `/ws` and the remaining singleton compatibility paths,
   helpers and legacy device redirects, which also recovers JavaScript budget
-  headroom.
+  headroom. This is the only remaining cutover work.
+
+## RV-013 implementation status
+
+RV-013 is operational readiness, not new runtime surface: no schema, WebSocket,
+frontend, Workspace or Topology change. It closes the one production gap in the
+transition path and proves the rest against real files.
+
+### Legacy export selection
+
+`db export-legacy` now takes an explicit device. The selection rules:
+
+| Source state | `--router` omitted | `--router DEVICE_ID` |
+| --- | --- | --- |
+| `user_version` below 4 | Unscoped projection, unchanged | Rejected: `--router requires schema version 4 or newer` |
+| No routers | Unscoped projection | `unknown router identity for legacy export: {id}` |
+| Exactly one router | That router is selected | Must match its `internal_uuid` |
+| More than one router | Rejected: `found {count} router identities; pass --router DEVICE_ID to export exactly one` | The matching router, or the unknown-identity error |
+
+Error contract: a router identity must be 1 to 64 bytes
+(`legacy export router identity must be 1..=64 bytes`); `--router` without a
+value, empty, oversized or repeated is rejected by the CLI
+(`--router requires a value`, `--router must be 1..=64 bytes`,
+`--router may only be specified once`); and `--router` with any command other
+than `export-legacy` fails with `--router is only valid for db export-legacy`.
+
+Exact samples, minute rollups, their `routerview_traffic_quality` rows and, from
+schema version 8, `device_overrides` are copied for the selected integer router
+ID only. Unscoped `traffic_points` and `traffic_1m` rows are copied only when the
+database holds at most one router, so a narrowly selected projection never
+merges another device's history. Versions 4 through 7 keep one global override
+table; a multi-router export from them omits overrides rather than attributing
+them to the selected device. The export metadata records `source_router_id` for
+the selected device and a `projection_notice` whenever unscoped rows were
+excluded.
+
+### Rehearsed upgrade and rollback evidence
+
+`db::legacy_import_tests::rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal`
+runs the production functions against temporary files:
+
+1. A v7 fixture is created on disk and switched to WAL with
+   `wal_autocheckpoint=0`; a `backup_marker` row stays uncheckpointed.
+2. `backup_database` produces a v7 snapshot that contains the marker, and the
+   source file remains v7.
+3. `restore_database` puts the snapshot into a new file and `migrate_database`
+   takes it from 7 to 8 with a verified pre-migration backup.
+4. The import binds `managed_import_completion.router_id = 42`, marks 42
+   `managed` and 43 `history_only`, keeps sample 101, rollup 202, gap 303,
+   counter checkpoints, interface 77 and every integer/public ID unchanged,
+   assigns the lowercase MAC override to router 42 only, keeps `db-user` at
+   revision 9, and leaves only the canonical
+   `device_password_slot("opaque/router:legacy")` secret, which decrypts to the
+   original password.
+5. Re-running `migrate_database` reports `from_version = 8`, no backup, and
+   unchanged table counts.
+6. `ConfigStore::load` plus two startup `list_managed_runtime_devices` calls
+   return exactly one runtime device bound to router 42 with the decrypted
+   password and monotonic generations; router 43 is never activated.
+7. A restore into a separate file plus `migrate_database` under the wrong key
+   fails, keeps `user_version = 7`, and leaves the table snapshot byte-identical.
+8. `SecretCipher::from_file` on a missing path fails instead of minting a key.
+9. A restore over that failed database keeps a pre-restore recovery backup equal
+   to the v7 snapshot, `verify_key` counts one secret with the matching key, the
+   wrong key fails, and the restored file still migrates to v8.
+10. None of the backup or migrated files contains the plaintext credential.
+
+`db::scoped_config_tests::restart_of_a_two_device_database_does_not_reimport_legacy_state`
+registers two devices on a real file, reopens it through
+`TrafficDb::open_for_bootstrap`, loads service configuration with
+`legacy_connection_intent`, a different host and a non-empty password, and shows
+the same two devices, their own decrypted passwords, the original empty-import
+completion row, and the durable `device/A` legacy designation with no third or
+reactivated device.
+
+### Evidence limits
+
+Automated: the data path above, export selection and its error contract, the
+restart contract, and the full workspace test suite.
+
+Not executed in this environment, and therefore an external deployment gate:
+Docker/Compose configuration and container health, Caddy TLS and proxy routing,
+every browser interaction, live RouterOS polling and exact sampling, and
+starting the previous production binary on a restored database. A data restore
+with the current binary is verified; previous-binary execution is not.
+`docs/release-acceptance.md` records the matrix and the rollout procedure.
+
+### RV-013 acceptance
+
+| Requirement | Evidence |
+| --- | --- |
+| Multi-device legacy export selects one explicit device | `db::maintenance::tests::legacy_export_requires_an_explicit_router_and_filters_one_device` |
+| Single-device export behavior is unchanged | `db::maintenance::tests::legacy_export_filters_sensitive_config_and_writes_verified_manifest`, `db::maintenance::tests::legacy_export_records_the_actual_source_schema_version` |
+| CLI parses and bounds `--router` and rejects it elsewhere | `tests::database_cli_parses_export_router_option` |
+| Online backup captures uncheckpointed WAL state | rehearsal steps 1-3 |
+| Upgrade preserves traffic, identities, overrides and credentials | rehearsal step 4, `db::legacy_import_tests::atomic_import_preserves_all_traffic_and_binds_config_secret_mac_once` |
+| Repeat migration is a no-op | rehearsal step 5 |
+| Startup activates only imported managed devices | rehearsal step 6, `db::scoped_config_tests::restart_of_a_two_device_database_does_not_reimport_legacy_state` |
+| Failed upgrade rolls back completely and silently | rehearsal steps 7-8, `db::legacy_import_tests::every_import_failure_restores_complete_schema_and_data` |
+| Restore preserves a recoverable copy and stays upgradable | rehearsal steps 8-10 |
+| Backup artifact contract, consistency and verification are documented | `docs/operations.md` `## Database backup and restore` |
+| Rollback rules and stop triggers are documented | `docs/operations.md` `### Rollback rules`, `### Stop and rollback triggers` |
+| Release acceptance matrix and rollout exist | `docs/release-acceptance.md` |
 
 ## Verification of the original RV-002 ADR
 
