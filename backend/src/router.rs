@@ -69,7 +69,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/sessions", get(auth::list_sessions))
         .route("/api/auth/sessions/{id}", delete(auth::revoke_session))
         .route("/api/auth/pairings", post(auth::create_pairing))
-        .route("/ws", get(crate::ws::handler::ws_upgrade))
         .route("/ws/v2", get(crate::ws::handler::ws_v2_upgrade))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2264,12 +2263,13 @@ mod tests {
 
     type V2Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-    fn v2_request(
+    fn ws_request(
         base_url: &str,
+        path: &str,
         session: Option<&TestSession>,
         origin: &str,
     ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-        let url = format!("{}/ws/v2", base_url.replacen("http://", "ws://", 1));
+        let url = format!("{}{}", base_url.replacen("http://", "ws://", 1), path);
         let mut request = url.into_client_request().unwrap();
         if let Some(session) = session {
             request.headers_mut().insert(
@@ -2287,6 +2287,14 @@ mod tests {
             HeaderValue::from_static("192.0.2.200"),
         );
         request
+    }
+
+    fn v2_request(
+        base_url: &str,
+        session: Option<&TestSession>,
+        origin: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        ws_request(base_url, "/ws/v2", session, origin)
     }
 
     fn ws_error_status<T>(result: Result<T, tokio_tungstenite::tungstenite::Error>) -> Option<u16> {
@@ -2408,6 +2416,37 @@ mod tests {
                 )
                 .await
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn legacy_ws_route_is_not_available() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let authenticated = connect_async(ws_request(
+            &server.base_url,
+            "/ws",
+            Some(&admin),
+            PUBLIC_ORIGIN,
+        ))
+        .await;
+        assert_eq!(ws_error_status(authenticated), Some(404));
+
+        let anonymous =
+            connect_async(ws_request(&server.base_url, "/ws", None, PUBLIC_ORIGIN)).await;
+        assert_eq!(ws_error_status(anonymous), Some(404));
+
+        // v2 remains the single realtime stream.
+        let mut socket = v2_connect(&server, &admin).await;
+        send_json(
+            &mut socket,
+            json!({"type": "subscribe_service", "subscription_id": "svc-1"}),
+        )
+        .await;
+        let frame = next_json(&mut socket).await;
+        assert_eq!(frame["type"], "service_snapshot");
+        assert_eq!(frame["subscription_id"], "svc-1");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

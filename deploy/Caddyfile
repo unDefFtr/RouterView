@@ -50,7 +50,7 @@ http://{$ROUTERVIEW_DOMAIN:routerview.local} {
 			}
 		}
 
-		@websocket path /ws /ws/v2
+		@websocket path /ws/v2
 		handle @websocket {
 			reverse_proxy backend:3001 {
 				header_up X-Real-IP {http.request.remote.host}

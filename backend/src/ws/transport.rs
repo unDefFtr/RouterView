@@ -1,4 +1,4 @@
-//! Shared WebSocket transport policy for both protocol versions: shutdown
+//! Shared WebSocket transport policy for the device-scoped v2 stream: shutdown
 //! notification, bounded sends, close frames, and client data-message policy.
 
 use axum::extract::ws::{CloseFrame, Message};
@@ -9,6 +9,9 @@ use tracing::{debug, warn};
 
 pub(crate) const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often a live session revalidates its authenticated session and scope.
+pub(crate) const SESSION_REVALIDATE_SECS: u64 = 30;
 
 pub(crate) enum SendAttempt<E> {
     Sent,
@@ -101,24 +104,10 @@ pub(crate) async fn wait_for_session_shutdown(shutdown_rx: &mut watch::Receiver<
     }
 }
 
-pub(crate) fn is_client_data_message(message: &Message) -> bool {
-    matches!(message, Message::Text(_) | Message::Binary(_))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
-
-    #[test]
-    fn text_and_binary_client_messages_are_policy_violations() {
-        assert!(is_client_data_message(&Message::Text("unexpected".into())));
-        assert!(is_client_data_message(&Message::Binary(
-            vec![1, 2, 3].into()
-        )));
-        assert!(!is_client_data_message(&Message::Ping(vec![].into())));
-        assert!(!is_client_data_message(&Message::Pong(vec![].into())));
-    }
 
     #[test]
     fn process_shutdown_uses_going_away_close_frame() {

@@ -25,8 +25,9 @@ use crate::ws::protocol_v2::{
     ServiceName, ServiceRealtimeSnapshot, ServiceSnapshotView, SubscriptionScope, V2ClientMessage,
     V2ServerMessage, MAX_WS_DEVICE_ID_BYTES,
 };
-use crate::ws::session::SESSION_REVALIDATE_SECS;
-use crate::ws::transport::{send_close, send_while_running, shutdown_close_frame};
+use crate::ws::transport::{
+    send_close, send_while_running, shutdown_close_frame, SESSION_REVALIDATE_SECS,
+};
 use crate::{auth, auth::SessionContext};
 
 struct DeviceSubscription {
