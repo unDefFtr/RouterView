@@ -55,6 +55,7 @@ vi.mock('@/api', () => ({
   fetchAuthStatus: appMocks.fetchAuthStatus,
   fetchMe: appMocks.fetchMe,
   listManagedDevices: appMocks.listManagedDevices,
+  fetchManagedDevice: vi.fn(),
   resetConfigState: appMocks.resetConfigState,
   retainManagedDeviceConfig: appMocks.retainManagedDeviceConfig,
   login: vi.fn(),
@@ -131,6 +132,54 @@ describe('App authenticated lifecycle', () => {
       disconnect: vi.fn(),
       setSelectedDevice: appMocks.setSelectedDevice,
     });
+  });
+
+  it('applies a registry selection made before mount exactly once', async () => {
+    appMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    authenticate();
+    const registry = useDeviceRegistryStore();
+    await registry.load();
+    expect(registry.selectedDeviceId).toBe('device-a');
+    expect(appMocks.setSelectedDevice).not.toHaveBeenCalled();
+
+    mountApp(pinia);
+    await flushPromises();
+
+    expect(appMocks.websocketStore?.connect).toHaveBeenCalledOnce();
+    expect(appMocks.setSelectedDevice.mock.calls.map(call => call[0])).toEqual(['device-a']);
+    expect(appMocks.loadOverrides).toHaveBeenCalledTimes(1);
+    expect(appMocks.loadOverrides).toHaveBeenCalledWith('device-a');
+  });
+
+  it('moves the subscription with A to B to A and never rewrites the route', async () => {
+    appMocks.listManagedDevices.mockResolvedValue([
+      managedDevice('device-a'),
+      managedDevice('device-b'),
+    ]);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    authenticate();
+    const registry = useDeviceRegistryStore();
+
+    mountApp(pinia);
+    await flushPromises();
+    expect(appMocks.setSelectedDevice.mock.calls.map(call => call[0])).toEqual([null]);
+
+    registry.selectDevice('device-a');
+    await flushPromises();
+    registry.selectDevice('device-b');
+    await flushPromises();
+    registry.selectDevice('device-a');
+    await flushPromises();
+
+    expect(appMocks.setSelectedDevice.mock.calls.map(call => call[0]))
+      .toEqual([null, 'device-a', 'device-b', 'device-a']);
+    expect(appMocks.loadOverrides.mock.calls.map(call => call[0]))
+      .toEqual(['device-a', 'device-b', 'device-a']);
+    expect(appMocks.websocketStore?.connect).toHaveBeenCalledOnce();
+    expect(appMocks.replace).not.toHaveBeenCalled();
   });
 
   it('loads the registry, selects the sole device and subscribes over /ws/v2', async () => {

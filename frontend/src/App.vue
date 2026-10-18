@@ -27,6 +27,24 @@ let applicationStarted = false;
 let applicationStarting = false;
 let applicationGeneration = 0;
 let applicationMounted = false;
+// The selection whose subscription and overrides are already applied. A
+// deep-link selection made before mount must still be applied once.
+let appliedSelection: string | null | undefined;
+
+/**
+ * Moves the live subscription and override list to one explicit selection.
+ * Idempotent, so a watcher and the startup path can both call it. The previous
+ * device keeps only its UI preferences, never live buffers.
+ */
+function applySelection(deviceId: string | null): void {
+  if (appliedSelection === deviceId) return;
+  const previous = appliedSelection;
+  appliedSelection = deviceId;
+  if (previous && previous !== deviceId) dashboard.evictDeviceLive(previous);
+  wsStore.setSelectedDevice(deviceId);
+  if (deviceId) void overrides.loadOverrides(deviceId);
+  else cancelOverrideLoads();
+}
 
 async function startApplication(): Promise<void> {
   if (!applicationMounted || applicationStarted || applicationStarting || !auth.authenticated) {
@@ -38,7 +56,10 @@ async function startApplication(): Promise<void> {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     wsStore.connect(`${protocol}//${window.location.host}/ws/v2`);
     applicationStarted = true;
-    await registry.load();
+    // Join a startup or route-guard load instead of aborting it, so a deep link
+    // resolved before mount keeps its selection.
+    await registry.ensureLoaded();
+    if (applicationStarted) applySelection(registry.selectedDeviceId);
   } finally {
     applicationStarting = false;
     if (
@@ -54,6 +75,7 @@ async function startApplication(): Promise<void> {
 
 function stopApplication(): void {
   applicationGeneration++;
+  appliedSelection = undefined;
   // Configuration revisions belong to the ended session even when startup
   // never completed, so the reset precedes the started guard.
   resetConfigState();
@@ -86,31 +108,14 @@ watch(
   },
 );
 
-watch(
-  () => route.name,
-  () => {
-    if (!auth.authenticated) return;
-    // A wizard run or an external change may have added or removed devices.
-    if (applicationStarted) {
-      void registry.load();
-      return;
-    }
-    void startApplication();
-  },
-);
-
 // Explicit selection drives the live subscription and the override list. The
-// previous device keeps only its UI preferences, never live buffers.
+// route guard and the directory own registry refreshes; a route change alone
+// never reloads the registry, which could abort an in-flight resolution.
 watch(
   () => registry.selectedDeviceId,
-  (deviceId, previousDeviceId) => {
+  (deviceId) => {
     if (!applicationStarted) return;
-    if (previousDeviceId && previousDeviceId !== deviceId) {
-      dashboard.evictDeviceLive(previousDeviceId);
-    }
-    wsStore.setSelectedDevice(deviceId);
-    if (deviceId) void overrides.loadOverrides(deviceId);
-    else cancelOverrideLoads();
+    applySelection(deviceId);
   },
 );
 

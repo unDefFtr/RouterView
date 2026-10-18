@@ -1184,6 +1184,27 @@ export async function listManagedDevices(signal?: AbortSignal): Promise<ManagedD
   }, { signal });
 }
 
+/** Detail for one managed or already-deleted device; history-only rows are 409. */
+export async function fetchManagedDevice(
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<ManagedDeviceSummary> {
+  return apiRequest(
+    `/managed-devices/${encodeURIComponent(deviceId)}`,
+    value => parseManagedDeviceSummary(value),
+    { signal },
+  );
+}
+
+/** Retires a managed device. History is retained by the backend. */
+export async function deleteManagedDevice(deviceId: string): Promise<void> {
+  return apiRequest(
+    `/managed-devices/${encodeURIComponent(deviceId)}`,
+    parseVoid,
+    { method: 'DELETE' },
+  );
+}
+
 export async function fetchManagedDeviceConfig(
   deviceId: string,
   signal?: AbortSignal,

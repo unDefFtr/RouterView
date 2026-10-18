@@ -5,8 +5,10 @@ import {
   ApiSchemaError,
   __resetApiStateForTests,
   createPairing,
+  deleteManagedDevice,
   fetchAuthStatus,
   fetchDeviceOverrides,
+  fetchManagedDevice,
   fetchManagedDeviceConfig,
   fetchHealth,
   fetchMe,
@@ -501,6 +503,66 @@ describe('managed devices', () => {
     const put = fetchMock.mock.calls[fetchMock.mock.calls.length - 1] as [string, RequestInit];
     expect(put[0]).toBe('/api/managed-devices/device-b/config');
     expect(JSON.parse(String(put[1].body)).expected_revision).toBe(5);
+  });
+
+  it('parses managed and deleted detail and classifies unavailable devices', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(deviceSummaryFixture('device-a', 2, true)))
+      .mockResolvedValueOnce(jsonResponse({
+        ...deviceSummaryFixture('device-gone'),
+        lifecycle: 'deleted',
+        deleted_at_ms: 1_700_000_000_000,
+        readiness: null,
+      }))
+      .mockResolvedValueOnce(errorResponse(404, 'not_found'))
+      .mockResolvedValueOnce(errorResponse(409, 'not_managed'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(fetchManagedDevice('device-a')).resolves.toMatchObject({
+      device_id: 'device-a',
+      lifecycle: 'managed',
+      onboarding_complete: true,
+    });
+    await expect(fetchManagedDevice('device-gone')).resolves.toMatchObject({
+      lifecycle: 'deleted',
+      deleted_at_ms: 1_700_000_000_000,
+      readiness: null,
+    });
+    await expect(fetchManagedDevice('device-absent')).rejects.toMatchObject({ status: 404 });
+    await expect(fetchManagedDevice('device-history')).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'not_managed' },
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/managed-devices/device-a',
+      '/api/managed-devices/device-gone',
+      '/api/managed-devices/device-absent',
+      '/api/managed-devices/device-history',
+    ]);
+  });
+
+  it('deletes one device by encoded id and accepts the empty 204 body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    document.cookie = '__Host-routerview_csrf=csrf-token; Secure; Path=/';
+
+    await expect(deleteManagedDevice('device/a')).resolves.toBeUndefined();
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/managed-devices/device%2Fa');
+    expect(init.method).toBe('DELETE');
+    expect((init.headers as Headers).get('X-CSRF-Token')).toBe('csrf-token');
+  });
+
+  it('propagates a delete failure without claiming success', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      errorResponse(503, 'device_drain_failed'),
+    ));
+
+    await expect(deleteManagedDevice('device-a')).rejects.toMatchObject({
+      status: 503,
+      detail: { code: 'device_drain_failed' },
+    });
   });
 
   it('posts explicit drafts and saved-connection tests', async () => {
