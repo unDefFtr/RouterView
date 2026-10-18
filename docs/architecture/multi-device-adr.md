@@ -1,8 +1,8 @@
 # RV-002: Managed-device identity, runtime isolation, and client contracts
 
-- Status: Accepted; RV-003 through RV-012 implemented. RV-013 operational
-  rehearsal complete; RV-014 cutover pending.
-- Date: 2026-10-17.
+- Status: Accepted; RV-003 through RV-014 implemented. RV-013 operational
+  rehearsal complete; RV-014 integrated cutover complete.
+- Date: 2026-10-18.
 - Input: [RV-001](../multi-device-architecture.md).
 - Source baseline: `c6a5563`. Inspected checkout `c9a6690` adds RV-001 only;
   `backend/` and `frontend/` have no differences from the baseline.
@@ -1818,9 +1818,13 @@ GHCR verification remain unavailable without a container engine.
   legacy-single-device to multi-device transition now has an explicit
   single-device export, rehearsed backup/restore/rollback evidence, and an
   operator acceptance matrix.
-- **RV-014:** remove `/ws` and the remaining singleton compatibility paths,
-  helpers and legacy device redirects, which also recovers JavaScript budget
-  headroom. This is the only remaining cutover work.
+- **RV-014:** delivered. See
+  [RV-014 implementation status](#rv-014-implementation-status). The unscoped
+  `/ws` stream, the singleton publisher and the durable legacy designation are
+  gone, and `/ws/v2` is the only realtime endpoint. The `/`, `/devices` and
+  `/traffic` redirects are intentionally retained under the RV-014 acceptance
+  rules: they are URL compatibility that resolves to a canonical device route or
+  to `/managed-devices`, not legacy runtime device selection.
 
 ## RV-013 implementation status
 
@@ -1891,9 +1895,8 @@ runs the production functions against temporary files:
 registers two devices on a real file, reopens it through
 `TrafficDb::open_for_bootstrap`, loads service configuration with
 `legacy_connection_intent`, a different host and a non-empty password, and shows
-the same two devices, their own decrypted passwords, the original empty-import
-completion row, and the durable `device/A` legacy designation with no third or
-reactivated device.
+the same two devices, their own decrypted passwords, and the original
+empty-import completion row with no third or reactivated device.
 
 ### Evidence limits
 
@@ -1923,6 +1926,88 @@ with the current binary is verified; previous-binary execution is not.
 | Backup artifact contract, consistency and verification are documented | `docs/operations.md` `## Database backup and restore` |
 | Rollback rules and stop triggers are documented | `docs/operations.md` `### Rollback rules`, `### Stop and rollback triggers` |
 | Release acceptance matrix and rollout exist | `docs/release-acceptance.md` |
+
+## RV-014 implementation status
+
+RV-014 is the cutover, not new surface: no Workspace, Site, Topology, aggregate
+cross-device dashboard, schema migration or version bump is introduced.
+
+### Removed runtime paths
+
+| Removed | Replacement or reason |
+| --- | --- |
+| `GET /ws` route, `ws::session` module, its `run_session`, `WsProtocol` selector and `ws_upgrade` handler | `/ws/v2` is the only upgrade handler; `/ws` hits the JSON 404 fallback |
+| `AppState::broadcast_tx`, `ws::protocol::ServerMessage`, the coordinator/worker broadcast sender and `DeviceRuntimeSpec::legacy_publish` | Every device publishes only into its own `SnapshotCache` entry and v2 broadcast buffer |
+| `CachedDeviceSnapshot.legacy`, `.sequence`, `SnapshotCache::next_sequence` and `read_legacy` | The per-device `stream_sequence` cursor is the only retained sequence |
+| `ensure_legacy_device_designation`, `legacy_device_id`, the `legacy_device_id` config write in `register_managed_device`, and the `ConfigStore::load` backfill call | Registration commits the device, its config and its scoped credential only; existing databases may keep the now-ignored config row |
+| `/ws` Caddy matcher, `/ws` development proxy, `/ws` branch of the WebSocket `Origin` check | Caddy and Vite proxy `/ws/v2`; only `/ws/v2` requires the WebSocket `Origin` policy |
+| `is_client_data_message` and its unit test | The v2 session handles binary frames inline; `transport.rs` is the shared v2 policy |
+
+### Preserved compatibility
+
+- Schema v8, the atomic legacy import, completion rows, tombstones, historical
+  identities, interface/counter identity, exact/estimated bytes, rollups, gaps,
+  scoped credentials, `encrypted_secrets` rotation, export selection, and the
+  backup/restore/rollback rules are unchanged.
+- An existing `legacy_device_id` config row is left in place and ignored; no
+  migration rewrites it.
+- The `/`, `/devices` and `/traffic` redirects remain URL compatibility only.
+
+### Multi-device startup semantics
+
+`main` loads `list_managed_runtime_devices(true, ...)`, maps every row through
+`DeviceRuntimeSpec::from_device_config`, and reconciles each spec with
+`CoordinatorControl::upsert_device`. Only `management_state='managed'` rows with
+a configuration row are returned; `history_only`, tombstones and configuration-
+less sources are never scheduled. Each worker owns its adapter, reconnect state,
+counters, snapshot diff, readiness and device-scoped publication.
+
+### Test evidence
+
+| Requirement | Evidence |
+| --- | --- |
+| `/ws` is gone and v2 still works | `router::tests::legacy_ws_route_is_not_available` |
+| An override publishes only to its own device's v2 subscription | `router::tests::terminal_override_publishes_only_the_scoped_device_snapshot` |
+| Startup activates every eligible configured device and skips a configured `history_only` source | `poller::coordinator::tests::startup_activates_every_configured_managed_device` |
+| Deletion, replacement and lag recovery stay device-scoped | `router::tests::v2_deletion_evicts_the_subscription_and_preserves_b`, `ws::session_v2::tests::device_deleted_clears_subscription_and_late_events_are_ignored`, `ws::session_v2::tests::device_lag_recovery_after_replacement_emits_reset_then_snapshot`, `poller::coordinator::tests::deletion_evicts_only_the_deleted_devices_stream` |
+| Fenced observations never republish an evicted snapshot | `poller::coordinator::tests::observation_blocked_before_the_sample_transaction_is_fenced`, `poller::coordinator::tests::publish_hook_after_tombstone_discards_cache_and_readiness` |
+| Two devices keep independent scoped secrets and no reimport | `db::scoped_config_tests::second_registration_keeps_scoped_secrets`, `db::scoped_config_tests::restart_of_a_two_device_database_does_not_reimport_legacy_state` |
+| Upgrade, backup, restore and failed-upgrade rollback still hold | `db::legacy_import_tests::rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal` |
+| Tombstoning retires the owner and clears scoped state | `db::scoped_config_tests::tombstone_retires_the_owner_and_clears_scoped_state` |
+
+Earlier status sections of this ADR cite test names that were retired together
+with the stream: `terminal_override_broadcasts_only_for_the_legacy_publisher`,
+`v2_messages_never_reach_the_legacy_broadcast`,
+`non_legacy_worker_polls_without_emitting_or_publishing_legacy`,
+`only_the_designated_worker_contributes_to_the_legacy_view`,
+`non_legacy_devices_never_reach_the_legacy_snapshot`,
+`legacy_view_still_uses_only_the_designated_snapshot`,
+`legacy_designation_backfills_exactly_one_existing_device`,
+`imported_owner_is_the_legacy_device_without_a_config_key` and the
+legacy-designation assertions in the registration, restart and import tests.
+
+### Verification
+
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+--all-features --locked -- -D warnings`, `cargo test --workspace --all-targets
+--all-features --locked` (362 passed), `cargo build --workspace --all-targets
+--all-features --locked`, `pnpm --dir frontend typecheck`, `pnpm --dir frontend
+test --run` (283 passed) and `pnpm --dir frontend build` (bundle budget passed:
+JavaScript 899.84 kB / 900.00 kB, CSS 356.62 kB / 375.00 kB) all passed. The
+production-backend smoke recorded in `docs/release-acceptance.md` additionally
+proved `/ws` 404, anonymous `/ws/v2` 401, authenticated `/ws/v2` 101, two
+independent devices, restart persistence and scoped deletion against a real
+binary, database and key file.
+
+### Evidence limits
+
+Docker/Compose, Caddy TLS and proxy routing, browser interaction, live RouterOS
+polling, and starting the previous production binary on a restored database were
+not executed here: `docker`, `caddy` and browser binaries are absent and no
+router is reachable. Frame-level WebSocket behavior was exercised by the Rust
+in-process suites, not by the external smoke, because Node 24's global
+`WebSocket` cannot set the session cookie or `Origin`. Those remain external
+deployment gates.
 
 ## Verification of the original RV-002 ADR
 

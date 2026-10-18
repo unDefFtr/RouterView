@@ -471,7 +471,7 @@ panics marks the supervisor failed and makes `/api/ready` return 503 until the
 process restarts. Devices with history but no configuration row, `history_only`
 sources and deleted tombstones never get a worker and never become active from
 environment connection values. On shutdown the process stops reporting ready,
-drains device workers and the legacy publisher before exiting, and keeps
+drains device workers and the singleton service tasks before exiting, and keeps
 readiness at `shutting_down` while it drains.
 
 The database file and its directory are mode 0600 and owned by UID/GID
@@ -503,10 +503,11 @@ viewer sessions may only read. Device IDs are server-generated UUID v4 values.
 `PUT /api/managed-devices/{device_id}/config` requires `expected_revision`; a
 stale value returns 409 and the caller must re-read the device configuration.
 Device revisions are independent of the service revision. Registration commits
-the device, its scoped credential and the first-device legacy designation, then
-activates the worker: an unreachable router still returns 201 with a device
-whose `readiness.state` becomes `degraded`, and a later reconciliation failure is
-reported as 500 without rolling back the committed row.
+the device, its configuration and its scoped credential in one transaction, then
+activates only that device's worker: an unreachable router still returns 201
+with a device whose `readiness.state` becomes `degraded`, and a later
+reconciliation failure is reported as 500 without rolling back the committed
+row.
 
 `DELETE` commits the tombstone first and drains the runtime before returning 204.
 A drain failure returns 503 with code `device_drain_failed`; the tombstone
@@ -559,23 +560,17 @@ leak across devices. A deletion that commits while an override write is queued
 for the device apply gate makes that write return 410 instead of applying to a
 retired device.
 
-Every managed device with a configuration row runs its own worker. `history_only`
-sources, deleted tombstones and devices without a configuration row never get a
-worker, are never activated by environment connection values, and only ever
-serve read-only history. Only one device feeds the legacy unscoped `/ws`
-stream: the A1 import owner, or the first device registered on an installation
-whose import completed with no device. This designation is durable and is never
-reassigned; deleting that device leaves the legacy stream with no unscoped
-publisher. `/ws/v2` now provides explicit device-scoped subscriptions,
+Every eligible managed device has its own independent worker, and no device is
+privileged as a singleton publisher. `history_only` sources, deleted tombstones
+and devices without a configuration row never get a worker, are never activated
+by environment connection values, and only ever serve read-only history. `/ws/v2`
+is the only realtime stream: it provides explicit device-scoped subscriptions,
 generation/sequence recovery, and a separate host-level probe stream, documented
-in `docs/websocket-v2-protocol.md`. `/ws` remains a single-device compatibility
-stream during this development phase and is still fed only by that designated
-publisher; `/ws/v2` never writes to it. RV-014 performs the cutover and removes
-`/ws`.
+in `docs/websocket-v2-protocol.md`. The unscoped `/ws` stream was removed by
+RV-014, and an upgrade attempt against it returns 404.
 
-A terminal override write publishes a legacy snapshot only for
-that designated publisher; `/api/devices` itself is no longer read from it and is
-explicitly scoped like the traffic API.
+A terminal override write publishes a snapshot only to that device's own v2
+subscription; `/api/devices` itself is explicitly scoped like the traffic API.
 
 The bundled frontend is device-scoped. Dashboard, traffic history, terminals and
 connection settings live under `/managed-devices/{deviceId}/...`, and the route
@@ -761,10 +756,11 @@ rolls back the whole transaction. Production bootstrap and `db migrate` validate
 completion and decrypt every scoped credential before activation.
 
 Multi-device operation is enabled: managed-device CRUD and deletion, one worker
-per managed device, device-scoped traffic history and terminals, and the
-`/ws/v2` protocol. `/ws` remains only as the durable single-publisher legacy
-compatibility stream and is removed by RV-014. Workspace and Topology remain
-future work.
+per managed device, device-scoped traffic history and terminals, and `/ws/v2`
+as the only realtime stream. The runtime no longer has a singleton publisher or
+an unscoped stream; `/ws` is unregistered and returns 404. Schema v8 and the
+data, credential, tombstone, export and rollback rules are unchanged by this
+cutover. Workspace and Topology remain future work.
 
 Do not manually advance `user_version`, edit the completion record, or insert
 device config rows. A fresh installation records an empty import result; devices

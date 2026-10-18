@@ -1,14 +1,14 @@
 # RouterView
 
 RouterView is a self-hosted MikroTik RouterOS monitoring dashboard. A Rust/Axum
-service polls the router and stores traffic history in SQLite; a Vue application
-consumes the REST and WebSocket APIs.
+service polls managed RouterOS devices and stores their traffic history in
+SQLite; a Vue application consumes the REST and device-scoped WebSocket APIs.
 
 ## Production deployment
 
 The supported production topology is Caddy on ports 80/443 and an unexposed
 backend on a private Docker network. Caddy issues a certificate from its local
-CA, serves the frontend, and proxies `/api/*`, `/ws`, and `/ws/v2` to the backend.
+CA, serves the frontend, and proxies `/api/*` and `/ws/v2` to the backend.
 
 Prerequisites: Docker Engine with Compose v2, a local DNS record for the chosen
 name, and a host that can reach the router management network.

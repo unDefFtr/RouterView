@@ -1,18 +1,16 @@
 # Device-scoped WebSocket v2 protocol
 
-`/ws/v2` is an additive, explicit-subscription stream. It carries state for one
-selected managed device or the one host-level service probe stream. The bundled
-frontend now uses it through `frontend/src/stores/websocket.ts`. The legacy
-unscoped `/ws` stream is unchanged and remains available for existing clients;
-its removal is RV-014.
+`/ws/v2` is the only realtime stream. It carries state for one selected
+managed device or the one host-level service probe stream, and the bundled
+frontend uses it through `frontend/src/stores/websocket.ts`. The legacy
+unscoped `/ws` stream was removed by RV-014.
 
 ## Endpoint, authentication, and transport
 
-- Route: `GET /ws/v2` on the backend, proxied by Caddy under the same
-  `/ws`-style WebSocket handler.
-- Authentication: the same session cookie as every protected route. The upgrade
-  requires an active session and the exact configured `Origin`, identical to
-  `/ws`; no cookie is `401`, a wrong `Origin` is `403`.
+- Route: `GET /ws/v2` on the backend, proxied by Caddy as the only WebSocket
+  path.
+- Authentication: the same session cookie and exact `Origin` policy as every
+  protected route; no cookie is `401`, a wrong `Origin` is `403`.
 - Connection accounting: the existing global (64), per-session (4) and per-source
   (16) WebSocket limits apply. An upgrade beyond a limit returns `429`.
 - Frame bounds: 4 KiB maximum client frame and 4 KiB maximum client message. A
@@ -212,7 +210,7 @@ deletion path use, using the same lifecycle distinction as the scoped APIs.
 - **Lag:** recover only the subscribed device from its current cache entry. If
   the device was deleted, emit `device_deleted`; if the generation advanced,
   emit `reset` (reason `lag`) then a fresh snapshot or status; otherwise emit a
-  fresh snapshot or status. The legacy view is never used for recovery.
+  fresh snapshot or status.
 - **Service lag:** recover from the single service realtime baseline and emit
   `service_snapshot`.
 - **Replacement:** the coordinator ends the replaced generation with a reset
@@ -226,12 +224,11 @@ deletion path use, using the same lifecycle distinction as the scoped APIs.
 
 ## Compatibility
 
-- `/ws` is unchanged for legacy clients but is no longer the bundled
-  frontend's stream, and it is still fed only by the durable legacy publisher
-  (`legacy_device_id`). A v2 publication never reaches the unscoped broadcast.
-- `/ws/v2` is additive for explicit subscribers. There is no wildcard
-  subscription, no multi-device fan-out, and no v1/v2 translation.
-- `/ws` removal is RV-014.
+- `/ws` is not registered. An upgrade attempt against it receives the JSON
+  `404` response that every unknown protected path returns.
+- `/ws/v2` is the only realtime endpoint. There is no wildcard subscription, no
+  multi-device fan-out, no v1/v2 translation, and no default-device shim, so any
+  realtime client must subscribe explicitly on v2.
 
 ## Implementation map
 
@@ -239,14 +236,17 @@ deletion path use, using the same lifecycle distinction as the scoped APIs.
   payload views.
 - `backend/src/ws/session_v2.rs` - commands, subscription state, cursor rules,
   lag recovery, service stream.
-- `backend/src/ws/transport.rs` - shutdown notification, bounded sends, close
-  frames, client data-message policy shared with the legacy session.
+- `backend/src/ws/transport.rs` - the shared v2 transport policy: shutdown
+  notification, bounded sends, close frames, session revalidation interval, and
+  client data-message policy.
 - `backend/src/poller/snapshot_cache.rs` - per-device baseline, sequence,
-  replacement reset, tombstone eviction, bounded event fan-out.
+  replacement reset, tombstone eviction, bounded event fan-out. There is no
+  cross-device or legacy view.
 - `backend/src/poller/services.rs` - single `ServiceRealtime` baseline for probe
   results.
 - `backend/src/ws/handler.rs`, `backend/src/router.rs`, `backend/src/auth.rs` -
-  shared connection permit, route, and exact `Origin`/session enforcement.
+  connection permit, the single v2 route, and exact `Origin`/session
+  enforcement.
 - `frontend/src/stores/websocket.ts` - one transport socket, at most one device
   plus one service subscription, a fresh token per selection or reconnect, and
   the generation/sequence cursor rules above.
