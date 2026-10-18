@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import feather from 'feather-icons';
+import { featherIcons } from './featherIcons';
 
 const props = withDefaults(
   defineProps<{
@@ -14,7 +14,14 @@ const props = withDefaults(
   },
 );
 
-const icon = computed(() => feather.icons[props.name] ?? null);
+const icon = computed(() => {
+  const template = featherIcons[props.name];
+  if (template === undefined) return null;
+  return template
+    .replace('width="24"', `width="${props.size}"`)
+    .replace('height="24"', `height="${props.size}"`)
+    .replace('stroke-width="2"', `stroke-width="${props.strokeWidth}"`);
+});
 </script>
 
 <template>
@@ -22,7 +29,7 @@ const icon = computed(() => feather.icons[props.name] ?? null);
     v-if="icon"
     class="feather-icon"
     :style="{ display: 'inline-flex', width: size + 'px', height: size + 'px', flexShrink: 0 }"
-    v-html="icon.toSvg({ width: size, height: size, 'stroke-width': strokeWidth, color: 'currentColor' })"
+    v-html="icon"
   />
 </template>
 
