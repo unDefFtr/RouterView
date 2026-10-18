@@ -630,6 +630,7 @@ fn run_database_cli() -> Result<bool, Box<dyn std::error::Error>> {
     }
     let command = args.get(2).map(String::as_str).unwrap_or("");
     let parsed = parse_database_cli_options(&args[3..])?;
+    validate_database_cli_options(command, &parsed)?;
     let database_path = parsed
         .database_path
         .unwrap_or_else(|| std::path::PathBuf::from(env_or("DB_PATH", "traffic.db")));
@@ -711,6 +712,7 @@ fn run_database_cli() -> Result<bool, Box<dyn std::error::Error>> {
             let export = db::export_legacy(
                 &database_path,
                 &std::path::PathBuf::from(&parsed.positionals[0]),
+                parsed.router.as_deref(),
             )?;
             println!("legacy_export={}", export.path.display());
             println!("legacy_export_sha256={}", export.sha256);
@@ -719,7 +721,7 @@ fn run_database_cli() -> Result<bool, Box<dyn std::error::Error>> {
         _ => {
             return Err(
                 "usage: routerview-backend db <check|migrate|backup|restore|export-legacy> \
-                 [FILE] [--path DATABASE] [--backup-dir DIRECTORY]"
+                 [FILE] [--path DATABASE] [--backup-dir DIRECTORY] [--router DEVICE_ID]"
                     .into(),
             )
         }
@@ -727,10 +729,11 @@ fn run_database_cli() -> Result<bool, Box<dyn std::error::Error>> {
     Ok(true)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct DatabaseCliOptions {
     database_path: Option<std::path::PathBuf>,
     backup_dir: Option<std::path::PathBuf>,
+    router: Option<String>,
     positionals: Vec<String>,
 }
 
@@ -755,6 +758,16 @@ fn parse_database_cli_options(
                     return Err("--backup-dir may only be specified once".into());
                 }
             }
+            "--router" => {
+                index += 1;
+                let value = args.get(index).ok_or("--router requires a value")?;
+                if value.is_empty() || value.len() > 64 {
+                    return Err("--router must be 1..=64 bytes".into());
+                }
+                if parsed.router.replace(value.clone()).is_some() {
+                    return Err("--router may only be specified once".into());
+                }
+            }
             value if value.starts_with('-') => {
                 return Err(format!("unknown database option: {value}").into());
             }
@@ -763,6 +776,16 @@ fn parse_database_cli_options(
         index += 1;
     }
     Ok(parsed)
+}
+
+fn validate_database_cli_options(
+    command: &str,
+    parsed: &DatabaseCliOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if parsed.router.is_some() && command != "export-legacy" {
+        return Err("--router is only valid with db export-legacy".into());
+    }
+    Ok(())
 }
 
 fn require_positionals(
@@ -794,6 +817,49 @@ fn env_or(key: &str, default: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_cli_parses_export_router_option() {
+        let accepted = parse_database_cli_options(&[
+            "/tmp/out.db".to_string(),
+            "--router".to_string(),
+            "dev-b".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(accepted.positionals, vec!["/tmp/out.db".to_string()]);
+        assert_eq!(accepted.router.as_deref(), Some("dev-b"));
+        assert!(validate_database_cli_options("export-legacy", &accepted).is_ok());
+
+        let missing = parse_database_cli_options(&["--router".to_string()]).unwrap_err();
+        assert_eq!(missing.to_string(), "--router requires a value");
+        let empty =
+            parse_database_cli_options(&["--router".to_string(), String::new()]).unwrap_err();
+        assert_eq!(empty.to_string(), "--router must be 1..=64 bytes");
+        let oversized =
+            parse_database_cli_options(&["--router".to_string(), "d".repeat(65)]).unwrap_err();
+        assert_eq!(oversized.to_string(), "--router must be 1..=64 bytes");
+        let duplicate = parse_database_cli_options(&[
+            "--router".to_string(),
+            "dev-a".to_string(),
+            "--router".to_string(),
+            "dev-b".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(duplicate.to_string(), "--router may only be specified once");
+
+        let rejected = parse_database_cli_options(&[
+            "out.db".to_string(),
+            "--router".to_string(),
+            "dev-b".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            validate_database_cli_options("backup", &rejected)
+                .unwrap_err()
+                .to_string(),
+            "--router is only valid with db export-legacy"
+        );
+    }
 
     #[test]
     fn setup_token_cli_loads_dotenv_before_reading_setup_port() {

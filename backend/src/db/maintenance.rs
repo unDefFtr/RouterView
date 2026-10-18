@@ -388,17 +388,57 @@ fn copy_private_file(source: &Path, destination: &Path) -> DatabaseResult<()> {
     Ok(())
 }
 
-pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupArtifact> {
-    let source_report = check_database(path)?;
-    let source = open_read_only(path)?;
-    if source_report.user_version >= 4 {
-        let count: i64 = source.query_row("SELECT count(*) FROM routers", [], |r| r.get(0))?;
-        if count > 1 {
+/// Project a database onto the single-device legacy schema.
+///
+/// Databases with more than one router identity must name the source device;
+/// the projection cannot merge several devices into one unscoped timeline.
+pub fn export_legacy(
+    path: &Path,
+    destination: &Path,
+    router: Option<&str>,
+) -> DatabaseResult<BackupArtifact> {
+    if let Some(identity) = router {
+        if identity.is_empty() || identity.len() > 64 {
             return Err(DatabaseError::InvalidCommand(
-                "legacy export cannot flatten multiple router identities; retain a full backup"
-                    .into(),
+                "legacy export router identity must be 1..=64 bytes".into(),
             ));
         }
+    }
+    let source_report = check_database(path)?;
+    let source = open_read_only(path)?;
+    let mut selected_router: Option<(i64, String)> = None;
+    let mut include_unscoped_legacy = true;
+    if source_report.user_version >= 4 {
+        let routers: Vec<(i64, String)> = source
+            .prepare("SELECT id, internal_uuid FROM routers ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        include_unscoped_legacy = routers.len() <= 1;
+        match router {
+            None if routers.len() > 1 => {
+                return Err(DatabaseError::InvalidCommand(format!(
+                    "legacy export found {} router identities; pass --router DEVICE_ID to export exactly one",
+                    routers.len()
+                )));
+            }
+            None => selected_router = routers.into_iter().next(),
+            Some(identity) => {
+                selected_router = Some(
+                    routers
+                        .into_iter()
+                        .find(|(_, uuid)| uuid == identity)
+                        .ok_or_else(|| {
+                            DatabaseError::InvalidCommand(format!(
+                                "unknown router identity for legacy export: {identity}"
+                            ))
+                        })?,
+                );
+            }
+        }
+    } else if router.is_some() {
+        return Err(DatabaseError::InvalidCommand(
+            "legacy export --router requires schema version 4 or newer".into(),
+        ));
     }
     if destination.exists() {
         return Err(DatabaseError::InvalidCommand(format!(
@@ -454,48 +494,58 @@ pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupAr
              );",
         )?;
         output.execute("ATTACH DATABASE ?1 AS source", [path.to_string_lossy()])?;
+        let selected_id = selected_router.as_ref().map(|(id, _)| *id);
         let tx = output.transaction()?;
+        if include_unscoped_legacy {
+            tx.execute_batch(
+                "INSERT INTO traffic_points
+                     SELECT ts, download_bps, upload_bps, COALESCE(wan_name, '')
+                     FROM source.traffic_points;
+                 INSERT INTO traffic_1m
+                     SELECT bucket, download_avg, upload_avg, COALESCE(wan_name, '')
+                     FROM source.traffic_1m;
+                 INSERT INTO routerview_traffic_quality
+                     SELECT 'traffic_points', ts, COALESCE(wan_name, ''), 'estimated',
+                            'legacy-rate-history'
+                     FROM source.traffic_points;
+                 INSERT INTO routerview_traffic_quality
+                     SELECT 'traffic_1m', bucket, COALESCE(wan_name, ''), 'estimated',
+                            'legacy-rate-history'
+                     FROM source.traffic_1m;",
+            )?;
+        }
         tx.execute_batch(
-            "INSERT INTO traffic_points
-                 SELECT ts, download_bps, upload_bps, COALESCE(wan_name, '')
-                 FROM source.traffic_points;
-             INSERT INTO traffic_1m
-                 SELECT bucket, download_avg, upload_avg, COALESCE(wan_name, '')
-                 FROM source.traffic_1m;
-             INSERT INTO routerview_traffic_quality
-                 SELECT 'traffic_points', ts, COALESCE(wan_name, ''), 'estimated',
-                        'legacy-rate-history'
-                 FROM source.traffic_points;
-             INSERT INTO routerview_traffic_quality
-                 SELECT 'traffic_1m', bucket, COALESCE(wan_name, ''), 'estimated',
-                        'legacy-rate-history'
-                 FROM source.traffic_1m;
-             INSERT INTO config
+            "INSERT INTO config
                  SELECT key, value FROM source.config
                  WHERE lower(key) NOT LIKE '%password%'
                    AND lower(key) NOT LIKE '%secret%'
                    AND lower(key) NOT LIKE '%token%';
-             INSERT INTO device_overrides
-                 SELECT mac, custom_name, custom_type, updated_at
-                 FROM source.device_overrides;
              INSERT INTO probe_targets(id, name, host, category, sort_order)
-                 SELECT id, name, host, category, sort_order FROM source.probe_targets;
-
-             INSERT OR IGNORE INTO traffic_points(ts, download_bps, upload_bps, wan_name)
+                 SELECT id, name, host, category, sort_order FROM source.probe_targets;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO traffic_points(ts, download_bps, upload_bps, wan_name)
                  SELECT sample.ended_at_ms,
                         sample.download_bytes * 8000.0 / sample.duration_ms,
                         sample.upload_bytes * 8000.0 / sample.duration_ms,
                         CASE WHEN interface.kind = 'aggregate' THEN '' ELSE interface.name END
                  FROM source.traffic_samples AS sample
-                 JOIN source.router_interfaces AS interface ON interface.id = sample.interface_id;
-             INSERT OR REPLACE INTO routerview_traffic_quality
+                 JOIN source.router_interfaces AS interface ON interface.id = sample.interface_id
+                 WHERE ?1 IS NULL OR sample.router_id = ?1;",
+            [selected_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO routerview_traffic_quality
                  SELECT 'traffic_points', sample.ended_at_ms,
                         CASE WHEN interface.kind = 'aggregate' THEN '' ELSE interface.name END,
                         sample.quality, sample.source
                  FROM source.traffic_samples AS sample
-                 JOIN source.router_interfaces AS interface ON interface.id = sample.interface_id;
-
-             INSERT OR IGNORE INTO traffic_1m(bucket, download_avg, upload_avg, wan_name)
+                 JOIN source.router_interfaces AS interface ON interface.id = sample.interface_id
+                 WHERE ?1 IS NULL OR sample.router_id = ?1;",
+            [selected_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO traffic_1m(bucket, download_avg, upload_avg, wan_name)
                  SELECT rollup.bucket_start_ms,
                         (rollup.exact_download_bytes + rollup.estimated_download_bytes) * 8000.0 /
                             MAX(1, rollup.exact_duration_ms + rollup.estimated_duration_ms),
@@ -504,8 +554,12 @@ pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupAr
                         CASE WHEN interface.kind = 'aggregate' THEN '' ELSE interface.name END
                  FROM source.traffic_rollups AS rollup
                  JOIN source.router_interfaces AS interface ON interface.id = rollup.interface_id
-                 WHERE rollup.bucket_size_ms = 60000;
-             INSERT OR REPLACE INTO routerview_traffic_quality
+                 WHERE rollup.bucket_size_ms = 60000
+                   AND (?1 IS NULL OR rollup.router_id = ?1);",
+            [selected_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO routerview_traffic_quality
                  SELECT 'traffic_1m', rollup.bucket_start_ms,
                         CASE WHEN interface.kind = 'aggregate' THEN '' ELSE interface.name END,
                         CASE
@@ -517,9 +571,30 @@ pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupAr
                         rollup.source
                  FROM source.traffic_rollups AS rollup
                  JOIN source.router_interfaces AS interface ON interface.id = rollup.interface_id
-                 WHERE rollup.bucket_size_ms = 60000;
+                 WHERE rollup.bucket_size_ms = 60000
+                   AND (?1 IS NULL OR rollup.router_id = ?1);",
+            [selected_id],
+        )?;
+        // Schema versions before 8 keep MAC overrides in one global table, so a
+        // multi-device source cannot attribute them to the selected device.
+        if source_report.user_version >= 8 {
+            tx.execute(
+                "INSERT INTO device_overrides
+                     SELECT mac, custom_name, custom_type, updated_at
+                     FROM source.device_overrides
+                     WHERE ?1 IS NULL OR router_id = ?1;",
+                [selected_id],
+            )?;
+        } else if include_unscoped_legacy || source_report.user_version < 4 {
+            tx.execute_batch(
+                "INSERT INTO device_overrides
+                     SELECT mac, custom_name, custom_type, updated_at
+                     FROM source.device_overrides;",
+            )?;
+        }
 
-             INSERT INTO routerview_export_metadata(key, value) VALUES
+        tx.execute_batch(
+            "INSERT INTO routerview_export_metadata(key, value) VALUES
                  ('format', 'routerview-legacy-v2'),
                  ('traffic_notice',
                   'Legacy rate rows are estimated unless routerview_traffic_quality says exact.');
@@ -530,6 +605,20 @@ pub fn export_legacy(path: &Path, destination: &Path) -> DatabaseResult<BackupAr
                  VALUES ('source_user_version', ?1)",
             [source_report.user_version.to_string()],
         )?;
+        if let Some((_, identity)) = selected_router.as_ref() {
+            tx.execute(
+                "INSERT INTO routerview_export_metadata(key, value)
+                     VALUES ('source_router_id', ?1)",
+                [identity],
+            )?;
+        }
+        if !include_unscoped_legacy {
+            tx.execute(
+                "INSERT INTO routerview_export_metadata(key, value)
+                     VALUES ('projection_notice', ?1)",
+                ["single-router projection; unscoped legacy rows and credentials are excluded"],
+            )?;
+        }
         tx.commit()?;
         output.execute_batch("DETACH DATABASE source; PRAGMA optimize;")?;
         drop(output);
@@ -2259,7 +2348,7 @@ mod tests {
         drop(conn);
 
         let destination = directory.join("legacy.db");
-        let artifact = export_legacy(&database, &destination).unwrap();
+        let artifact = export_legacy(&database, &destination, None).unwrap();
         verify_manifest(&destination).unwrap();
         assert_eq!(artifact.sha256, sha256_file(&destination).unwrap());
         let exported = Connection::open(&destination).unwrap();
@@ -2287,6 +2376,111 @@ mod tests {
     }
 
     #[test]
+    fn legacy_export_requires_an_explicit_router_and_filters_one_device() {
+        let directory = TestDirectory::new("legacy-export-router");
+        let database = directory.join("source.db");
+        create_current_database(&database, &directory.0);
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state)
+             VALUES(42,'dev-a','192.0.2.1','fallback',1,1,'managed'),
+                   (43,'dev-b','192.0.2.2','fallback',1,1,'managed');
+             INSERT INTO router_interfaces(id,router_id,interface_key,name,kind,first_seen_at_ms,last_seen_at_ms)
+             VALUES(77,42,'ether1','ether1','wan',1,1),
+                   (78,43,'ether1','ether1','wan',1,1);
+             INSERT INTO traffic_samples(
+                 id,router_id,interface_id,started_at_ms,ended_at_ms,duration_ms,
+                 download_bytes,upload_bytes,download_bps,upload_bps,quality,source,created_at_ms
+             ) VALUES
+                 (101,42,77,1000,2000,1000,8000,4000,64000,32000,'exact','smoke-a',2000),
+                 (102,43,78,3000,4000,1000,16000,8000,128000,64000,'exact','smoke-b',4000);
+             INSERT INTO traffic_rollups(
+                 router_id,interface_id,bucket_start_ms,bucket_end_ms,bucket_size_ms,
+                 exact_download_bytes,exact_upload_bytes,exact_duration_ms,sample_count,
+                 download_avg_bps,upload_avg_bps,source,created_at_ms
+             ) VALUES
+                 (42,77,60000,120000,60000,1000,500,60000,1,1000,500,'rollup-a',120000),
+                 (43,78,60000,120000,60000,2000,1000,60000,1,2000,1000,'rollup-b',120000);
+             INSERT INTO device_overrides(router_id,mac,custom_name)
+             VALUES(42,'aa:bb:cc:dd:ee:ff','A-NAS'),(43,'aa:bb:cc:dd:ee:ff','B-NAS');
+             INSERT INTO config(key,value) VALUES('theme','dark'),('routeros_password','leak');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let unscoped = export_legacy(&database, &directory.join("unscoped.db"), None).unwrap_err();
+        assert!(
+            unscoped.to_string().contains("pass --router"),
+            "unexpected error: {unscoped}"
+        );
+        assert!(export_legacy(&database, &directory.join("unknown.db"), Some("missing")).is_err());
+        assert!(export_legacy(&database, &directory.join("empty.db"), Some("")).is_err());
+
+        let destination = directory.join("dev-b.db");
+        export_legacy(&database, &destination, Some("dev-b")).unwrap();
+        verify_manifest(&destination).unwrap();
+        let exported = Connection::open(&destination).unwrap();
+        let points: Vec<(i64, f64)> = exported
+            .prepare("SELECT ts, download_bps FROM traffic_points ORDER BY ts")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, 4000);
+        assert!((points[0].1 - 128_000.0).abs() < 1e-6);
+
+        let minutes: Vec<(i64, f64)> = exported
+            .prepare("SELECT bucket, download_avg FROM traffic_1m ORDER BY bucket")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(minutes.len(), 1);
+        assert_eq!(minutes[0].0, 60_000);
+        assert!((minutes[0].1 - 2_000.0 * 8_000.0 / 60_000.0).abs() < 1e-6);
+
+        let overrides: Vec<(String, String)> = exported
+            .prepare("SELECT mac, custom_name FROM device_overrides")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            overrides,
+            vec![("aa:bb:cc:dd:ee:ff".to_string(), "B-NAS".to_string())]
+        );
+
+        let metadata = |key: &str| -> String {
+            exported
+                .query_row(
+                    "SELECT value FROM routerview_export_metadata WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(metadata("source_router_id"), "dev-b");
+        assert!(metadata("projection_notice").contains("single-router projection"));
+        assert_eq!(
+            exported
+                .query_row("SELECT value FROM config WHERE key = 'theme'", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "dark"
+        );
+        assert!(!exported
+            .prepare("SELECT 1 FROM config WHERE key = 'routeros_password'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
+    #[test]
     fn legacy_export_records_the_actual_source_schema_version() {
         let directory = TestDirectory::new("legacy-export-source-version");
         let database = directory.join("source.db");
@@ -2304,7 +2498,7 @@ mod tests {
         drop(conn);
 
         let destination = directory.join("legacy.db");
-        export_legacy(&database, &destination).unwrap();
+        export_legacy(&database, &destination, None).unwrap();
         let exported = Connection::open(&destination).unwrap();
         let source_version: String = exported
             .query_row(
