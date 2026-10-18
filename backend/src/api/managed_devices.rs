@@ -339,13 +339,11 @@ async fn runtime_spec(
         )?
         .ok_or_else(|| AppError::Conflict("the managed device has no configuration row".into()))?;
     let allow_insecure_http = state.config.read().await.allow_insecure_router_http;
-    let legacy = state.traffic_db.legacy_device_id()?.as_deref() == Some(device_id);
     DeviceRuntimeSpec::from_device_config(
         device_id.to_string(),
         binding,
         &config,
         allow_insecure_http,
-        legacy,
     )
 }
 

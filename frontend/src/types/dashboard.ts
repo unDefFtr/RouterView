@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════════
-// Dashboard Data Types — mirrors the Rust ServerMessage protocol
+// Dashboard Data Types — mirrors the Rust dashboard payload types
 // ═══════════════════════════════════════════════════════════════════
 
 export interface SystemInfo {

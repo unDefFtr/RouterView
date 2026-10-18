@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Timelike};
 use futures_util::FutureExt;
 use serde::Serialize;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
@@ -24,7 +24,7 @@ use crate::db::{
     TrafficQuality, TrafficQuery, TrafficSampleInput,
 };
 use crate::error::AppError;
-use crate::ws::protocol::*;
+use crate::ws::protocol::{DashboardSnapshot, DashboardUpdate, IspStability, TrafficPoint};
 
 const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 const AGGREGATE_INTERFACE_KEY: &str = "__aggregate__";
@@ -150,7 +150,6 @@ pub(crate) struct DeviceWorker {
     spec: DeviceRuntimeSpec,
     connector: BackendConnector,
     traffic_db: Arc<TrafficDb>,
-    broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
     snapshot_cache: Arc<SnapshotCache>,
     probe_state: ProbeServiceHandle,
     client: Option<Box<dyn RouterBackend>>,
@@ -195,7 +194,6 @@ impl DeviceWorker {
         spec: DeviceRuntimeSpec,
         connector: BackendConnector,
         traffic_db: Arc<TrafficDb>,
-        broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<SnapshotCache>,
         probe_state: ProbeServiceHandle,
         lifecycle: Arc<DeviceLifecycle>,
@@ -208,7 +206,6 @@ impl DeviceWorker {
             spec,
             connector,
             traffic_db,
-            broadcast_tx,
             snapshot_cache,
             probe_state,
             client: None,
@@ -326,24 +323,14 @@ impl DeviceWorker {
         if *self.stop_rx.borrow() {
             return false;
         }
-        // Every managed device has its own scoped stream; the unscoped stream
-        // stays owned by the durable legacy publisher.
         self.snapshot_cache
             .publish_connection_status(
                 &self.spec.device_id,
                 self.spec.binding.runtime_generation,
                 false,
-                last_poll.clone(),
+                last_poll,
             )
             .await;
-        if self.spec.legacy_publish {
-            let _ = self
-                .broadcast_tx
-                .send(Arc::new(ServerMessage::ConnectionStatus {
-                    connected: false,
-                    last_poll,
-                }));
-        }
         true
     }
 
@@ -574,7 +561,7 @@ impl DeviceWorker {
             &self.traffic_db,
             self.spec.binding.router_id,
         );
-        // One diff decides both the scoped v2 frame and the legacy broadcast.
+        // One diff decides the scoped v2 frame.
         let update = if self.first_poll {
             None
         } else {
@@ -594,7 +581,6 @@ impl DeviceWorker {
                 &self.spec.device_id,
                 self.spec.binding.runtime_generation,
                 Arc::new(snapshot.clone()),
-                self.spec.legacy_publish,
                 change,
             )
             .await;
@@ -609,18 +595,7 @@ impl DeviceWorker {
                 device_id = %self.spec.device_id,
                 "First poll successful - sending snapshot"
             );
-            if self.spec.legacy_publish {
-                let msg = Arc::new(ServerMessage::Snapshot {
-                    data: snapshot.clone(),
-                });
-                let _ = self.broadcast_tx.send(msg);
-            }
             self.first_poll = false;
-        } else if let Some(update) = update.filter(|_| self.spec.legacy_publish) {
-            let msg = Arc::new(ServerMessage::Update {
-                data: (*update).clone(),
-            });
-            let _ = self.broadcast_tx.send(msg);
         }
         self.prev_snapshot = Some(snapshot);
 

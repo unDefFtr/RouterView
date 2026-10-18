@@ -1,34 +1,9 @@
-use serde::{Deserialize, Serialize};
+//! Shared dashboard payload types.
+//!
+//! These structs describe router state and differential updates. The
+//! device-scoped v2 stream wraps them in its own envelopes.
 
-/// Envelope for all WebSocket messages sent from server to client.
-///
-/// The `type` field discriminates between snapshot, differential update,
-/// and connection status notifications.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "type")]
-pub enum ServerMessage {
-    /// Full dashboard state — sent on initial WebSocket connection.
-    #[serde(rename = "snapshot")]
-    Snapshot {
-        #[serde(rename = "data")]
-        data: DashboardSnapshot,
-    },
-    /// Differential update — only changed fields since last poll.
-    #[serde(rename = "update")]
-    Update {
-        #[serde(rename = "data")]
-        data: DashboardUpdate,
-    },
-    /// Router connectivity status notification.
-    #[serde(rename = "connection_status")]
-    ConnectionStatus {
-        /// Whether the router is reachable (was `routeros`, now generic)
-        #[serde(rename = "connected")]
-        connected: bool,
-        #[serde(rename = "lastPoll")]
-        last_poll: Option<String>,
-    },
-}
+use serde::{Deserialize, Serialize};
 
 /// Complete dashboard state snapshot.
 #[derive(Serialize, Deserialize, Clone, Debug)]

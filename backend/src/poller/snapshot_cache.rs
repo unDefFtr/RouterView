@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -52,17 +51,12 @@ pub(crate) struct DeviceEvent {
     pub(crate) payload: DeviceEventPayload,
 }
 
-/// One device's most recent published snapshot. `sequence` orders publications
-/// across devices so the legacy single WebSocket stream keeps returning the most
-/// recent dashboard while deletion and overrides stay scoped to their device.
-/// `stream_sequence` is the device-scoped, per-generation state-frame counter.
-/// `legacy` marks the single device allowed to publish to the unscoped stream.
+/// One device's most recent published snapshot. `stream_sequence` is the
+/// device-scoped, per-generation state-frame counter.
 pub(crate) struct CachedDeviceSnapshot {
     pub(crate) generation: i64,
-    pub(crate) sequence: u64,
     pub(crate) stream_sequence: u64,
     pub(crate) snapshot: Option<Arc<DashboardSnapshot>>,
-    pub(crate) legacy: bool,
     events: broadcast::Sender<Arc<DeviceEvent>>,
 }
 
@@ -78,7 +72,6 @@ pub(crate) struct CacheState {
 /// poll for one device can never clear or clobber another device's state.
 pub struct SnapshotCache {
     state: RwLock<CacheState>,
-    next_sequence: AtomicU64,
 }
 
 /// Atomic subscription baseline: the generation, the emitted sequence, and the
@@ -116,14 +109,12 @@ fn baseline_of(entry: &CachedDeviceSnapshot) -> DeviceBaseline {
     }
 }
 
-fn new_entry(generation: i64, legacy: bool) -> CachedDeviceSnapshot {
+fn new_entry(generation: i64) -> CachedDeviceSnapshot {
     let (events, _) = broadcast::channel(DEVICE_EVENT_BUFFER);
     CachedDeviceSnapshot {
         generation,
-        sequence: 0,
         stream_sequence: 0,
         snapshot: None,
-        legacy,
         events,
     }
 }
@@ -147,22 +138,7 @@ impl SnapshotCache {
                 entries: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
-            next_sequence: AtomicU64::new(0),
         })
-    }
-
-    /// Most recently published legacy-publisher snapshot. Devices that are not
-    /// designated for the unscoped stream never contribute.
-    pub(crate) async fn read_legacy(&self) -> Option<Arc<DashboardSnapshot>> {
-        self.state
-            .read()
-            .await
-            .entries
-            .values()
-            .filter(|entry| entry.legacy)
-            .filter_map(|entry| entry.snapshot.as_ref().map(|s| (entry.sequence, s.clone())))
-            .max_by_key(|(sequence, _)| *sequence)
-            .map(|(_, snapshot)| snapshot)
     }
 
     /// Register a device subscription and capture its baseline atomically.
@@ -182,7 +158,7 @@ impl SnapshotCache {
         let entry = state
             .entries
             .entry(device_id.to_string())
-            .or_insert_with(|| new_entry(expected_generation, false));
+            .or_insert_with(|| new_entry(expected_generation));
         if entry.generation < expected_generation {
             send_reset(entry, device_id, DeviceResetReason::RuntimeReplaced);
             entry.generation = expected_generation;
@@ -194,8 +170,8 @@ impl SnapshotCache {
         DeviceSubscriptionStart::Active { baseline, receiver }
     }
 
-    /// Read the current cache entry for lag recovery. Never consults the legacy
-    /// view: recovery is scoped to the device the client subscribed to.
+    /// Read the current cache entry for lag recovery. Recovery is scoped to the
+    /// device the client subscribed to.
     pub(crate) async fn recover(&self, device_id: &str) -> DeviceRecovery {
         let state = self.state.read().await;
         if let Some(&runtime_generation) = state.tombstones.get(device_id) {
@@ -218,7 +194,6 @@ impl SnapshotCache {
         device_id: &str,
         generation: i64,
         snapshot: Arc<DashboardSnapshot>,
-        legacy: bool,
         change: Option<PublishedChange>,
     ) -> bool {
         let mut state = self.state.write().await;
@@ -228,7 +203,7 @@ impl SnapshotCache {
         let entry = state
             .entries
             .entry(device_id.to_string())
-            .or_insert_with(|| new_entry(generation, false));
+            .or_insert_with(|| new_entry(generation));
         if generation < entry.generation {
             return false;
         }
@@ -240,8 +215,6 @@ impl SnapshotCache {
         }
         let had_snapshot = entry.snapshot.is_some();
         entry.snapshot = Some(snapshot.clone());
-        entry.legacy = legacy;
-        entry.sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let change = if had_snapshot {
             change
         } else {
@@ -265,7 +238,7 @@ impl SnapshotCache {
     }
 
     /// Emit a connection status frame for this device generation. It never
-    /// changes the cached snapshot or the legacy ordering.
+    /// changes the cached snapshot.
     pub(crate) async fn publish_connection_status(
         &self,
         device_id: &str,
@@ -280,7 +253,7 @@ impl SnapshotCache {
         let entry = state
             .entries
             .entry(device_id.to_string())
-            .or_insert_with(|| new_entry(generation, false));
+            .or_insert_with(|| new_entry(generation));
         if generation < entry.generation {
             return false;
         }
@@ -317,7 +290,7 @@ impl SnapshotCache {
         let Some(entry) = state.entries.get_mut(device_id) else {
             state
                 .entries
-                .insert(device_id.to_string(), new_entry(new_generation, false));
+                .insert(device_id.to_string(), new_entry(new_generation));
             return false;
         };
         if new_generation < entry.generation {
@@ -376,7 +349,6 @@ impl SnapshotCache {
         let mut snapshot = (**current).clone();
         update(&mut snapshot);
         let snapshot = Arc::new(snapshot);
-        entry.sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         entry.snapshot = Some(snapshot.clone());
         entry.stream_sequence = entry.stream_sequence.saturating_add(1);
         let _ = entry.events.send(Arc::new(DeviceEvent {
@@ -471,143 +443,60 @@ mod tests {
     async fn per_device_entries_never_clobber_each_other() {
         let cache = SnapshotCache::new();
         cache
-            .publish("a", 0, snapshot("a"), true, Some(PublishedChange::Snapshot))
+            .publish("a", 0, snapshot("a"), Some(PublishedChange::Snapshot))
             .await;
         cache
-            .publish(
-                "b",
-                0,
-                snapshot("b"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("b", 0, snapshot("b"), Some(PublishedChange::Snapshot))
             .await;
-        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a");
+        let DeviceRecovery::Active(baseline) = cache.recover("a").await else {
+            panic!("a must be active");
+        };
+        assert_eq!(model(baseline.snapshot.as_ref().unwrap()), "a");
 
         cache.mark_deleted("a", 0).await;
-        assert!(cache.read_legacy().await.is_none());
         assert!(matches!(
-            cache.recover("b").await,
-            DeviceRecovery::Active(DeviceBaseline { generation: 0, .. })
+            cache.recover("a").await,
+            DeviceRecovery::Deleted { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn non_legacy_devices_never_reach_the_legacy_snapshot() {
-        let cache = SnapshotCache::new();
-        cache
-            .publish(
-                "b",
-                0,
-                snapshot("b"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
-            .await;
-        assert!(cache.read_legacy().await.is_none());
-
-        // The legacy device's newer entry still wins over a later non-legacy one.
-        cache
-            .publish("a", 0, snapshot("a"), true, Some(PublishedChange::Snapshot))
-            .await;
-        cache
-            .publish(
-                "b",
-                0,
-                snapshot("b-later"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
-            .await;
-        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a");
-    }
-
-    #[tokio::test]
-    async fn legacy_view_still_uses_only_the_designated_snapshot() {
-        let cache = SnapshotCache::new();
-        cache
-            .publish(
-                "a",
-                0,
-                snapshot("a-first"),
-                true,
-                Some(PublishedChange::Snapshot),
-            )
-            .await;
-        cache
-            .publish(
-                "other",
-                0,
-                snapshot("other"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
-            .await;
-        cache
-            .publish(
-                "a",
-                0,
-                snapshot("a-second"),
-                true,
-                Some(PublishedChange::Snapshot),
-            )
-            .await;
-
-        // Global ordering: the newest legacy publication wins.
-        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a-second");
+        let DeviceRecovery::Active(baseline) = cache.recover("b").await else {
+            panic!("b must be active");
+        };
+        assert_eq!(model(baseline.snapshot.as_ref().unwrap()), "b");
     }
 
     #[tokio::test]
     async fn lower_generation_publication_is_discarded() {
         let cache = SnapshotCache::new();
         cache
-            .publish(
-                "a",
-                2,
-                snapshot("current"),
-                true,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 2, snapshot("current"), Some(PublishedChange::Snapshot))
             .await;
         assert!(
             !cache
-                .publish(
-                    "a",
-                    1,
-                    snapshot("stale"),
-                    true,
-                    Some(PublishedChange::Snapshot)
-                )
+                .publish("a", 1, snapshot("stale"), Some(PublishedChange::Snapshot))
                 .await
         );
-        assert_eq!(model(&cache.read_legacy().await.unwrap()), "current");
+        let DeviceRecovery::Active(baseline) = cache.recover("a").await else {
+            panic!("a must be active");
+        };
+        assert_eq!(model(baseline.snapshot.as_ref().unwrap()), "current");
 
         cache
-            .publish(
-                "a",
-                3,
-                snapshot("newer"),
-                true,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 3, snapshot("newer"), Some(PublishedChange::Snapshot))
             .await;
-        assert_eq!(model(&cache.read_legacy().await.unwrap()), "newer");
+        let DeviceRecovery::Active(baseline) = cache.recover("a").await else {
+            panic!("a must be active");
+        };
+        assert_eq!(model(baseline.snapshot.as_ref().unwrap()), "newer");
     }
 
     #[tokio::test]
     async fn update_only_touches_the_matching_device() {
         let cache = SnapshotCache::new();
         cache
-            .publish("a", 0, snapshot("a"), true, Some(PublishedChange::Snapshot))
+            .publish("a", 0, snapshot("a"), Some(PublishedChange::Snapshot))
             .await;
         cache
-            .publish(
-                "b",
-                0,
-                snapshot("b"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("b", 0, snapshot("b"), Some(PublishedChange::Snapshot))
             .await;
 
         assert!(
@@ -625,7 +514,14 @@ mod tests {
                 .await
         );
 
-        assert_eq!(model(&cache.read_legacy().await.unwrap()), "a-updated");
+        let DeviceRecovery::Active(baseline) = cache.recover("a").await else {
+            panic!("a must be active");
+        };
+        assert_eq!(model(baseline.snapshot.as_ref().unwrap()), "a-updated");
+        let DeviceRecovery::Active(baseline) = cache.recover("b").await else {
+            panic!("b must be active");
+        };
+        assert_eq!(model(baseline.snapshot.as_ref().unwrap()), "b");
         let state = cache.write_guard().await;
         let entries: StdHashMap<_, _> = state
             .entries
@@ -648,7 +544,6 @@ mod tests {
                             "a",
                             0,
                             snapshot(&format!("v{index}")),
-                            false,
                             Some(PublishedChange::Snapshot),
                         )
                         .await;
@@ -683,13 +578,7 @@ mod tests {
         let cache = SnapshotCache::new();
         let (_, mut receiver) = active(cache.subscribe("a", 0).await);
         cache
-            .publish(
-                "a",
-                0,
-                snapshot("v1"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 0, snapshot("v1"), Some(PublishedChange::Snapshot))
             .await;
         assert!(
             cache
@@ -697,7 +586,6 @@ mod tests {
                     "a",
                     0,
                     snapshot("v2"),
-                    false,
                     Some(PublishedChange::Update(update())),
                 )
                 .await
@@ -734,13 +622,7 @@ mod tests {
         assert!(baseline.snapshot.is_none());
 
         cache
-            .publish(
-                "a",
-                0,
-                snapshot("v1"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 0, snapshot("v1"), Some(PublishedChange::Snapshot))
             .await;
         let event = next_event(&mut receiver).await;
         assert!(matches!(event.payload, DeviceEventPayload::Snapshot(_)));
@@ -764,13 +646,7 @@ mod tests {
 
         let mut fresh = active(cache.subscribe("a", 1).await).1;
         cache
-            .publish(
-                "a",
-                1,
-                snapshot("v1"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 1, snapshot("v1"), Some(PublishedChange::Snapshot))
             .await;
         let event = next_event(&mut fresh).await;
         assert_eq!(event.runtime_generation, 1);
@@ -783,13 +659,7 @@ mod tests {
         let cache = SnapshotCache::new();
         let (_, mut receiver) = active(cache.subscribe("a", 2).await);
         cache
-            .publish(
-                "a",
-                2,
-                snapshot("v1"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 2, snapshot("v1"), Some(PublishedChange::Snapshot))
             .await;
         assert_eq!(next_event(&mut receiver).await.sequence, 1);
 
@@ -799,13 +669,7 @@ mod tests {
         assert_eq!(reset.sequence, 2);
 
         cache
-            .publish(
-                "a",
-                2,
-                snapshot("v2"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 2, snapshot("v2"), Some(PublishedChange::Snapshot))
             .await;
         let snapshot = next_event(&mut receiver).await;
         assert_eq!(snapshot.runtime_generation, 2);
@@ -816,25 +680,13 @@ mod tests {
     async fn stale_generation_publication_cannot_recreate_a_replaced_snapshot() {
         let cache = SnapshotCache::new();
         cache
-            .publish(
-                "a",
-                0,
-                snapshot("v1"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 0, snapshot("v1"), Some(PublishedChange::Snapshot))
             .await;
         assert!(cache.begin_replacement("a", 1).await);
 
         assert!(
             !cache
-                .publish(
-                    "a",
-                    0,
-                    snapshot("stale"),
-                    false,
-                    Some(PublishedChange::Snapshot)
-                )
+                .publish("a", 0, snapshot("stale"), Some(PublishedChange::Snapshot))
                 .await
         );
         let DeviceRecovery::Active(baseline) = cache.recover("a").await else {
@@ -850,20 +702,13 @@ mod tests {
         let cache = SnapshotCache::new();
         let (_, mut receiver) = active(cache.subscribe("a", 0).await);
         cache
-            .publish(
-                "a",
-                0,
-                snapshot("v1"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 0, snapshot("v1"), Some(PublishedChange::Snapshot))
             .await;
         cache
             .publish(
                 "a",
                 0,
                 snapshot("v2"),
-                false,
                 Some(PublishedChange::Update(update())),
             )
             .await;
@@ -889,16 +734,9 @@ mod tests {
         ));
         assert!(
             !cache
-                .publish(
-                    "a",
-                    1,
-                    snapshot("late"),
-                    false,
-                    Some(PublishedChange::Snapshot)
-                )
+                .publish("a", 1, snapshot("late"), Some(PublishedChange::Snapshot))
                 .await
         );
-        assert!(cache.read_legacy().await.is_none());
     }
 
     #[tokio::test]
@@ -932,22 +770,10 @@ mod tests {
         assert!(b_baseline.snapshot.is_none());
 
         cache
-            .publish(
-                "a",
-                0,
-                snapshot("a"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("a", 0, snapshot("a"), Some(PublishedChange::Snapshot))
             .await;
         cache
-            .publish(
-                "b",
-                0,
-                snapshot("b"),
-                false,
-                Some(PublishedChange::Snapshot),
-            )
+            .publish("b", 0, snapshot("b"), Some(PublishedChange::Snapshot))
             .await;
         assert!(matches!(
             next_event(&mut b_receiver).await.payload,
@@ -970,7 +796,6 @@ mod tests {
                 "b",
                 0,
                 snapshot("b-later"),
-                false,
                 Some(PublishedChange::Update(update())),
             )
             .await;
@@ -988,7 +813,6 @@ mod tests {
                     "a",
                     0,
                     snapshot(&format!("v{index}")),
-                    false,
                     Some(PublishedChange::Update(update())),
                 )
                 .await;
@@ -1009,8 +833,6 @@ mod tests {
             &format!("v{}", DEVICE_EVENT_BUFFER + 7)
         );
         assert_eq!(baseline.sequence, (DEVICE_EVENT_BUFFER + 8) as u64);
-        // Lag recovery is device-scoped; the legacy view is untouched.
-        assert!(cache.read_legacy().await.is_none());
     }
 
     #[tokio::test]
@@ -1040,7 +862,6 @@ mod tests {
         };
         assert_eq!(baseline.sequence, 1);
         assert!(baseline.snapshot.is_none());
-        assert!(cache.read_legacy().await.is_none());
 
         // A stale generation can never roll the entry back.
         assert!(!cache.publish_connection_status("a", 3, true, None).await);

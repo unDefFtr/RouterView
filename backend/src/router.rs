@@ -134,7 +134,6 @@ mod tests {
                 WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
                 MAX_CONNECTIONS_PER_SOURCE,
             },
-            protocol::ServerMessage,
             tracker::WsSessionTracker,
         },
     };
@@ -177,12 +176,10 @@ mod tests {
         let traffic_db = Arc::new(TrafficDb::open(&PathBuf::from(":memory:")).unwrap());
         let instance_id = traffic_db.instance_id().unwrap();
         let config = Arc::new(tokio::sync::RwLock::new(test_merged_config()));
-        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<Arc<ServerMessage>>(8);
         let last_snapshot = crate::poller::snapshot_cache::SnapshotCache::new();
         let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
         let coordinator = DeviceCoordinator::new_with_connector(
             config.clone(),
-            broadcast_tx.clone(),
             last_snapshot.clone(),
             traffic_db.clone(),
             probe_targets.clone(),
@@ -194,7 +191,6 @@ mod tests {
 
         Arc::new(AppState {
             config,
-            broadcast_tx,
             ws_connections: Arc::new(WsConnectionLimiter::new(
                 MAX_CONNECTIONS_GLOBAL,
                 MAX_CONNECTIONS_PER_SESSION,
@@ -744,7 +740,7 @@ mod tests {
             )
             .unwrap();
         let admin = setup_admin(&client, &server, &token).await;
-        let first = register(&client, &server, &admin, "192.0.2.61").await;
+        register(&client, &server, &admin, "192.0.2.61").await;
         register(&client, &server, &admin, "192.0.2.62").await;
 
         let (status, list) = get_json(&client, &server, &admin, "/api/managed-devices").await;
@@ -765,11 +761,6 @@ mod tests {
                 .unwrap()
                 .len(),
             2
-        );
-        assert_eq!(
-            server.state.traffic_db.legacy_device_id().unwrap(),
-            first["device_id"].as_str().map(str::to_string),
-            "the first device keeps the legacy designation"
         );
     }
 
@@ -1293,7 +1284,10 @@ mod tests {
             .device_coordinator
             .readiness_for(&device_id)
             .is_none());
-        assert!(server.state.last_snapshot.read_legacy().await.is_none());
+        assert!(matches!(
+            server.state.last_snapshot.recover(&device_id).await,
+            crate::poller::snapshot_cache::DeviceRecovery::Deleted { .. }
+        ));
     }
 
     #[derive(Default)]
@@ -1402,15 +1396,6 @@ mod tests {
             .expect("registration committed before reconcile")
             .device_id
             .clone();
-        assert_eq!(
-            server
-                .state
-                .traffic_db
-                .legacy_device_id()
-                .unwrap()
-                .as_deref(),
-            Some(device_id.as_str())
-        );
 
         let clear = tokio::spawn({
             let client = client.clone();
@@ -2149,116 +2134,6 @@ mod tests {
         assert_eq!(rows, 0);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn terminal_override_broadcasts_only_for_the_legacy_publisher() {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
-        server
-            .state
-            .traffic_db
-            .test_connection()
-            .execute(
-                "INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,NULL,1,0)",
-                [],
-            )
-            .unwrap();
-        let admin = setup_admin(&client, &server, &token).await;
-        let legacy = register(&client, &server, &admin, "192.0.2.90").await;
-        let other = register(&client, &server, &admin, "192.0.2.91").await;
-        let legacy_id = legacy["device_id"].as_str().unwrap().to_string();
-        let other_id = other["device_id"].as_str().unwrap().to_string();
-        assert_eq!(
-            server
-                .state
-                .traffic_db
-                .legacy_device_id()
-                .unwrap()
-                .as_deref(),
-            Some(legacy_id.as_str())
-        );
-
-        // Both devices have cached snapshots, so the publication decision is the
-        // legacy designation alone rather than a cache miss. The worker has
-        // already created a stream-only entry at the current runtime generation,
-        // so the fixture must publish at that same generation.
-        let legacy_generation = server
-            .state
-            .traffic_db
-            .managed_device_runtime(&legacy_id)
-            .unwrap()
-            .expect("legacy device is managed")
-            .runtime_generation;
-        let other_generation = server
-            .state
-            .traffic_db
-            .managed_device_runtime(&other_id)
-            .unwrap()
-            .expect("other device is managed")
-            .runtime_generation;
-        server
-            .state
-            .last_snapshot
-            .publish(
-                &legacy_id,
-                legacy_generation,
-                test_snapshot(),
-                true,
-                Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
-            )
-            .await;
-        server
-            .state
-            .last_snapshot
-            .publish(
-                &other_id,
-                other_generation,
-                test_snapshot(),
-                false,
-                Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
-            )
-            .await;
-
-        let mut rx = server.state.broadcast_tx.subscribe();
-        while rx.try_recv().is_ok() {}
-
-        let (status, body) = put_override(
-            &client,
-            &server,
-            &admin,
-            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={other_id}"),
-            json!({"custom_name": "Other"}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let mut snapshots = 0;
-        while let Ok(message) = rx.try_recv() {
-            if matches!(message.as_ref(), ServerMessage::Snapshot { .. }) {
-                snapshots += 1;
-            }
-        }
-        assert_eq!(
-            snapshots, 0,
-            "a non-legacy device must not publish through the legacy stream"
-        );
-
-        let (status, body) = put_override(
-            &client,
-            &server,
-            &admin,
-            &format!("/api/devices/aa:bb:cc:dd:ee:ff?device_id={legacy_id}"),
-            json!({"custom_name": "Legacy"}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let mut snapshots = 0;
-        while let Ok(message) = rx.try_recv() {
-            if matches!(message.as_ref(), ServerMessage::Snapshot { .. }) {
-                snapshots += 1;
-            }
-        }
-        assert_eq!(snapshots, 1);
-    }
-
     // ── Device-scoped WebSocket v2 ───────────────────────────────────
 
     type V2Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -2392,7 +2267,6 @@ mod tests {
                     device_id,
                     generation,
                     v2_snapshot(model),
-                    false,
                     Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
                 )
                 .await
@@ -2409,7 +2283,6 @@ mod tests {
                     device_id,
                     generation,
                     v2_snapshot(model),
-                    false,
                     Some(crate::poller::snapshot_cache::PublishedChange::Update(
                         v2_update()
                     )),
@@ -2960,39 +2833,6 @@ mod tests {
         )
         .await;
         assert_eq!(next_json(&mut admitted).await["type"], "service_snapshot");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn v2_messages_never_reach_the_legacy_broadcast() {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
-        let admin = setup_admin(&client, &server, &token).await;
-        let raw = server
-            .state
-            .traffic_db
-            .create_test_router(None, "192.0.2.140", 1_000)
-            .unwrap();
-        let device_id = raw.internal_uuid.clone();
-
-        let mut legacy = server.state.broadcast_tx.subscribe();
-        while legacy.try_recv().is_ok() {}
-
-        let mut socket = v2_connect(&server, &admin).await;
-        send_json(
-            &mut socket,
-            json!({"type": "subscribe", "device_id": device_id, "subscription_id": "r1"}),
-        )
-        .await;
-        assert_eq!(next_json(&mut socket).await["type"], "connection_status");
-
-        publish_snapshot(&server, &device_id, "raw-state").await;
-        let frame = next_json(&mut socket).await;
-        assert_eq!(frame["type"], "snapshot");
-        assert_eq!(frame["data"]["system"]["model"], "raw-state");
-        assert!(
-            legacy.try_recv().is_err(),
-            "a v2 publication must never reach the legacy broadcast"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

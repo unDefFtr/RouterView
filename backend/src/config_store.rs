@@ -132,8 +132,6 @@ impl ConfigStore {
     ) -> Result<ServiceConfig, AppError> {
         db.finish_migrations(env, cipher)
             .map_err(|error| AppError::Internal(error.to_string()))?;
-        db.ensure_legacy_device_designation()
-            .map_err(|error| AppError::Internal(error.to_string()))?;
         let mut values = db.get_all_config()?;
         let revision = values.remove("config_revision").unwrap_or_default();
         values.retain(|key, _| SERVICE_CONFIG_KEYS.contains(&key.as_str()));

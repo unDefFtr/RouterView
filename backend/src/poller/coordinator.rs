@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio::sync::{mpsc, watch, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -21,7 +21,6 @@ use crate::config_store::ServiceConfig;
 use crate::db::device_config::ManagedDeviceConfig;
 use crate::db::{ManagedRouterBinding, TombstoneOutcome, TrafficDb};
 use crate::error::AppError;
-use crate::ws::protocol::ServerMessage;
 
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -32,8 +31,6 @@ pub(crate) struct DeviceRuntimeSpec {
     pub binding: ManagedRouterBinding,
     pub connection: RouterConnectionConfig,
     pub poll_interval: Duration,
-    /// Only the durable legacy publisher may write the unscoped WebSocket stream.
-    pub legacy_publish: bool,
 }
 
 impl DeviceRuntimeSpec {
@@ -42,7 +39,6 @@ impl DeviceRuntimeSpec {
         binding: ManagedRouterBinding,
         config: &ManagedDeviceConfig,
         allow_insecure_http: bool,
-        legacy_publish: bool,
     ) -> Result<Self, AppError> {
         let router_type = match config.router_type.as_str() {
             "routeros" => RouterType::RouterOs,
@@ -68,7 +64,6 @@ impl DeviceRuntimeSpec {
                 allow_insecure_http,
             },
             poll_interval: Duration::from_secs(config.poll_interval_secs.max(1)),
-            legacy_publish,
         })
     }
 }
@@ -185,7 +180,6 @@ impl ServiceHandles {
 
 struct CoordinatorInner {
     config: Arc<RwLock<ServiceConfig>>,
-    broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
     snapshot_cache: Arc<SnapshotCache>,
     traffic_db: Arc<TrafficDb>,
     probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
@@ -245,7 +239,6 @@ impl CoordinatorInner {
             spec.clone(),
             self.connector.clone(),
             self.traffic_db.clone(),
-            self.broadcast_tx.clone(),
             self.snapshot_cache.clone(),
             self.probe_state.clone(),
             slot.lifecycle.clone(),
@@ -322,8 +315,7 @@ impl CoordinatorInner {
         }
         let same_runtime = current.spec.device_id == spec.device_id
             && current.spec.binding == spec.binding
-            && current.spec.connection == spec.connection
-            && current.spec.legacy_publish == spec.legacy_publish;
+            && current.spec.connection == spec.connection;
         if same_runtime {
             let _gate = slot.lifecycle.apply.clone().lock_owned().await;
             if self.is_shutting_down() {
@@ -563,7 +555,6 @@ impl DeviceCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: Arc<RwLock<ServiceConfig>>,
-        broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<SnapshotCache>,
         traffic_db: Arc<TrafficDb>,
         probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
@@ -571,7 +562,6 @@ impl DeviceCoordinator {
     ) -> Self {
         Self::new_with_connector(
             config,
-            broadcast_tx,
             snapshot_cache,
             traffic_db,
             probe_targets,
@@ -583,7 +573,6 @@ impl DeviceCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_connector(
         config: Arc<RwLock<ServiceConfig>>,
-        broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
         snapshot_cache: Arc<SnapshotCache>,
         traffic_db: Arc<TrafficDb>,
         probe_targets: Arc<RwLock<Vec<(String, String, String)>>>,
@@ -596,7 +585,6 @@ impl DeviceCoordinator {
         Self {
             inner: Arc::new(CoordinatorInner {
                 config,
-                broadcast_tx,
                 snapshot_cache,
                 traffic_db,
                 probe_targets,
@@ -1278,7 +1266,6 @@ mod tests {
         control: CoordinatorControl,
         handle: JoinHandle<()>,
         snapshots: Arc<snapshot_cache::SnapshotCache>,
-        broadcasts: tokio::sync::broadcast::Sender<Arc<ServerMessage>>,
     }
 
     impl Harness {
@@ -1362,7 +1349,6 @@ mod tests {
                 allow_insecure_http: false,
             },
             poll_interval: Duration::from_millis(50),
-            legacy_publish: true,
         };
         (router.id, router.internal_uuid, spec)
     }
@@ -1399,6 +1385,16 @@ mod tests {
         Arc::new(serde_json::from_value(value).unwrap())
     }
 
+    fn recovered_snapshot(
+        recovery: snapshot_cache::DeviceRecovery,
+    ) -> Option<Arc<crate::ws::protocol::DashboardSnapshot>> {
+        match recovery {
+            snapshot_cache::DeviceRecovery::Active(baseline) => baseline.snapshot,
+            snapshot_cache::DeviceRecovery::Deleted { .. }
+            | snapshot_cache::DeviceRecovery::Unknown => None,
+        }
+    }
+
     async fn subscribed(
         harness: &Harness,
         spec: &DeviceRuntimeSpec,
@@ -1427,12 +1423,10 @@ mod tests {
         options: CoordinatorOptions,
     ) -> Harness {
         let config = Arc::new(RwLock::new(test_config()));
-        let (broadcast_tx, _) = broadcast::channel(32);
         let snapshot_cache = SnapshotCache::new();
         let probe_targets = Arc::new(RwLock::new(Vec::new()));
         let coordinator = DeviceCoordinator::new_with_connector(
             config,
-            broadcast_tx.clone(),
             snapshot_cache.clone(),
             db.clone(),
             probe_targets,
@@ -1445,7 +1439,6 @@ mod tests {
             control,
             handle,
             snapshots: snapshot_cache,
-            broadcasts: broadcast_tx,
         }
     }
 
@@ -1920,7 +1913,11 @@ mod tests {
         assert_eq!(device.live_backends(), 0, "no Adapter may survive deletion");
         assert_eq!(durable_generation(&db, router_id), 1);
         assert!(!history_readable(&db, &device_id));
-        assert!(harness.snapshots.read_legacy().await.is_none());
+        assert!(matches!(
+            harness.snapshots.recover(&device_id).await,
+            snapshot_cache::DeviceRecovery::Deleted { .. }
+                | snapshot_cache::DeviceRecovery::Unknown
+        ));
         assert!(harness.control.readiness_for(&spec.device_id).is_none());
         harness.shutdown().await;
     }
@@ -1948,7 +1945,11 @@ mod tests {
         assert_eq!(device.live_backends(), 0);
         assert!(!history_readable(&db, &device_id));
         assert_eq!(durable_generation(&db, router_id), 1);
-        assert!(harness.snapshots.read_legacy().await.is_none());
+        assert!(matches!(
+            harness.snapshots.recover(&device_id).await,
+            snapshot_cache::DeviceRecovery::Deleted { .. }
+                | snapshot_cache::DeviceRecovery::Unknown
+        ));
         harness.shutdown().await;
     }
 
@@ -1963,7 +1964,6 @@ mod tests {
         )])));
         let (options, _batches) = drain_options(Duration::from_secs(2));
         let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
-        let mut broadcasts = harness.broadcasts.subscribe();
 
         // The first poll only establishes the durable checkpoint; arm the seam for
         // the first observation that would commit a sample.
@@ -1972,11 +1972,13 @@ mod tests {
         db.hooks.set_before_sample_write(Some(blocking_hook(&gate)));
         wait_until(|| gate.reached()).await;
 
-        let cached_before = harness.snapshots.read_legacy().await;
+        let cached_before = recovered_snapshot(harness.snapshots.recover(&device_id).await);
+        assert!(
+            cached_before.is_some(),
+            "the device must have a cached snapshot before the tombstone"
+        );
         let samples_before = sample_count(&db);
         let readiness_before = harness.control.readiness_for(&spec.device_id);
-        // Drop everything published before the tombstone; only later messages count.
-        while broadcasts.try_recv().is_ok() {}
 
         assert_eq!(
             db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
@@ -1994,35 +1996,15 @@ mod tests {
             samples_before,
             "the fenced observation must not commit a sample"
         );
-        let cached_after = harness.snapshots.read_legacy().await;
-        match (&cached_before, &cached_after) {
-            (Some(before), Some(after)) => assert!(
-                Arc::ptr_eq(before, after),
-                "a fenced observation must not republish the snapshot"
-            ),
-            (None, None) => {}
-            _ => panic!("the cache entry appeared or vanished without a publication"),
-        }
+        let cached_after = recovered_snapshot(harness.snapshots.recover(&device_id).await);
+        assert!(
+            matches!((&cached_before, &cached_after), (Some(before), Some(after)) if Arc::ptr_eq(before, after)),
+            "a fenced observation must not republish the snapshot"
+        );
         assert_eq!(
             harness.control.readiness_for(&spec.device_id),
             readiness_before,
             "a fenced observation must not publish readiness"
-        );
-        let mut published = Vec::new();
-        while let Ok(message) = broadcasts.try_recv() {
-            published.push(message);
-        }
-        let dashboard: Vec<&str> = published
-            .iter()
-            .filter_map(|message| match message.as_ref() {
-                ServerMessage::Snapshot { .. } => Some("snapshot"),
-                ServerMessage::Update { .. } => Some("update"),
-                ServerMessage::ConnectionStatus { .. } => None,
-            })
-            .collect();
-        assert!(
-            dashboard.is_empty(),
-            "no dashboard message may be broadcast after the tombstone: {dashboard:?}"
         );
         wait_until(|| device.live_backends() == 0).await;
         harness.shutdown().await;
@@ -2090,7 +2072,7 @@ mod tests {
         harness.shutdown().await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn publish_hook_after_tombstone_discards_cache_readiness_and_broadcast() {
+    async fn publish_hook_after_tombstone_discards_cache_and_readiness() {
         let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
         let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
         let device = FakeDevice::new("fake-a", "serial-a");
@@ -2100,8 +2082,12 @@ mod tests {
         )])));
         let (options, _batches) = drain_options(Duration::from_secs(2));
         let harness = start_harness(db.clone(), devices, vec![spec.clone()], options);
-        let mut broadcasts = harness.broadcasts.subscribe();
         wait_ready(&harness.control, &spec.device_id).await;
+        let cached_before = recovered_snapshot(harness.snapshots.recover(&device_id).await);
+        assert!(
+            cached_before.is_some(),
+            "the device must have a cached snapshot before the tombstone"
+        );
 
         let gate = Gate::new();
         harness
@@ -2110,7 +2096,6 @@ mod tests {
         wait_until(|| gate.reached()).await;
         let readiness_before = harness.control.readiness_for(&spec.device_id);
         assert!(readiness_before.is_some());
-        while broadcasts.try_recv().is_ok() {}
 
         // Tombstone directly: the worker holds the apply gate inside the hook, so the
         // deletion path itself could not run yet.
@@ -2128,19 +2113,14 @@ mod tests {
             harness.control.delete_device(&device_id).await,
             Ok(DeviceDeletion::AlreadyDeleted)
         );
-        assert!(harness.snapshots.read_legacy().await.is_none());
-        assert!(harness.control.readiness_for(&spec.device_id).is_none());
-        let mut published = Vec::new();
-        while let Ok(message) = broadcasts.try_recv() {
-            published.push(message);
-        }
         assert!(
-            !published.iter().any(|message| matches!(
-                message.as_ref(),
-                ServerMessage::Snapshot { .. } | ServerMessage::Update { .. }
-            )),
-            "a fenced worker must not broadcast a dashboard message"
+            matches!(
+                harness.snapshots.recover(&device_id).await,
+                snapshot_cache::DeviceRecovery::Deleted { .. }
+            ),
+            "a fenced worker must not republish the evicted snapshot"
         );
+        assert!(harness.control.readiness_for(&spec.device_id).is_none());
         harness.shutdown().await;
     }
 
@@ -2181,7 +2161,6 @@ mod tests {
                     &spec.device_id,
                     1,
                     cached_snapshot("late"),
-                    false,
                     Some(snapshot_cache::PublishedChange::Snapshot),
                 )
                 .await,
@@ -2208,7 +2187,11 @@ mod tests {
         wait_until(|| harness.control.tracked_jobs(&spec.device_id) == 0).await;
         let retried = harness.control.delete_device(&device_id).await;
         assert_eq!(retried, Ok(DeviceDeletion::AlreadyDeleted));
-        assert!(harness.snapshots.read_legacy().await.is_none());
+        assert!(matches!(
+            harness.snapshots.recover(&device_id).await,
+            snapshot_cache::DeviceRecovery::Deleted { .. }
+                | snapshot_cache::DeviceRecovery::Unknown
+        ));
         harness.shutdown().await;
     }
 
@@ -2216,14 +2199,6 @@ mod tests {
     async fn tombstoned_device_is_never_restarted_from_a_stale_spec() {
         let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
         let (router_id, device_id, spec) = test_router(&db, "fake-a", "serial-a");
-        // Make this device the durable singleton owner, as a real import would.
-        db.test_connection()
-            .execute(
-                "INSERT INTO managed_import_completion(id, router_id, no_device, completed_at_ms)
-                 VALUES(1, ?1, 0, 1)",
-                [router_id],
-            )
-            .unwrap();
         assert_eq!(
             db.tombstone_managed_device(&device_id, chrono::Utc::now().timestamp_millis())
                 .unwrap(),
@@ -2232,11 +2207,6 @@ mod tests {
                 runtime_generation: 1,
             }
         );
-        assert!(
-            db.legacy_device_id().unwrap().is_none(),
-            "a tombstoned owner must not yield a legacy publisher"
-        );
-
         let device = FakeDevice::new("fake-a", "serial-a");
         let devices = Arc::new(Mutex::new(HashMap::from([(
             "fake-a".to_string(),
@@ -2313,7 +2283,12 @@ mod tests {
         let (b_exact, b_gaps) = aggregate_totals(&db, router_b);
         assert!(b_exact.parse::<u64>().unwrap() > 0);
         assert_eq!(b_gaps, 0);
-        assert!(harness.snapshots.read_legacy().await.is_some());
+        let snapshot_cache::DeviceRecovery::Active(b_baseline) =
+            harness.snapshots.recover(&spec_b.device_id).await
+        else {
+            panic!("B must keep a cached snapshot after A is deleted");
+        };
+        assert!(b_baseline.snapshot.is_some());
         assert_eq!(durable_generation(&db, router_a), 1);
         harness.shutdown().await;
     }
@@ -2402,139 +2377,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn non_legacy_worker_polls_without_emitting_or_publishing_legacy() {
-        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
-        let (_, _, mut spec) = test_router(&db, "fake-a", "serial-a");
-        spec.legacy_publish = false;
-        let device = FakeDevice::new("fake-a", "serial-a");
-        let devices = Arc::new(Mutex::new(HashMap::from([(
-            "fake-a".to_string(),
-            device.clone(),
-        )])));
-        let (options, _batches) = drain_options(Duration::from_secs(2));
-        let config = Arc::new(RwLock::new(test_config()));
-        let (broadcast_tx, _) = broadcast::channel(32);
-        let mut receiver = broadcast_tx.subscribe();
-        let snapshot_cache = SnapshotCache::new();
-        let probe_targets = Arc::new(RwLock::new(Vec::new()));
-        let coordinator = DeviceCoordinator::new_with_connector(
-            config,
-            broadcast_tx.clone(),
-            snapshot_cache.clone(),
-            db.clone(),
-            probe_targets,
-            connector_for(devices),
-            options,
-        );
-        let control = coordinator.control();
-        let handle = tokio::spawn(coordinator.run(vec![spec.clone()]));
-
-        wait_ready(&control, &spec.device_id).await;
-        wait_fetches(&device, 1).await;
-        // Persistence, readiness, and its own cache entry still work.
-        let entries = snapshot_cache.write_guard().await;
-        let entry = entries
-            .entries
-            .get(&spec.device_id)
-            .expect("own snapshot cached");
-        assert!(!entry.legacy);
-        drop(entries);
-        assert!(snapshot_cache.read_legacy().await.is_none());
-        assert_eq!(
-            control.readiness_for(&spec.device_id).unwrap().state,
-            PollReadinessState::Ready
-        );
-        assert!(
-            receiver.try_recv().is_err(),
-            "non-legacy worker must not emit"
-        );
-        wait_until(|| router_sample_count(&db, spec.binding.router_id) > 0).await;
-
-        control.request_shutdown();
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("coordinator should stop")
-            .expect("coordinator task should not panic");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn only_the_designated_worker_contributes_to_the_legacy_view() {
-        let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
-        let (_, _, spec_a) = test_router(&db, "fake-a", "serial-a");
-        let (_, _, mut spec_b) = test_router(&db, "fake-b", "serial-b");
-        spec_b.legacy_publish = false;
-        let device_a = FakeDevice::new("fake-a", "serial-a");
-        let device_b = FakeDevice::new("fake-b", "serial-b");
-        let devices = Arc::new(Mutex::new(HashMap::from([
-            ("fake-a".to_string(), device_a.clone()),
-            ("fake-b".to_string(), device_b.clone()),
-        ])));
-        let (options, _batches) = drain_options(Duration::from_secs(2));
-        let config = Arc::new(RwLock::new(test_config()));
-        let (broadcast_tx, _) = broadcast::channel(64);
-        let mut receiver = broadcast_tx.subscribe();
-        let snapshot_cache = SnapshotCache::new();
-        let probe_targets = Arc::new(RwLock::new(Vec::new()));
-        let coordinator = DeviceCoordinator::new_with_connector(
-            config,
-            broadcast_tx.clone(),
-            snapshot_cache.clone(),
-            db.clone(),
-            probe_targets,
-            connector_for(devices),
-            options,
-        );
-        let control = coordinator.control();
-        let handle = tokio::spawn(coordinator.run(vec![spec_a.clone(), spec_b.clone()]));
-
-        wait_ready(&control, &spec_a.device_id).await;
-        wait_ready(&control, &spec_b.device_id).await;
-        wait_fetches(&device_a, 2).await;
-        wait_fetches(&device_b, 2).await;
-
-        // The legacy view is exactly the designated device's cache entry while
-        // both devices keep polling and only the designated device emits.
-        let entries = snapshot_cache.write_guard().await;
-        assert!(entries.entries.get(&spec_a.device_id).unwrap().legacy);
-        assert!(!entries.entries.get(&spec_b.device_id).unwrap().legacy);
-        let legacy_snapshot = entries
-            .entries
-            .get(&spec_a.device_id)
-            .unwrap()
-            .snapshot
-            .clone()
-            .expect("designated device has a cached snapshot");
-        drop(entries);
-        assert!(Arc::ptr_eq(
-            &snapshot_cache.read_legacy().await.unwrap(),
-            &legacy_snapshot
-        ));
-        assert!(receiver.try_recv().is_ok());
-
-        // Deleting the designated device leaves no legacy view and never
-        // promotes the remaining worker.
-        let deletion = control.delete_device(&spec_a.device_id).await;
-        assert_eq!(deletion, Ok(DeviceDeletion::Deleted));
-        assert!(snapshot_cache.read_legacy().await.is_none());
-        let readiness_b = control.readiness_for(&spec_b.device_id);
-        assert_eq!(
-            readiness_b.map(|readiness| readiness.state),
-            Some(PollReadinessState::Ready)
-        );
-        assert!(snapshot_cache
-            .write_guard()
-            .await
-            .entries
-            .contains_key(&spec_b.device_id));
-
-        control.request_shutdown();
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("coordinator should stop")
-            .expect("coordinator task should not panic");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn hardware_identity_conflict_degrades_scope_without_merging_records() {
         let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
         let claimed = db
@@ -2558,7 +2400,6 @@ mod tests {
                 allow_insecure_http: false,
             },
             poll_interval: Duration::from_millis(50),
-            legacy_publish: true,
         };
         let device_b = FakeDevice::new("fake-b", "SERIAL-X");
         let devices = Arc::new(Mutex::new(HashMap::from([(
@@ -2612,7 +2453,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(claimed_row, ("managed".into(), Some("SERIAL-X".into())));
-        assert!(harness.snapshots.read_legacy().await.is_none());
+        assert!(
+            recovered_snapshot(harness.snapshots.recover(&spec_b.device_id).await).is_none(),
+            "a degraded worker must not publish a device snapshot"
+        );
         harness.shutdown().await;
     }
 
@@ -2620,8 +2464,7 @@ mod tests {
     async fn replacement_resets_only_the_replaced_devices_stream() {
         let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
         let (router_a, _, spec_a) = test_router(&db, "fake-a", "serial-a");
-        let (_, _, mut spec_b) = test_router(&db, "fake-b", "serial-b");
-        spec_b.legacy_publish = false;
+        let (_, _, spec_b) = test_router(&db, "fake-b", "serial-b");
         let device_a = FakeDevice::new("fake-a", "serial-a");
         let device_b = FakeDevice::new("fake-b", "serial-b");
         let devices = Arc::new(Mutex::new(HashMap::from([
@@ -2719,8 +2562,7 @@ mod tests {
     async fn deletion_evicts_only_the_deleted_devices_stream() {
         let db = Arc::new(TrafficDb::open(&std::path::PathBuf::from(":memory:")).unwrap());
         let (_, _, spec_a) = test_router(&db, "fake-a", "serial-a");
-        let (_, _, mut spec_b) = test_router(&db, "fake-b", "serial-b");
-        spec_b.legacy_publish = false;
+        let (_, _, spec_b) = test_router(&db, "fake-b", "serial-b");
         let device_a = FakeDevice::new("fake-a", "serial-a");
         let device_b = FakeDevice::new("fake-b", "serial-b");
         let devices = Arc::new(Mutex::new(HashMap::from([
@@ -2773,13 +2615,10 @@ mod tests {
                     &spec_a.device_id,
                     deleted.runtime_generation,
                     cached_snapshot("late"),
-                    false,
                     None,
                 )
                 .await
         );
-        assert!(harness.snapshots.read_legacy().await.is_none());
-
         // B keeps streaming on its own generation and cursor series.
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {

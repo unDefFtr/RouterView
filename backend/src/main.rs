@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use crate::config::Config;
@@ -67,7 +67,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Complete the atomic legacy import before loading any device runtime state.
     let service_config = ConfigStore::load(&traffic_db, &env_config, &secret_cipher)?;
     let instance_id = traffic_db.instance_id()?;
-    let legacy_device_id = traffic_db.legacy_device_id()?;
     let runtime_devices =
         traffic_db.list_managed_runtime_devices(true, &instance_id, &secret_cipher)?;
     traffic_db.revoke_oidc_sessions_with_other_policy(
@@ -97,30 +96,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe_targets_arc: Arc<tokio::sync::RwLock<Vec<(String, String, String)>>> =
         Arc::new(tokio::sync::RwLock::new(probe_targets));
 
-    // Create broadcast channel for WebSocket fan-out
-    let (broadcast_tx, _) = broadcast::channel::<Arc<ws::protocol::ServerMessage>>(128);
-
     // Shared per-device snapshot cache — poll engine writes, new WS clients read
     let snapshot_cache = poller::snapshot_cache::SnapshotCache::new();
 
-    // One independent worker per managed device with a configuration row. Only
-    // the durable legacy publisher feeds the unscoped WebSocket stream.
+    // One independent worker per managed device with a configuration row.
     let initial_specs = runtime_devices
         .into_iter()
         .map(|device| {
-            let legacy_publish = legacy_device_id.as_deref() == Some(device.device_id.as_str());
             poller::coordinator::DeviceRuntimeSpec::from_device_config(
                 device.device_id,
                 device.binding,
                 &device.config,
                 allow_insecure_router_http,
-                legacy_publish,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let coordinator = poller::coordinator::DeviceCoordinator::new(
         config.clone(),
-        broadcast_tx.clone(),
         snapshot_cache.clone(),
         traffic_db.clone(),
         probe_targets_arc.clone(),
@@ -140,7 +132,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build shared application state
     let app_state = Arc::new(AppState {
         config: config.clone(),
-        broadcast_tx: broadcast_tx.clone(),
         ws_connections: Arc::new(ws::limits::WsConnectionLimiter::new(
             ws::limits::MAX_CONNECTIONS_GLOBAL,
             ws::limits::MAX_CONNECTIONS_PER_SESSION,

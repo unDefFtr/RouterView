@@ -373,7 +373,6 @@ fn deletion_and_replay_never_restore_credentials_from_environment() {
     env.legacy_connection_intent = true;
     let config = ConfigStore::load(&db, &env, &cipher).unwrap();
     assert_eq!(config.server_port, env.server_port);
-    assert_eq!(db.legacy_device_id().unwrap(), None);
     assert_eq!(
         db.conn
             .lock()
@@ -569,10 +568,6 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
     let db = TrafficDb::open_for_bootstrap(&upgrade).unwrap();
     db.instance_id().unwrap();
     ConfigStore::load(&db, &env, &cipher).unwrap();
-    assert_eq!(
-        db.legacy_device_id().unwrap().as_deref(),
-        Some("opaque/router:legacy")
-    );
     let first = db
         .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
         .unwrap();

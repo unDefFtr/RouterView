@@ -42,7 +42,6 @@ use crate::{
             WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
             MAX_CONNECTIONS_PER_SOURCE,
         },
-        protocol::ServerMessage,
         tracker::WsSessionTracker,
     },
 };
@@ -527,12 +526,10 @@ async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
         .unwrap();
     let instance_id = traffic_db.instance_id().unwrap();
     let config = Arc::new(tokio::sync::RwLock::new(test_merged_config()));
-    let (broadcast_tx, _) = tokio::sync::broadcast::channel::<Arc<ServerMessage>>(8);
     let last_snapshot = crate::poller::snapshot_cache::SnapshotCache::new();
     let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
     let coordinator = DeviceCoordinator::new(
         config.clone(),
-        broadcast_tx.clone(),
         last_snapshot.clone(),
         traffic_db.clone(),
         probe_targets.clone(),
@@ -543,7 +540,6 @@ async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
 
     Arc::new(AppState {
         config,
-        broadcast_tx,
         ws_connections: Arc::new(WsConnectionLimiter::new(
             MAX_CONNECTIONS_GLOBAL,
             MAX_CONNECTIONS_PER_SESSION,

@@ -7,18 +7,15 @@ use crate::poller::CoordinatorControl;
 use crate::secrets::SecretCipher;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, watch, RwLock, Semaphore};
+use tokio::sync::{watch, RwLock, Semaphore};
 
 use crate::ws::limits::WsConnectionLimiter;
-use crate::ws::protocol::ServerMessage;
 use crate::ws::tracker::WsSessionTracker;
 
 /// Shared application state accessible by all handlers.
 pub struct AppState {
     /// Runtime configuration (env defaults + DB overrides), mutable for hot-reload.
     pub config: Arc<RwLock<ServiceConfig>>,
-    /// Broadcast channel sender for WebSocket fan-out.
-    pub broadcast_tx: broadcast::Sender<Arc<ServerMessage>>,
     /// Global, per-session and per-source WebSocket connection accounting.
     pub ws_connections: Arc<WsConnectionLimiter>,
     /// Tracks upgraded WebSocket tasks so process shutdown can await them.

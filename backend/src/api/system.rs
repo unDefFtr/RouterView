@@ -221,20 +221,17 @@ mod tests {
             WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
             MAX_CONNECTIONS_PER_SOURCE,
         };
-        use crate::ws::protocol::ServerMessage;
         use crate::ws::tracker::WsSessionTracker;
 
         let db = Arc::new(TrafficDb::open(std::path::Path::new(":memory:")).unwrap());
         let instance_id = db.instance_id().unwrap();
         let config = Arc::new(tokio::sync::RwLock::new(config));
-        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<Arc<ServerMessage>>(8);
         let last_snapshot = SnapshotCache::new();
         let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
         let connector: crate::poller::worker::BackendConnector =
             Arc::new(|_| Box::pin(async { Err(AppError::RouterUnreachable) }));
         let coordinator = DeviceCoordinator::new_with_connector(
             config.clone(),
-            broadcast_tx.clone(),
             last_snapshot.clone(),
             db.clone(),
             probe_targets.clone(),
@@ -245,7 +242,6 @@ mod tests {
         let (setup_shutdown_tx, _) = tokio::sync::watch::channel(false);
         Arc::new(AppState {
             config,
-            broadcast_tx,
             ws_connections: Arc::new(WsConnectionLimiter::new(
                 MAX_CONNECTIONS_GLOBAL,
                 MAX_CONNECTIONS_PER_SESSION,

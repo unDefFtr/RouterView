@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
 use crate::state::AppState;
-use crate::ws::protocol::ServerMessage;
 
 /// Request body for PUT /api/devices/:mac
 #[derive(Deserialize)]
@@ -139,22 +138,12 @@ pub async fn update_override(
         body.custom_name.as_deref(),
         body.custom_type.as_deref(),
     )?;
-    let updated = state
+    state
         .last_snapshot
         .update_device(device_id, |snapshot| {
             db::apply_device_overrides(&mut snapshot.wifi, &state.traffic_db, router_id);
         })
         .await;
-    // Only the designated legacy publisher owns the /ws snapshot stream. A
-    // mutation on any other device must not publish through it.
-    if updated && state.traffic_db.legacy_device_id()?.as_deref() == Some(device_id) {
-        if let Some(snapshot) = state.last_snapshot.read_legacy().await {
-            let msg = Arc::new(ServerMessage::Snapshot {
-                data: (*snapshot).clone(),
-            });
-            let _ = state.broadcast_tx.send(msg);
-        }
-    }
 
     Ok(Json(
         state

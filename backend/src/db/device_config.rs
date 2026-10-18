@@ -268,9 +268,8 @@ impl TrafficDb {
             .next())
     }
 
-    /// One transaction creates the router binding, its configuration row, its
-    /// scoped credential, and (for the first device after an empty import) the
-    /// durable legacy-publisher designation. No network call happens here.
+    /// One transaction creates the router binding, its configuration row, and its
+    /// scoped credential. No network call happens here.
     pub fn register_managed_device(
         &self,
         device_id: &str,
@@ -321,32 +320,6 @@ impl TrafficDb {
              VALUES(?1,?2,?3,?4,unixepoch())",
             params![slot, secret.ciphertext, secret.nonce, secret.key_id],
         )?;
-        let no_device: bool = tx
-            .query_row(
-                "SELECT no_device FROM managed_import_completion WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if no_device {
-            let designated: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM config WHERE key='legacy_device_id')",
-                [],
-                |r| r.get(0),
-            )?;
-            let managed_rows: i64 = tx.query_row(
-                "SELECT count(*) FROM routers WHERE management_state='managed' AND deleted_at_ms IS NULL",
-                [],
-                |r| r.get(0),
-            )?;
-            if !designated && managed_rows == 1 {
-                tx.execute(
-                    "INSERT INTO config(key,value) VALUES('legacy_device_id',?1)",
-                    [device_id],
-                )?;
-            }
-        }
         tx.commit()?;
         Ok(ManagedRegistration {
             router_id: binding.router_id,
@@ -542,95 +515,6 @@ impl TrafficDb {
             revision: next,
             runtime_generation,
         }))
-    }
-
-    /// One-time upgrade backfill for installations that imported with no device.
-    /// The imported owner is already the legacy device, so it is never written
-    /// here; a multi-device installation stays unset.
-    pub fn ensure_legacy_device_designation(&self) -> Result<(), rusqlite::Error> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let completion: Option<(Option<i64>, bool)> = tx
-            .query_row(
-                "SELECT router_id,no_device FROM managed_import_completion WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((owner, _)) = completion else {
-            return Ok(());
-        };
-        if owner.is_some() {
-            return Ok(());
-        }
-        let designated: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM config WHERE key='legacy_device_id')",
-            [],
-            |r| r.get(0),
-        )?;
-        if designated {
-            return Ok(());
-        }
-        let mut stmt = tx.prepare(
-            "SELECT internal_uuid FROM routers WHERE management_state='managed' AND deleted_at_ms IS NULL ORDER BY id LIMIT 2",
-        )?;
-        let candidates = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        if let [device_id] = candidates.as_slice() {
-            tx.execute(
-                "INSERT INTO config(key,value) VALUES('legacy_device_id',?1)",
-                [device_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The single durable owner of the legacy unscoped stream. For an imported
-    /// owner it is derived; for an empty import it is the designated first
-    /// device. It is never reassigned to another managed row.
-    pub fn legacy_device_id(&self) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let completion: Option<(Option<i64>, bool)> = conn
-            .query_row(
-                "SELECT router_id,no_device FROM managed_import_completion WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((Some(router_id), _)) = completion {
-            return conn
-                .query_row(
-                    "SELECT internal_uuid FROM routers WHERE id=?1 AND management_state='managed' AND deleted_at_ms IS NULL",
-                    [router_id],
-                    |r| r.get(0),
-                )
-                .optional();
-        }
-        let Some(device_id) = conn
-            .query_row(
-                "SELECT value FROM config WHERE key='legacy_device_id'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        conn.query_row(
-            "SELECT internal_uuid FROM routers WHERE internal_uuid=?1 AND management_state='managed' AND deleted_at_ms IS NULL",
-            [&device_id],
-            |r| r.get(0),
-        )
-        .optional()
     }
 
     /// Every managed device with a configuration row. Startup acquires a fresh

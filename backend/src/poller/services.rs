@@ -916,7 +916,6 @@ mod tests {
         let realtime = ServiceRealtime::new();
 
         realtime.publish(ServiceRealtimeSnapshot::empty());
-        assert!(cache.read_legacy().await.is_none());
         assert!(matches!(
             cache.recover("dev-a").await,
             crate::poller::snapshot_cache::DeviceRecovery::Unknown
@@ -929,7 +928,6 @@ mod tests {
                     "dev-a",
                     0,
                     device_snapshot(),
-                    true,
                     Some(crate::poller::snapshot_cache::PublishedChange::Snapshot),
                 )
                 .await
@@ -939,6 +937,11 @@ mod tests {
             "a device publication never enters the service stream"
         );
         assert_eq!(realtime.baseline().sequence, 1);
-        assert!(cache.read_legacy().await.is_some());
+        let crate::poller::snapshot_cache::DeviceRecovery::Active(baseline) =
+            cache.recover("dev-a").await
+        else {
+            panic!("the device publication must cache its snapshot");
+        };
+        assert!(baseline.snapshot.is_some());
     }
 }

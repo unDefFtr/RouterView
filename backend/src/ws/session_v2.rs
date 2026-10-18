@@ -2,7 +2,7 @@
 //!
 //! The session parses explicit subscribe commands, applies the generation and
 //! sequence cursor rules to the frames it forwards, and recovers only the scope
-//! that lagged. It never writes to the legacy broadcast stream.
+//! that lagged.
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
@@ -849,7 +849,7 @@ fn handle_device_event(
     (messages, false)
 }
 
-/// Recover only the subscribed device after lag. The legacy view is never read.
+/// Recover only the subscribed device after lag.
 async fn recover_device(
     cache: &SnapshotCache,
     readiness: Option<PollReadiness>,
@@ -1337,7 +1337,6 @@ mod tests {
                 "dev-a",
                 0,
                 snapshot("a-state"),
-                false,
                 Some(PublishedChange::Snapshot),
             )
             .await;
@@ -1346,7 +1345,6 @@ mod tests {
                 "dev-b",
                 0,
                 snapshot("b-state"),
-                false,
                 Some(PublishedChange::Snapshot),
             )
             .await;
@@ -1371,7 +1369,6 @@ mod tests {
                 "dev-a",
                 0,
                 snapshot("gen-0"),
-                false,
                 Some(PublishedChange::Snapshot),
             )
             .await;
@@ -1386,7 +1383,6 @@ mod tests {
                 "dev-a",
                 1,
                 snapshot("gen-1"),
-                false,
                 Some(PublishedChange::Snapshot),
             )
             .await;
@@ -1432,7 +1428,6 @@ mod tests {
                 "dev-a",
                 0,
                 snapshot("gen-0"),
-                false,
                 Some(PublishedChange::Snapshot),
             )
             .await;

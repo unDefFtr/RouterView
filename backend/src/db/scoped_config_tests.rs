@@ -299,11 +299,10 @@ fn registration_allocates_identity_config_and_secret_atomically() {
     assert_eq!(row.config_revision, Some(0));
     assert!(row.password_set);
     assert_eq!(db.list_managed_devices().unwrap().len(), 1);
-    assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
 }
 
 #[test]
-fn second_registration_keeps_the_designation_and_scoped_secrets() {
+fn second_registration_keeps_scoped_secrets() {
     let db = empty_import_db();
     let cipher = SecretCipher::from_bytes([17; 32]);
     let first = encrypt(&cipher, &db, "device/A", b"password-a");
@@ -313,7 +312,6 @@ fn second_registration_keeps_the_designation_and_scoped_secrets() {
     db.register_managed_device("device/B", None, &connection("192.0.2.2"), &second, 20)
         .unwrap();
 
-    assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
     let rows = db.list_managed_devices().unwrap();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].device_id, rows[1].device_id);
@@ -336,43 +334,6 @@ fn second_registration_keeps_the_designation_and_scoped_secrets() {
         .register_managed_device("device/A", None, &connection("192.0.2.3"), &first, 30)
         .is_err());
     assert_eq!(db.list_managed_devices().unwrap().len(), 2);
-}
-
-#[test]
-fn legacy_designation_backfills_exactly_one_existing_device() {
-    let db = empty_import_db();
-    db.conn.lock().unwrap().execute_batch(
-        "INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation) VALUES(1,'device/A','192.0.2.1','fallback',1,1,'managed',0);
-         INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs) VALUES(1,'routeros','192.0.2.1',443,'https','admin',0,3);",
-    ).unwrap();
-    db.ensure_legacy_device_designation().unwrap();
-    assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
-    // Idempotent, sticky, and never reassigned.
-    db.ensure_legacy_device_designation().unwrap();
-    assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
-
-    let multi = empty_import_db();
-    multi.conn.lock().unwrap().execute_batch(
-        "INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation) VALUES(1,'device/A','192.0.2.1','fallback',1,1,'managed',0),(2,'device/B','192.0.2.2','fallback',1,1,'managed',0);
-         INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs) VALUES(1,'routeros','192.0.2.1',443,'https','admin',0,3),(2,'routeros','192.0.2.2',443,'https','admin',0,3);",
-    ).unwrap();
-    multi.ensure_legacy_device_designation().unwrap();
-    assert_eq!(multi.legacy_device_id().unwrap(), None);
-}
-
-#[test]
-fn imported_owner_is_the_legacy_device_without_a_config_key() {
-    let db = TrafficDb::open(Path::new(":memory:")).unwrap();
-    db.conn.lock().unwrap().execute_batch(
-        "INSERT INTO routers(id,internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation) VALUES(1,'device/imported','192.0.2.1','fallback',1,1,'managed',2);
-         INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,accept_invalid_certs,poll_interval_secs) VALUES(1,'routeros','192.0.2.1',443,'https','admin',0,3);
-         INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms) VALUES(1,1,0,1);",
-    ).unwrap();
-    db.ensure_legacy_device_designation().unwrap();
-    assert_eq!(
-        db.legacy_device_id().unwrap().as_deref(),
-        Some("device/imported")
-    );
 }
 
 #[test]
@@ -466,7 +427,7 @@ fn runtime_listing_decrypts_only_scoped_slots() {
 }
 
 #[test]
-fn tombstone_clears_the_designation_after_the_owner_is_retired() {
+fn tombstone_retires_the_owner_and_clears_scoped_state() {
     let db = empty_import_db();
     let cipher = SecretCipher::from_bytes([17; 32]);
     let secret = encrypt(&cipher, &db, "device/A", b"password-a");
@@ -486,7 +447,6 @@ fn tombstone_clears_the_designation_after_the_owner_is_retired() {
             runtime_generation: 2,
         }
     );
-    assert_eq!(db.legacy_device_id().unwrap(), None);
     let row = db.find_managed_device("device/A").unwrap().unwrap();
     assert_eq!(row.management_state, "deleted");
     assert_eq!(row.onboarding_state, None);
@@ -571,7 +531,6 @@ fn restart_of_a_two_device_database_does_not_reimport_legacy_state() {
             .unwrap();
         db.register_managed_device("device/B", None, &connection("192.0.2.2"), &second, 20)
             .unwrap();
-        assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
         let completion = db
             .conn
             .lock()
@@ -600,7 +559,6 @@ fn restart_of_a_two_device_database_does_not_reimport_legacy_state() {
     env.router_password = "must-not-reload".into();
     ConfigStore::load(&db, &env, &cipher).unwrap();
 
-    assert_eq!(db.legacy_device_id().unwrap().as_deref(), Some("device/A"));
     let runtime = db
         .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
         .unwrap();
