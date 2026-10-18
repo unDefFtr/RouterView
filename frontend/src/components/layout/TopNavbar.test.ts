@@ -5,8 +5,12 @@ import TopNavbar from './TopNavbar.vue';
 import { useAuthStore } from '@/stores/auth';
 
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ meta: { title: '网络概况' } }),
-  useRouter: () => ({ replace: vi.fn() }),
+  useRoute: () => ({ meta: { title: '网络概况' }, name: 'device-dashboard', params: {} }),
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
+  RouterLink: {
+    props: ['to'],
+    template: '<a class="router-link"><slot /></a>',
+  },
 }));
 
 describe('TopNavbar', () => {

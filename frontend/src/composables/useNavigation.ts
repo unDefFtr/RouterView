@@ -1,10 +1,13 @@
 /**
  * Shared navigation items and active-route detection.
  * Used by both LeftSidebar (desktop) and BottomNavBar (mobile portrait).
+ * Item routes follow the registry selection; without one they point at the
+ * managed-device directory so no section implies a device.
  */
 import { computed } from 'vue';
-import { useRouter, useRoute } from 'vue-router';
+import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
+import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 
 export interface NavItem {
   id: string;
@@ -13,42 +16,52 @@ export interface NavItem {
   route: string;
 }
 
+const SECTION_BY_ID: Record<string, string> = {
+  overview: 'dashboard',
+  devices: 'terminals',
+  traffic: 'traffic',
+};
+
 const ITEMS: NavItem[] = [
-  { id: 'overview', label: '概览', icon: 'grid', route: '/' },
-  { id: 'devices', label: '设备', icon: 'monitor', route: '/devices' },
-  { id: 'traffic', label: '流量', icon: 'chart', route: '/traffic' },
+  { id: 'overview', label: '概览', icon: 'grid', route: '' },
+  { id: 'devices', label: '设备', icon: 'monitor', route: '' },
+  { id: 'traffic', label: '流量', icon: 'chart', route: '' },
   { id: 'settings', label: '设置', icon: 'settings', route: '/settings' },
 ];
 
 const ID_BY_ROUTE_NAME: Record<string, string> = {
-  dashboard: 'overview',
-  devices: 'devices',
-  traffic: 'traffic',
+  'device-dashboard': 'overview',
+  'device-terminals': 'devices',
+  'device-traffic': 'traffic',
+  'device-settings': 'settings',
   settings: 'settings',
 };
 
 export function useNavigation() {
-  const router = useRouter();
   const route = useRoute();
   const auth = useAuthStore();
-  const items = computed(() => ITEMS.filter((item) => (
-    item.id !== 'settings' || auth.can('configure')
-  )));
+  const registry = useDeviceRegistryStore();
+
+  const items = computed(() => {
+    const deviceId = registry.selectedDeviceId;
+    const base = deviceId === null
+      ? '/managed-devices'
+      : `/managed-devices/${encodeURIComponent(deviceId)}`;
+    return ITEMS
+      .map((item) => {
+        const section = SECTION_BY_ID[item.id];
+        if (section === undefined) return item;
+        // Without a selection every section opens the directory; a device URL
+        // is never invented.
+        return { ...item, route: deviceId === null ? base : `${base}/${section}` };
+      })
+      .filter(item => item.id !== 'settings' || auth.can('configure'));
+  });
 
   const activeId = computed(() => {
     const name = typeof route.name === 'string' ? route.name : '';
-    return ID_BY_ROUTE_NAME[name] || 'overview';
+    return ID_BY_ROUTE_NAME[name] ?? '';
   });
 
-  function navigate(item: NavItem) {
-    if (item.route !== route.path) {
-      router.push(item.route);
-    }
-  }
-
-  return {
-    items,
-    activeId,
-    navigate,
-  };
+  return { items, activeId };
 }

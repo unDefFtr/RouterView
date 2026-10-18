@@ -6,6 +6,7 @@ import { useThemeStore } from '@/stores/theme';
 import { useAuthStore } from '@/stores/auth';
 import LiveIndicator from '@/components/shared/LiveIndicator.vue';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
+import DeviceSelector from './DeviceSelector.vue';
 import { authMethodLabel } from '@/utils/authDisplay';
 
 const dashboard = useDashboardStore();
@@ -21,6 +22,15 @@ const authSource = computed(() => auth.user
   ? authMethodLabel(auth.user.auth_method, auth.user.provider_name)
   : '');
 
+// The label describes the transport only; the title names the exact missing
+// layer so an operator can tell a socket failure from a router failure.
+const liveTitle = computed(() => {
+  if (!dashboard.wsConnected) return 'WebSocket 未连接';
+  if (!dashboard.routerosConnected) return '所选 RouterOS 未连接';
+  if (!dashboard.isLive) return '实时数据已过期';
+  return 'WebSocket 与 RouterOS 均已连接';
+});
+
 async function logout(): Promise<void> {
   await auth.logout().catch(() => undefined);
   await router.replace('/login');
@@ -32,7 +42,8 @@ async function logout(): Promise<void> {
     <div class="navbar-left brand"><span class="brand-mark"><FeatherIcon name="wifi" :size="18" /></span><span>RouterView</span></div>
     <div class="navbar-center"><h1>{{ route.meta.title || 'RouterView' }}</h1></div>
     <div class="navbar-right">
-      <LiveIndicator :connected="dashboard.isLive" />
+      <DeviceSelector />
+      <LiveIndicator :connected="dashboard.isLive" :title="liveTitle" />
       <button class="icon-button" type="button" :title="themeLabel" :aria-label="themeLabel" @click="theme.toggle()"><FeatherIcon :name="themeIcon" :size="18" /></button>
       <details class="user-menu">
         <summary :aria-label="`用户菜单：${displayName}`"><span class="avatar">{{ initial }}</span></summary>
