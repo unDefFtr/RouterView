@@ -17,7 +17,7 @@ subcommand. The following maintenance commands are implemented:
 - `routerview-backend db migrate`
 - `routerview-backend db backup FILE`
 - `routerview-backend db restore FILE`
-- `routerview-backend db export-legacy FILE`
+- `routerview-backend db export-legacy FILE [--router DEVICE_ID]`
 - `routerview-backend keys verify`
 - `routerview-backend keys rotate --new-key-file PATH`
 
@@ -27,8 +27,13 @@ Among `admin` commands, it is the only one that may be run with
 `docker compose exec` against a running daemon. `db check` and `db backup` are
 also read-only, online-safe operations. The daemon holds an exclusive lifetime
 lock for all writers. Run `admin setup`, `admin reset-password`, `db migrate`,
-`db restore`, and `keys` commands only after stopping the backend. Never use
-`docker compose exec` for those offline commands.
+`db restore`, `db export-legacy`, and `keys` commands only after stopping the
+backend. Never use `docker compose exec` for those offline commands.
+
+`db export-legacy` projects a database onto the single-device legacy schema.
+`--router DEVICE_ID` selects exactly one router identity and is required when
+the source database contains more than one; the identity must be 1 to 64 bytes
+and may be given only once, and only to this command.
 
 `USERNAME` is optional and defaults to `admin`, but the examples below pass it
 explicitly. `admin setup` creates the initial username. `admin reset-password`
@@ -446,6 +451,35 @@ Use the authenticated settings UI, the managed-device API and backend logs to
 diagnose an offline device; do not point the Compose health check at
 `/api/ready`.
 
+Separate three failure classes before acting:
+
+- Authentication and session errors (401, 403, expired or missing CSRF token)
+  are client and account problems. They do not indicate router or service
+  failure; re-authenticate or re-issue the CSRF token.
+- Router connection failures appear as managed-device readiness and worker log
+  lines for one device. The service stays ready and other devices keep
+  polling.
+- Service failures are the `/api/ready` reasons above. Restarting the backend
+  is appropriate only for `supervisor_failed`; `database_unavailable` and
+  `maintenance_degraded` need the database and log investigation first.
+
+At startup the coordinator acquires one runtime generation per managed device
+inside the registry transaction, then starts one worker per configuration row.
+A stale generation is refused by the device fence, so a worker that loses its
+row cannot write for a deleted or reassigned device. A worker that exits or
+panics marks the supervisor failed and makes `/api/ready` return 503 until the
+process restarts. Devices with history but no configuration row, `history_only`
+sources and deleted tombstones never get a worker and never become active from
+environment connection values. On shutdown the process stops reporting ready,
+drains device workers and the legacy publisher before exiting, and keeps
+readiness at `shutting_down` while it drains.
+
+The database file and its directory are mode 0600 and owned by UID/GID
+`10001:10001`; backups inherit the same mode. The master key file is
+read-only to that user and never world-readable. A permission mismatch shows up
+as `database_unavailable` or a key-loading failure rather than as a device
+problem.
+
 Logs must never contain RouterOS passwords, session tokens, CSRF tokens, setup
 tokens, encryption keys, OIDC authorization codes, state, nonce, PKCE verifiers,
 provider tokens, sensitive claims, or upstream response bodies. Export logs
@@ -525,27 +559,33 @@ leak across devices. A deletion that commits while an override write is queued
 for the device apply gate makes that write return 410 instead of applying to a
 retired device.
 
-Every managed device with a configuration row runs its own worker. Only one
-device feeds the legacy unscoped `/ws` stream: the A1 import owner, or the first
-device registered on an installation whose import completed with no device. This
-designation is durable and is never reassigned; deleting that device leaves the
-legacy stream with no unscoped publisher. `/ws/v2` now provides explicit
-device-scoped subscriptions, generation/sequence recovery, and a separate
-host-level probe stream, documented in `docs/websocket-v2-protocol.md`. `/ws`
-remains a single-device compatibility stream during this development phase and is
-still fed only by that designated publisher; `/ws/v2` never writes to it. RV-014
-performs the cutover and removes `/ws`.
+Every managed device with a configuration row runs its own worker. `history_only`
+sources, deleted tombstones and devices without a configuration row never get a
+worker, are never activated by environment connection values, and only ever
+serve read-only history. Only one device feeds the legacy unscoped `/ws`
+stream: the A1 import owner, or the first device registered on an installation
+whose import completed with no device. This designation is durable and is never
+reassigned; deleting that device leaves the legacy stream with no unscoped
+publisher. `/ws/v2` now provides explicit device-scoped subscriptions,
+generation/sequence recovery, and a separate host-level probe stream, documented
+in `docs/websocket-v2-protocol.md`. `/ws` remains a single-device compatibility
+stream during this development phase and is still fed only by that designated
+publisher; `/ws/v2` never writes to it. RV-014 performs the cutover and removes
+`/ws`.
 
 A terminal override write publishes a legacy snapshot only for
 that designated publisher; `/api/devices` itself is no longer read from it and is
 explicitly scoped like the traffic API.
 
-The bundled frontend is a zero/one-device compatibility bridge. Traffic history,
-historical chart backfill and terminal override edits resolve the managed-device
-list and act only when exactly one device exists: with no device they show an
-explicit unavailable notice, and with several they require an explicit selection
-instead of substituting `current_router_id`, the first directory entry or the
-legacy publisher. Connection settings show the same explicit unavailable state.
+The bundled frontend is device-scoped. Dashboard, traffic history, terminals and
+connection settings live under `/managed-devices/{deviceId}/...`, and the route
+shell resolves that explicit identity; no view substitutes a current, first or
+legacy device. An unknown address renders an explicit unavailable state, a
+deleted device keeps its history notice but loses realtime data and connection
+settings, and a `history_only` source shows the same read-only notice. The
+unscoped `/`, `/devices` and `/traffic` paths redirect into the device route only
+when exactly one managed device exists; otherwise they send the operator to
+`/managed-devices` to choose one.
 
 ## Database backup and restore
 
@@ -554,7 +594,37 @@ separate volume mounted at `/var/backups/routerview`. Never copy only the main
 database file while the service is running because committed rows may still be
 in the WAL.
 
-Create and verify an online backup through SQLite's backup API:
+### Backup artifact contract
+
+One restore point is the whole set below. A database file without its manifest,
+or a manifest without its database, is not a restore point.
+
+| Artifact | Location | Required with |
+| --- | --- | --- |
+| `routerview-YYYYMMDDTHHMMSS.db` | `routerview_backups`, then offline storage | its `.sha256` |
+| `routerview-YYYYMMDDTHHMMSS.db.sha256` | same directory | the database file |
+| Master key file | separate private directory, outside the backup volume | every encrypted row |
+| `.env` | secret storage | no plaintext credentials |
+| Exact `COMPOSE_FILE` overlays | release record | reproducing the same stack |
+| OIDC client secret and private CA files | their own secret storage | OIDC deployments |
+| `docker compose config --images` output | release record | matched backend and Caddy images |
+| `db check` output | release record | `user_version`, integrity, table counts |
+
+Store the key separately from the database. A database backup without its
+matching key cannot be restored into a working instance, and a key without the
+database proves nothing.
+
+### SQLite consistency
+
+`db backup` uses SQLite's online backup API, so it is safe while the backend is
+running. The snapshot includes committed WAL state even when those frames have
+not been checkpointed, is normalized to `journal_mode=DELETE` so no sidecar is
+needed, then integrity- and foreign-key-checked and compared against the source
+schema version and row counts. It is written through a temporary file, fsynced,
+atomically renamed, given mode 0600, and accompanied by a SHA-256 manifest. A
+failure deletes the temporary file and leaves no partial backup.
+
+Create and verify an online backup:
 
 ```bash
 docker compose exec backend routerview-backend db check
@@ -562,11 +632,35 @@ docker compose exec backend routerview-backend db backup \
   /var/backups/routerview/routerview-$(date +%Y%m%dT%H%M%S).db
 ```
 
-The backup command runs a full integrity and foreign-key check, copies a
-consistent SQLite snapshot including committed WAL state, verifies schema and
-row counts, writes through a temporary file, fsyncs, atomically renames, sets
-mode 0600, and writes a SHA-256 manifest beside the backup. Copy both files to
-offline storage. Regularly test restore on a disposable Compose project.
+Copy both files off the host, then copy the master key to a different private
+location. Verify the copies, not the originals.
+
+### Verifying a backup
+
+```bash
+sha256sum -c routerview-YYYYMMDDTHHMMSS.db.sha256
+docker compose run --rm --no-deps backend db check \
+  --path /var/backups/routerview/routerview-YYYYMMDDTHHMMSS.db
+```
+
+`db check` opens the file read-only, never mutates or creates the backup, and
+reports `user_version`, integrity, foreign-key violations and table counts. It
+may run from a one-off container or with `docker compose exec`, and the manifest
+check may run on the host. Do not restore a backup whose checksum or `db check`
+output does not match the recorded one.
+
+### Pre-upgrade backup procedure
+
+1. Record `docker compose config --images` and the current `db check` output
+   (`user_version` and migration state).
+2. Create the online backup as above while the current backend is still
+   running.
+3. Copy the database and its manifest to the host, and copy the master key to a
+   separate private location.
+4. Verify the copies with `sha256sum -c` and `db check --path`.
+5. Then quiesce: stop Caddy and the backend before running `db migrate`.
+
+### Restore procedure
 
 Restore is an offline maintenance operation. Stop both long-running containers
 and run a one-off backend container against the same volumes:
@@ -584,29 +678,99 @@ docker compose up -d --no-build --wait --wait-timeout 180
 ```
 
 The explicit backup directory keeps the pre-restore recovery backup in
-`routerview_backups` rather than under the live data volume. Restore does not
-migrate an older schema or verify encrypted credentials, so all three offline
-post-restore commands are required. Retain the recovery backup until the
-restored instance passes readiness and traffic sampling checks.
+`routerview_backups` rather than under the live data volume. Restore verifies
+the manifest, quarantines a corrupt target instead of silently overwriting it,
+and refuses a source whose `user_version` is newer than the running binary. It
+does not migrate an older schema or verify encrypted credentials, so the three
+offline post-restore commands are all required. Retain the recovery backup until
+the restored instance passes readiness, authentication and one sampled traffic
+interval.
+
+### Restore rehearsal
+
+Rehearse on a disposable target before a production upgrade or rollback. Use a
+temporary directory mounted into one-off containers, or a disposable Compose
+project with its own project name, ports, networks and volumes; never rehearse
+against an existing deployment.
+
+```bash
+rehearsal="$(mktemp -d)"
+docker compose run --rm --no-deps --volume "${rehearsal}:/rehearsal" \
+  backend db restore /var/backups/routerview/routerview-YYYYMMDDTHHMMSS.db \
+  --path /rehearsal/routerview.db --backup-dir /rehearsal
+docker compose run --rm --no-deps --volume "${rehearsal}:/rehearsal" \
+  backend db migrate --path /rehearsal/routerview.db --backup-dir /rehearsal
+docker compose run --rm --no-deps --volume "${rehearsal}:/rehearsal" \
+  backend db check --path /rehearsal/routerview.db
+docker compose run --rm --no-deps --volume "${rehearsal}:/rehearsal" \
+  --env DB_PATH=/rehearsal/routerview.db backend keys verify
+```
+
+`keys verify` reads `DB_PATH` and `ROUTERVIEW_MASTER_KEY_FILE` from the
+environment, so override `DB_PATH` for the rehearsed file. Then start the
+rehearsed copy in a disposable project, log in, confirm the device directory and
+one device's scoped history, and only afterwards touch the production stack. The
+automated equivalent of this rehearsal, including a failed upgrade under the
+wrong key, is
+`db::legacy_import_tests::rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal`.
+
+### Rollback rules
+
+- **R0, before the new release wrote anything (failed migration or
+  pre-cutover).** Restore the pre-upgrade database together with its matching
+  key and start the previous, matched backend and Caddy images. Never let an
+  older binary open the newer schema: `db check` and `keys verify` on the old
+  release only ever see the restored older file.
+- **R1, after the new release wrote new-schema data.** Back up the new database
+  and key first, then accept an explicit loss of post-upgrade changes. Use
+  `db export-legacy FILE --router DEVICE_ID` while the new binary is still
+  available, and note that it is a single-device, lossy projection: it excludes
+  credentials, administrators, sessions, pairing codes and unattributable
+  legacy rows, and it requires the device identity when the database holds more
+  than one. Recreate credentials and authentication on the old release. Retain
+  the full new-schema backup and its key; the export is not a backup.
+- **R2, image and application rollback.** Roll back the backend and the bundled
+  frontend/Caddy image together, as the same recorded version or digests. Never
+  pair an old frontend with an arbitrary new backend, and never point an older
+  binary directly at a newer database. `git revert` is not a database rollback.
+
+### Stop and rollback triggers
+
+Treat any of these as a reason to stop and roll back rather than continue:
+
+- `db migrate` exits nonzero, or `user_version` is not the expected target.
+- `keys verify` fails, or a device credential cannot be decrypted.
+- `/api/ready` returns 503 with a reason the logs do not explain.
+- The imported device identity is missing or does not match the expected
+  router.
+- Historical totals, coverage or the retention window changed during the
+  upgrade.
+- A device worker crashes repeatedly, or the same device never leaves
+  `degraded` while its router is reachable.
+- The database reports a schema version newer than the binary supports.
 
 ## Upgrade and migration
 
-**RV-004 activation status:** schema v8 now migrates in one transaction. The
-importer binds the one effective legacy connection to a single matching or newly
-created identity, imports that connection and revision into
-`managed_device_config`, decrypts and re-encrypts the legacy password into the
-canonical device-scoped slot, assigns all legacy MAC overrides only to that
-owner, removes the singleton device keys, and writes the durable completion
-record. A failure at any step rolls back the whole transaction. Production
-bootstrap and `db migrate` validate completion and decrypt every scoped
-credential before activation.
+Schema v8 is the current version. The importer runs in one transaction: it binds
+the one effective legacy connection to a single matching or newly created
+identity, imports that connection and revision into `managed_device_config`,
+decrypts and re-encrypts the legacy password into the canonical device-scoped
+slot, assigns all legacy MAC overrides only to that owner, removes the singleton
+device keys, and writes the durable completion record. A failure at any step
+rolls back the whole transaction. Production bootstrap and `db migrate` validate
+completion and decrypt every scoped credential before activation.
 
-The runtime remains single-device. Multi-device workers, managed-device CRUD,
-deletion, scoped frontend contracts, and Workspace/Topology are not enabled; a
-database with more than one managed device is refused by the singleton runtime.
+Multi-device operation is enabled: managed-device CRUD and deletion, one worker
+per managed device, device-scoped traffic history and terminals, and the
+`/ws/v2` protocol. `/ws` remains only as the durable single-publisher legacy
+compatibility stream and is removed by RV-014. Workspace and Topology remain
+future work.
+
 Do not manually advance `user_version`, edit the completion record, or insert
-device config rows. A fresh installation records an empty import result; the
-first authenticated configuration save atomically creates the single device.
+device config rows. A fresh installation records an empty import result; devices
+are then created through the authenticated managed-device API. The full
+acceptance matrix and rollout procedure for a release are in
+`docs/release-acceptance.md`.
 
 1. Read the release notes, record the current output of
    `docker compose config --images`, and back up the master key separately.
@@ -675,33 +839,38 @@ the existing DB override > environment > built-in precedence. The Compose file
 sets built-in connection defaults for every deployment; those default values
 alone do not create a device, so a fresh installation records an empty import
 and starts with no managed device. A real configured password or a non-default
-connection value does create the one imported device. After completion, the
-singleton reads its configuration and password only from the managed device row
-and scoped encrypted slot; it never falls back to environment connection values.
-The imported device keeps the legacy `config_revision` as its initial device
-revision. Only that device receives legacy defaults and MAC overrides.
+connection value does create the one imported device. After completion, every
+managed device reads its configuration and password only from its own registry
+row and scoped encrypted slot. The service never falls back to environment
+connection values, so restarting with different connection values neither edits
+nor creates a device and never reactivates a `history_only` source. The imported
+device keeps the legacy `config_revision` as its initial device revision, and
+only that device receives legacy defaults and MAC overrides.
 
 For a GHCR rollback, set both image variables to the previous exact version or
 recorded digests and run `docker compose pull` before restoring and starting the
-stack. Never mix backend and Caddy versions. Before any new-schema writes,
-restore the pre-migration backup and start the previous images. After new-schema
-writes, first export a compatibility database while the new binary is still
-available:
+stack. Never mix backend and Caddy versions. Before any new-schema write,
+restore the pre-migration backup and start the previous images (rule R0 in
+[Rollback rules](#rollback-rules)). After new-schema writes, first export a
+compatibility database while the new binary is still available, and note that
+it is single-device and lossy (rule R1):
 
 ```bash
 docker compose stop caddy backend
 docker compose run --rm --no-deps backend db export-legacy \
-  /var/backups/routerview/routerview-legacy-export.db
+  /var/backups/routerview/routerview-legacy-export.db --router DEVICE_ID
 ```
 
 The export contains legacy traffic, non-secret configuration, device overrides,
-probe targets, quality metadata, and a checksum manifest. It intentionally
-excludes administrators, sessions, pairing codes, and encrypted credentials;
-recreate those on the older release. It refuses a database with more than one
-router identity because a legacy projection cannot represent scoped ownership
-or flatten colliding MAC overrides; retain the full new-schema backup instead.
-Never point an older binary directly at a newer database, and never rely on
-`git revert` as a database rollback.
+probe targets, quality metadata, a `source_router_id` for the selected device,
+and a checksum manifest. It intentionally excludes administrators, sessions,
+pairing codes and encrypted credentials; recreate those on the older release.
+A database with more than one router identity requires `--router DEVICE_ID` and
+then exports only that device's samples, minute rollups, quality rows and MAC
+overrides; unattributable unscoped legacy rows and the overrides of other
+devices are omitted instead of merged. Retain the full new-schema backup and its
+key, since the export is not a backup. Never point an older binary directly at a
+newer database, and never rely on `git revert` as a database rollback.
 
 ## Master-key verification and rotation
 
