@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use super::workspaces::{self, WorkspaceError, WorkspaceResult};
 use super::{managed_registry, ManagedRouterBinding, TrafficDb};
 use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
 
@@ -268,16 +269,19 @@ impl TrafficDb {
             .next())
     }
 
-    /// One transaction creates the router binding, its configuration row, and its
-    /// scoped credential. No network call happens here.
+    /// One transaction creates the router binding, its configuration row, its
+    /// scoped credential, and exactly one workspace membership. Workspace
+    /// resolution happens in the same transaction, and the post-condition is
+    /// checked before commit. No network call happens here.
     pub fn register_managed_device(
         &self,
         device_id: &str,
+        workspace_id: Option<&str>,
         display_name: Option<&str>,
         connection: &ManagedDeviceConnection,
         secret: &EncryptedSecret,
         now_ms: i64,
-    ) -> Result<ManagedRegistration, rusqlite::Error> {
+    ) -> WorkspaceResult<ManagedRegistration> {
         validate_connection(connection)?;
         let display_name = trimmed_display_name(display_name)?;
         let mut conn = self
@@ -285,6 +289,7 @@ impl TrafficDb {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let resolved_workspace = workspaces::resolve_registration_workspace(&tx, workspace_id)?;
         let binding = managed_registry::register_managed_router_with_id(
             &tx,
             None,
@@ -292,7 +297,7 @@ impl TrafficDb {
             now_ms,
             device_id,
         )
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        .map_err(|_| WorkspaceError::Database(rusqlite::Error::InvalidQuery))?;
         if let Some(display_name) = display_name.as_deref() {
             tx.execute(
                 "UPDATE routers SET display_name=?1 WHERE id=?2",
@@ -320,6 +325,13 @@ impl TrafficDb {
              VALUES(?1,?2,?3,?4,unixepoch())",
             params![slot, secret.ciphertext, secret.nonce, secret.key_id],
         )?;
+        workspaces::insert_registration_membership(
+            &tx,
+            binding.router_id,
+            resolved_workspace,
+            now_ms,
+        )?;
+        workspaces::verify_membership(&tx, binding.router_id, resolved_workspace)?;
         tx.commit()?;
         Ok(ManagedRegistration {
             router_id: binding.router_id,

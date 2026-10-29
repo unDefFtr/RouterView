@@ -2066,6 +2066,14 @@ fn cleanup_tombstoned_device(
     router_id: i64,
     device_id: &str,
 ) -> DatabaseResult<()> {
+    // The caller updates `management_state = 'deleted'` before this function,
+    // so the v9 membership delete guard permits removing the live scope.
+    // RV-020 inserts managed-asset and topology cleanup between the state
+    // update and this membership delete.
+    tx.execute(
+        "DELETE FROM workspace_devices WHERE router_id = ?1",
+        [router_id],
+    )?;
     tx.execute(
         "DELETE FROM managed_device_config WHERE router_id = ?1",
         [router_id],
@@ -2082,6 +2090,31 @@ fn cleanup_tombstoned_device(
         "DELETE FROM counter_checkpoints WHERE router_id = ?1",
         [router_id],
     )?;
+    cleanup_tombstone_postcondition(tx, router_id)
+}
+
+fn cleanup_tombstone_postcondition(
+    tx: &rusqlite::Transaction<'_>,
+    router_id: i64,
+) -> DatabaseResult<()> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT management_state FROM routers WHERE id = ?1",
+            [router_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let memberships: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM workspace_devices WHERE router_id = ?1",
+        [router_id],
+        |row| row.get(0),
+    )?;
+    if state.as_deref() != Some("deleted") || memberships != 0 {
+        return Err(DatabaseError::Verification(format!(
+            "tombstoned router {router_id} still has workspace scope \
+             (state={state:?}, memberships={memberships})"
+        )));
+    }
     Ok(())
 }
 

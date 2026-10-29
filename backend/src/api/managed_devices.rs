@@ -423,6 +423,7 @@ pub async fn register_device(
         .map_err(|error| AppError::Secret(error.to_string()))?;
     let registration = state.traffic_db.register_managed_device(
         &device_id,
+        None,
         display_name.as_deref(),
         &connection,
         &secret,

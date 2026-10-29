@@ -268,6 +268,7 @@ fn registration_allocates_identity_config_and_secret_atomically() {
     let registration = db
         .register_managed_device(
             "device/A",
+            None,
             Some("  Edge  "),
             &connection("192.0.2.1"),
             &secret,
@@ -307,10 +308,17 @@ fn second_registration_keeps_scoped_secrets() {
     let cipher = SecretCipher::from_bytes([17; 32]);
     let first = encrypt(&cipher, &db, "device/A", b"password-a");
     let second = encrypt(&cipher, &db, "device/B", b"password-b");
-    db.register_managed_device("device/A", None, &connection("192.0.2.1"), &first, 10)
+    db.register_managed_device("device/A", None, None, &connection("192.0.2.1"), &first, 10)
         .unwrap();
-    db.register_managed_device("device/B", None, &connection("192.0.2.2"), &second, 20)
-        .unwrap();
+    db.register_managed_device(
+        "device/B",
+        None,
+        None,
+        &connection("192.0.2.2"),
+        &second,
+        20,
+    )
+    .unwrap();
 
     let rows = db.list_managed_devices().unwrap();
     assert_eq!(rows.len(), 2);
@@ -331,7 +339,7 @@ fn second_registration_keeps_scoped_secrets() {
 
     // Duplicate public identities are refused by the unique router constraint.
     assert!(db
-        .register_managed_device("device/A", None, &connection("192.0.2.3"), &first, 30)
+        .register_managed_device("device/A", None, None, &connection("192.0.2.3"), &first, 30)
         .is_err());
     assert_eq!(db.list_managed_devices().unwrap().len(), 2);
 }
@@ -381,15 +389,29 @@ fn runtime_listing_decrypts_only_scoped_slots() {
     let cipher = SecretCipher::from_bytes([17; 32]);
     let device_a = encrypt(&cipher, &db, "device/A", b"password-a");
     let device_b = encrypt(&cipher, &db, "device/B", b"password-b");
-    db.register_managed_device("device/A", None, &connection("192.0.2.1"), &device_a, 10)
-        .unwrap();
+    db.register_managed_device(
+        "device/A",
+        None,
+        None,
+        &connection("192.0.2.1"),
+        &device_a,
+        10,
+    )
+    .unwrap();
     // A managed router without a configuration row is skipped.
     db.conn.lock().unwrap().execute(
         "INSERT INTO routers(internal_uuid,fallback_target,identity_source,first_seen_at_ms,last_seen_at_ms,management_state,runtime_generation) VALUES('device/no-config','192.0.2.9','fallback',1,1,'managed',0)",
         [],
     ).unwrap();
-    db.register_managed_device("device/B", None, &connection("192.0.2.2"), &device_b, 20)
-        .unwrap();
+    db.register_managed_device(
+        "device/B",
+        None,
+        None,
+        &connection("192.0.2.2"),
+        &device_b,
+        20,
+    )
+    .unwrap();
 
     let runtime = db
         .list_managed_runtime_devices(false, &db.instance_id().unwrap(), &cipher)
@@ -431,8 +453,15 @@ fn tombstone_retires_the_owner_and_clears_scoped_state() {
     let db = empty_import_db();
     let cipher = SecretCipher::from_bytes([17; 32]);
     let secret = encrypt(&cipher, &db, "device/A", b"password-a");
-    db.register_managed_device("device/A", None, &connection("192.0.2.1"), &secret, 10)
-        .unwrap();
+    db.register_managed_device(
+        "device/A",
+        None,
+        None,
+        &connection("192.0.2.1"),
+        &secret,
+        10,
+    )
+    .unwrap();
     assert_eq!(
         db.tombstone_managed_device("device/A", 20).unwrap(),
         TombstoneOutcome::Tombstoned {
@@ -469,7 +498,7 @@ fn registration_rejects_invalid_connection_metadata() {
         let mut value = connection("192.0.2.1");
         mutate(&mut value);
         assert!(db
-            .register_managed_device("device/A", None, &value, &secret, 10)
+            .register_managed_device("device/A", None, None, &value, &secret, 10)
             .is_err());
     }
     assert_eq!(
@@ -483,6 +512,7 @@ fn registration_rejects_invalid_connection_metadata() {
     assert!(db
         .register_managed_device(
             "device/A",
+            None,
             Some(&"x".repeat(81)),
             &connection("192.0.2.1"),
             &secret,
@@ -527,10 +557,17 @@ fn restart_of_a_two_device_database_does_not_reimport_legacy_state() {
         let db = TrafficDb::open(&path).unwrap();
         let first = encrypt(&cipher, &db, "device/A", b"password-a");
         let second = encrypt(&cipher, &db, "device/B", b"password-b");
-        db.register_managed_device("device/A", None, &connection("192.0.2.1"), &first, 10)
+        db.register_managed_device("device/A", None, None, &connection("192.0.2.1"), &first, 10)
             .unwrap();
-        db.register_managed_device("device/B", None, &connection("192.0.2.2"), &second, 20)
-            .unwrap();
+        db.register_managed_device(
+            "device/B",
+            None,
+            None,
+            &connection("192.0.2.2"),
+            &second,
+            20,
+        )
+        .unwrap();
         let completion = db
             .conn
             .lock()

@@ -746,26 +746,83 @@ Treat any of these as a reason to stop and roll back rather than continue:
 
 ## Upgrade and migration
 
-Schema v8 is the current version. The importer runs in one transaction: it binds
-the one effective legacy connection to a single matching or newly created
-identity, imports that connection and revision into `managed_device_config`,
-decrypts and re-encrypts the legacy password into the canonical device-scoped
-slot, assigns all legacy MAC overrides only to that owner, removes the singleton
-device keys, and writes the durable completion record. A failure at any step
-rolls back the whole transaction. Production bootstrap and `db migrate` validate
-completion and decrypt every scoped credential before activation.
+Schema v9 is the current version. The v8 importer still runs in one transaction:
+it binds the one effective legacy connection to a single matching or newly
+created identity, imports that connection and revision into
+`managed_device_config`, decrypts and re-encrypts the legacy password into the
+canonical device-scoped slot, assigns all legacy MAC overrides only to that
+owner, removes the singleton device keys, and writes the durable completion
+record. A failure at any step rolls back the whole transaction. Production
+bootstrap and `db migrate` validate completion and decrypt every scoped
+credential before activation.
 
-Multi-device operation is enabled: managed-device CRUD and deletion, one worker
-per managed device, device-scoped traffic history and terminals, and `/ws/v2`
-as the only realtime stream. The runtime no longer has a singleton publisher or
-an unscoped stream; `/ws` is unregistered and returns 404. Schema v8 and the
-data, credential, tombstone, export and rollback rules are unchanged by this
-cutover. Workspace and Topology remain future work.
+RV-017 adds the Workspace persistence layer after the v8 importer in the same
+migration transaction:
 
-Do not manually advance `user_version`, edit the completion record, or insert
-device config rows. A fresh installation records an empty import result; devices
-are then created through the authenticated managed-device API. The full
-acceptance matrix and rollout procedure for a release are in
+- `workspaces` stores the stable `workspace_id` UUID, trimmed 1-64 code-point
+  name (unique case-insensitively), optional description, metadata revision and
+  timestamps.
+- `workspace_defaults` is the single-row designated-default marker. Only the v9
+  migration writes it; no row-order or "first workspace" fallback exists.
+- `workspace_devices` stores exactly one owning workspace per managed router,
+  keyed by the existing integer `routers.id`. It never changes
+  `routers.internal_uuid`, traffic ownership, credentials or runtime
+  generations.
+- Database triggers reject membership for `history_only` or deleted routers,
+  reject changing a membership's router identity, and reject deleting a live
+  managed device's membership. The tombstone updates `management_state` to
+  `deleted` first, then removes membership, configuration, the scoped secret,
+  overrides and checkpoints in the same transaction. Samples, rollups, gaps and
+  interfaces remain.
+- The v8-to-v9 backfill creates one workspace named `Default`, records it as the
+  designated default, and gives every active managed router exactly one
+  membership, including routers whose configuration is still in pending
+  onboarding. History-only and tombstoned router identities receive none. It
+  performs no network access, discovery or polling and does not rewrite router
+  IDs, traffic rows, configuration revisions or encrypted credentials.
+- A fresh v9 database has the same `Default` workspace and marker.
+  Re-running `db migrate` against v9 is a no-op. A failed v9 migration rolls back
+  its schema, backfill, default marker and `user_version` together.
+
+Managed-device registration is atomic: workspace resolution, the router row,
+`managed_device_config`, the device-scoped encrypted secret and exactly one
+`workspace_devices` row share one `Immediate` transaction, and the transaction
+verifies the exactly-one-membership post-condition before commit. Unscoped
+registration resolves the designated default first, then a sole workspace, and
+otherwise fails closed with 409 `workspace_required` (no workspaces) or 422
+`invalid_data` (several workspaces without a default). The database helper also
+accepts an explicit workspace ID for RV-018; the existing HTTP registration
+request does not expose that field yet. An explicit workspace ID must exist; it
+never falls back, and registration never creates a workspace implicitly.
+
+Workspace creation, metadata update, listing, deletion, default resolution,
+membership lookup, membership movement and the exactly-one-membership
+assertions exist as backend database helpers. RV-017 adds no Workspace HTTP
+route or UI, no per-workspace authorization, and no NetworkAsset or topology
+table. Workspace deletion requires an empty workspace and the expected metadata
+revision; the database also refuses a non-empty delete through foreign keys.
+Deleting the designated default removes the marker. Moving a device preserves
+its identity, configuration, credentials, runtime generation and history, and is
+idempotent for the same target. RV-020 must extend the move transaction to
+delete the source workspace's layout positions once the v10
+`topology_layout_nodes` table exists; v9 contains no topology or layout tables
+and adds no speculative cleanup.
+
+Multi-device operation is unchanged: managed-device CRUD and deletion, one
+worker per managed device, device-scoped traffic history and terminals, and
+`/ws/v2` as the only realtime stream. The runtime has no singleton publisher or
+unscoped stream; `/ws` is unregistered and returns 404. The v9 upgrade is
+additive, so the R0/R1/R2 rollback rules above still apply, and an older binary
+must never open a v9 database. Workspace and topology contracts are specified in
+[the RV-016 ADR](architecture/workspace-topology-adr.md); only the v9 Workspace
+persistence and membership portions are implemented.
+
+Do not manually advance `user_version`, edit the completion record, insert
+device config rows, or insert or delete `workspace_devices` rows outside the
+supported registration, move and tombstone paths. A fresh installation records
+an empty import result; devices are then created through the authenticated
+managed-device API and receive a workspace membership in that same transaction.
+The full acceptance matrix and rollout procedure for a release are in
 `docs/release-acceptance.md`.
 
 1. Read the release notes, record the current output of

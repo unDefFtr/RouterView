@@ -24,6 +24,10 @@ use super::types::{
 const MIGRATION_SPACE_NUMERATOR: u64 = 22;
 const MIGRATION_SPACE_DENOMINATOR: u64 = 10;
 
+/// First schema version with the managed router registry and a completed
+/// one-time legacy import. Every source at or above it is already imported.
+const MANAGED_IMPORT_SCHEMA_VERSION: i64 = 8;
+
 pub(crate) struct DatabaseLock {
     _file: File,
 }
@@ -661,7 +665,12 @@ fn migrate_connection(
         });
     }
     check_connection(path, conn)?;
-    if from_version == CURRENT_SCHEMA_VERSION {
+    // Sources at or above the managed-import version were imported by an
+    // earlier run, so upgrading them never executes the importer. Verify their
+    // completion invariants and credentials before touching the schema; a
+    // mismatched master key must abort the upgrade, not silently skip it.
+    // Older sources are verified inside the import transaction instead.
+    if from_version >= MANAGED_IMPORT_SCHEMA_VERSION {
         super::legacy_import::validate_completion(conn)?;
         verify_encrypted_rows(conn, cipher)?;
     }
@@ -1888,7 +1897,7 @@ mod tests {
         let backup_dir = directory.join("backups");
 
         let report = migrate_database(&database, Some(&backup_dir)).unwrap();
-        assert_eq!(report.to_version, 8);
+        assert_eq!(report.to_version, 9);
         let backup = report.backup.unwrap();
         let backup_conn = Connection::open(&backup.path).unwrap();
         assert_eq!(schema::user_version(&backup_conn).unwrap(), 0);

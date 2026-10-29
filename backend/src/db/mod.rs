@@ -23,6 +23,16 @@ mod schema;
 mod scoped_config_tests;
 mod traffic_v4;
 mod types;
+#[cfg(test)]
+mod workspace_tests;
+#[allow(dead_code)] // RV-018 exposes the remaining workspace operations over HTTP.
+pub(crate) mod workspaces;
+
+#[allow(unused_imports)]
+pub use workspaces::{
+    Workspace, WorkspaceDevice, WorkspaceDevicePage, WorkspaceError, WorkspaceMetadataUpdate,
+    WorkspaceResult, DEFAULT_WORKSPACE_DEVICES_PAGE, MAX_WORKSPACES, MAX_WORKSPACE_DEVICES_PAGE,
+};
 
 #[allow(unused_imports)]
 pub use key_management::{

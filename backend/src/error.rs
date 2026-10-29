@@ -136,6 +136,70 @@ pub enum AppError {
     Internal(String),
 }
 
+impl From<crate::db::WorkspaceError> for AppError {
+    fn from(error: crate::db::WorkspaceError) -> Self {
+        use crate::db::WorkspaceError as Workspace;
+        match error {
+            Workspace::Required => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "workspace_required",
+                message: "a workspace is required but none exists".into(),
+            },
+            Workspace::Ambiguous => AppError::InvalidRequest {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "invalid_data",
+                message: "workspace_id is required when no default workspace applies".into(),
+            },
+            Workspace::NotFound(workspace_id) => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: format!("workspace does not exist: {workspace_id}"),
+            },
+            Workspace::RegistrationWorkspaceNotFound(workspace_id) => AppError::InvalidRequest {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "invalid_data",
+                message: format!("workspace_id does not exist: {workspace_id}"),
+            },
+            Workspace::NameConflict => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "workspace_name_conflict",
+                message: "a workspace with that name already exists".into(),
+            },
+            Workspace::RevisionConflict => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "revision_conflict",
+                message: "the workspace revision does not match".into(),
+            },
+            Workspace::NotEmpty { devices } => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "workspace_not_empty",
+                message: format!("the workspace still has {devices} member devices"),
+            },
+            Workspace::LimitReached { limit } => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "workspace_limit_reached",
+                message: format!("the workspace limit of {limit} has been reached"),
+            },
+            Workspace::Invalid(message) => AppError::InvalidData(message),
+            Workspace::DeviceNotFound(device_id) => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: format!("managed device does not exist: {device_id}"),
+            },
+            Workspace::DeviceNotManaged(device_id) => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "not_managed",
+                message: format!("device is not managed: {device_id}"),
+            },
+            Workspace::Verification(message) => {
+                tracing::error!(error = %message, "workspace invariant failed");
+                AppError::Internal("a workspace invariant could not be satisfied".into())
+            }
+            Workspace::Database(error) => AppError::Database(error),
+        }
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {

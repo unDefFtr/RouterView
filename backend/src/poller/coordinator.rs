@@ -1864,7 +1864,7 @@ mod tests {
                 accept_invalid_certs: false,
                 poll_interval_secs: 1,
             };
-            db.register_managed_device(device_id, None, &connection, &secret, 10)
+            db.register_managed_device(device_id, None, None, &connection, &secret, 10)
                 .unwrap();
         }
         // A history-only row keeps its configuration but must not be scheduled.

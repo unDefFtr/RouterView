@@ -1,0 +1,590 @@
+use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
+
+use super::TrafficDb;
+
+/// Manual workspace-creation admission limit. The v9 backfill never applies it.
+pub const MAX_WORKSPACES: i64 = 64;
+/// Maximum member-device page size.
+pub const MAX_WORKSPACE_DEVICES_PAGE: usize = 500;
+/// Default member-device page size.
+pub const DEFAULT_WORKSPACE_DEVICES_PAGE: usize = 200;
+
+const NAME_MAX_CHARS: usize = 64;
+const DESCRIPTION_MAX_CHARS: usize = 500;
+
+/// Workspace persistence failures. HTTP status and envelope codes are mapped
+/// in `error.rs`; this module never builds a response.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceError {
+    #[error("no workspace exists")]
+    Required,
+    #[error("workspace_id is required when no default workspace applies")]
+    Ambiguous,
+    #[error("workspace {0} was not found")]
+    NotFound(String),
+    #[error("registration workspace {0} was not found")]
+    RegistrationWorkspaceNotFound(String),
+    #[error("workspace name is already in use")]
+    NameConflict,
+    #[error("workspace revision does not match")]
+    RevisionConflict,
+    #[error("workspace still has {devices} member devices")]
+    NotEmpty { devices: u64 },
+    #[error("the workspace limit of {limit} has been reached")]
+    LimitReached { limit: i64 },
+    #[error("invalid workspace metadata: {0}")]
+    Invalid(String),
+    #[error("managed device {0} was not found")]
+    DeviceNotFound(String),
+    #[error("device {0} is not managed")]
+    DeviceNotManaged(String),
+    #[error("workspace invariant failed: {0}")]
+    Verification(String),
+    #[error(transparent)]
+    Database(#[from] rusqlite::Error),
+}
+
+pub type WorkspaceResult<T> = Result<T, WorkspaceError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub workspace_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub revision: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One managed-device membership row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDevice {
+    pub router_id: i64,
+    pub device_id: String,
+    pub added_at_ms: i64,
+}
+
+/// One bounded member-device page. The cursor is the last router id returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDevicePage {
+    pub devices: Vec<WorkspaceDevice>,
+    pub next_after_router_id: Option<i64>,
+    pub complete: bool,
+}
+
+/// Partial metadata update. `Some(None)` clears the description.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkspaceMetadataUpdate<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<Option<&'a str>>,
+}
+
+fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<Workspace> {
+    let revision: i64 = row.get(3)?;
+    Ok(Workspace {
+        workspace_id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        revision: u64::try_from(revision).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        created_at_ms: row.get(4)?,
+        updated_at_ms: row.get(5)?,
+    })
+}
+
+const WORKSPACE_COLUMNS: &str =
+    "workspace_id, name, description, revision, created_at_ms, updated_at_ms";
+
+fn internal_workspace_id(tx: &Transaction<'_>, workspace_id: &str) -> WorkspaceResult<Option<i64>> {
+    Ok(tx
+        .query_row(
+            "SELECT id FROM workspaces WHERE workspace_id = ?1",
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn default_internal_workspace_id(tx: &Transaction<'_>) -> WorkspaceResult<Option<i64>> {
+    Ok(tx
+        .query_row(
+            "SELECT d.workspace_id FROM workspace_defaults d
+             JOIN workspaces w ON w.id = d.workspace_id
+             WHERE d.id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn validate_name(name: &str) -> WorkspaceResult<String> {
+    let name = name.trim();
+    if !(1..=NAME_MAX_CHARS).contains(&name.chars().count()) {
+        return Err(WorkspaceError::Invalid(format!(
+            "name must contain 1 to {NAME_MAX_CHARS} characters"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_description(description: Option<&str>) -> WorkspaceResult<Option<String>> {
+    if description.is_some_and(|value| value.chars().count() > DESCRIPTION_MAX_CHARS) {
+        return Err(WorkspaceError::Invalid(format!(
+            "description must contain at most {DESCRIPTION_MAX_CHARS} characters"
+        )));
+    }
+    Ok(description.map(str::to_string))
+}
+
+fn name_taken(tx: &Transaction<'_>, name: &str, excluding: Option<i64>) -> WorkspaceResult<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM workspaces
+             WHERE name COLLATE NOCASE = ?1 AND (?2 IS NULL OR id <> ?2)
+         )",
+        params![name, excluding],
+        |row| row.get(0),
+    )?)
+}
+
+fn load_workspace_by_id(
+    tx: &Transaction<'_>,
+    internal_id: i64,
+) -> WorkspaceResult<Option<Workspace>> {
+    Ok(tx
+        .query_row(
+            &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE id = ?1"),
+            [internal_id],
+            workspace_from_row,
+        )
+        .optional()?)
+}
+
+impl TrafficDb {
+    pub fn create_workspace(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        now_ms: i64,
+    ) -> WorkspaceResult<Workspace> {
+        let name = validate_name(name)?;
+        let description = validate_description(description)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM workspaces", [], |row| row.get(0))?;
+        if count >= MAX_WORKSPACES {
+            return Err(WorkspaceError::LimitReached {
+                limit: MAX_WORKSPACES,
+            });
+        }
+        if name_taken(&tx, &name, None)? {
+            return Err(WorkspaceError::NameConflict);
+        }
+        let workspace_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO workspaces(workspace_id, name, description, revision, created_at_ms,
+                                    updated_at_ms)
+             VALUES(?1, ?2, ?3, 0, ?4, ?4)",
+            params![workspace_id, name, description, now_ms],
+        )?;
+        let workspace = load_workspace_by_id(&tx, tx.last_insert_rowid())?
+            .ok_or_else(|| WorkspaceError::Verification("created workspace is missing".into()))?;
+        tx.commit()?;
+        Ok(workspace)
+    }
+
+    pub fn get_workspace(&self, workspace_id: &str) -> WorkspaceResult<Option<Workspace>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(conn
+            .query_row(
+                &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE workspace_id = ?1"),
+                [workspace_id],
+                workspace_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_workspaces(&self) -> WorkspaceResult<Vec<Workspace>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {WORKSPACE_COLUMNS} FROM workspaces
+             ORDER BY name COLLATE NOCASE, id
+             LIMIT ?1"
+        ))?;
+        let rows = statement.query_map([MAX_WORKSPACES], workspace_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn default_workspace(&self) -> WorkspaceResult<Option<Workspace>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM workspaces w
+                     JOIN workspace_defaults d ON d.workspace_id = w.id
+                     WHERE d.id = 1",
+                    WORKSPACE_COLUMNS
+                        .split(", ")
+                        .map(|column| format!("w.{column}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                [],
+                workspace_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn update_workspace(
+        &self,
+        workspace_id: &str,
+        update: WorkspaceMetadataUpdate<'_>,
+        expected_revision: u64,
+        now_ms: i64,
+    ) -> WorkspaceResult<Workspace> {
+        let requested_name = update.name.map(validate_name).transpose()?;
+        let requested_description = update
+            .description
+            .map(|value| validate_description(value))
+            .transpose()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(i64, String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT id, name, description, revision FROM workspaces WHERE workspace_id = ?1",
+                [workspace_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((internal_id, current_name, current_description, revision)) = current else {
+            return Err(WorkspaceError::NotFound(workspace_id.to_string()));
+        };
+        if u64::try_from(revision).ok() != Some(expected_revision) {
+            return Err(WorkspaceError::RevisionConflict);
+        }
+        let name = requested_name.unwrap_or(current_name);
+        let description = requested_description.unwrap_or(current_description);
+        if name_taken(&tx, &name, Some(internal_id))? {
+            return Err(WorkspaceError::NameConflict);
+        }
+        tx.execute(
+            "UPDATE workspaces
+             SET name = ?1, description = ?2, revision = revision + 1, updated_at_ms = ?3
+             WHERE id = ?4",
+            params![name, description, now_ms, internal_id],
+        )?;
+        let workspace = load_workspace_by_id(&tx, internal_id)?
+            .ok_or_else(|| WorkspaceError::Verification("updated workspace is missing".into()))?;
+        tx.commit()?;
+        Ok(workspace)
+    }
+
+    /// Deletes an empty workspace. The default marker cascades, so an unscoped
+    /// registration afterwards falls back to a sole workspace or fails closed.
+    pub fn delete_workspace(
+        &self,
+        workspace_id: &str,
+        expected_revision: u64,
+    ) -> WorkspaceResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT id, revision FROM workspaces WHERE workspace_id = ?1",
+                [workspace_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((internal_id, revision)) = current else {
+            return Err(WorkspaceError::NotFound(workspace_id.to_string()));
+        };
+        if u64::try_from(revision).ok() != Some(expected_revision) {
+            return Err(WorkspaceError::RevisionConflict);
+        }
+        // v10 adds an unmanaged-asset count here; the foreign keys already
+        // refuse a non-empty delete if this check is bypassed.
+        let devices: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM workspace_devices WHERE workspace_id = ?1",
+            [internal_id],
+            |row| row.get(0),
+        )?;
+        if devices != 0 {
+            return Err(WorkspaceError::NotEmpty {
+                devices: u64::try_from(devices).unwrap_or(u64::MAX),
+            });
+        }
+        tx.execute("DELETE FROM workspaces WHERE id = ?1", [internal_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn workspace_count(&self) -> WorkspaceResult<u64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |row| row.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    pub fn workspace_device_count(&self, workspace_id: &str) -> WorkspaceResult<u64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let internal_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM workspaces WHERE workspace_id = ?1",
+                [workspace_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(internal_id) = internal_id else {
+            return Err(WorkspaceError::NotFound(workspace_id.to_string()));
+        };
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workspace_devices WHERE workspace_id = ?1",
+            [internal_id],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Explicit membership lookup for one managed identity. Returns `None` for
+    /// unknown, history-only, deleted, and never-registered identities.
+    pub fn workspace_for_device(&self, device_id: &str) -> WorkspaceResult<Option<Workspace>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM workspaces w
+                     JOIN workspace_devices wd ON wd.workspace_id = w.id
+                     JOIN routers r ON r.id = wd.router_id
+                     WHERE r.internal_uuid = ?1",
+                    WORKSPACE_COLUMNS
+                        .split(", ")
+                        .map(|column| format!("w.{column}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                [device_id],
+                workspace_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_workspace_devices(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        after_router_id: Option<i64>,
+    ) -> WorkspaceResult<WorkspaceDevicePage> {
+        let limit = limit.clamp(1, MAX_WORKSPACE_DEVICES_PAGE);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let internal_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM workspaces WHERE workspace_id = ?1",
+                [workspace_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(internal_id) = internal_id else {
+            return Err(WorkspaceError::NotFound(workspace_id.to_string()));
+        };
+        let mut statement = conn.prepare(
+            "SELECT wd.router_id, r.internal_uuid, wd.added_at_ms
+             FROM workspace_devices wd
+             JOIN routers r ON r.id = wd.router_id
+             WHERE wd.workspace_id = ?1 AND (?2 IS NULL OR wd.router_id > ?2)
+             ORDER BY wd.router_id
+             LIMIT ?3",
+        )?;
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows =
+            statement.query_map(params![internal_id, after_router_id, fetch_limit], |row| {
+                Ok(WorkspaceDevice {
+                    router_id: row.get(0)?,
+                    device_id: row.get(1)?,
+                    added_at_ms: row.get(2)?,
+                })
+            })?;
+        let mut devices = rows.collect::<Result<Vec<_>, _>>()?;
+        let complete = devices.len() <= limit;
+        let next_after_router_id = if complete {
+            None
+        } else {
+            devices.truncate(limit);
+            devices.last().map(|device| device.router_id)
+        };
+        Ok(WorkspaceDevicePage {
+            devices,
+            next_after_router_id,
+            complete,
+        })
+    }
+
+    /// Moves one managed device to another workspace without touching its
+    /// identity, configuration, credentials, runtime generation or history.
+    ///
+    /// RV-020 obligation: once `topology_layout_nodes` exists, this transaction
+    /// must also delete the source workspace's layout positions for the moved
+    /// device's asset. v9 has no topology tables and must not reference them.
+    pub fn move_device(
+        &self,
+        target_workspace_id: &str,
+        device_id: &str,
+        _now_ms: i64,
+    ) -> WorkspaceResult<Workspace> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target_internal = internal_workspace_id(&tx, target_workspace_id)?
+            .ok_or_else(|| WorkspaceError::NotFound(target_workspace_id.to_string()))?;
+        let router: Option<(i64, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, management_state, deleted_at_ms FROM routers
+                 WHERE internal_uuid = ?1",
+                [device_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((router_id, management_state, deleted_at_ms)) = router else {
+            return Err(WorkspaceError::DeviceNotFound(device_id.to_string()));
+        };
+        if management_state != "managed" || deleted_at_ms.is_some() {
+            return Err(WorkspaceError::DeviceNotManaged(device_id.to_string()));
+        }
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT workspace_id FROM workspace_devices WHERE router_id = ?1",
+                [router_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(WorkspaceError::Verification(format!(
+                "managed device {device_id} has no workspace membership"
+            )));
+        };
+        if current != target_internal {
+            let updated = tx.execute(
+                "UPDATE workspace_devices SET workspace_id = ?1 WHERE router_id = ?2",
+                params![target_internal, router_id],
+            )?;
+            if updated != 1 {
+                return Err(WorkspaceError::Verification(
+                    "workspace membership changed during move".into(),
+                ));
+            }
+        }
+        verify_membership(&tx, router_id, target_internal)?;
+        let workspace = load_workspace_by_id(&tx, target_internal)?
+            .ok_or_else(|| WorkspaceError::NotFound(target_workspace_id.to_string()))?;
+        tx.commit()?;
+        Ok(workspace)
+    }
+}
+
+/// Resolves the owning workspace for a registration inside its transaction.
+/// Explicit ids are validated, never repaired; the implicit path is the
+/// designated default, then a sole workspace, then a fail-closed error.
+pub(crate) fn resolve_registration_workspace(
+    tx: &Transaction<'_>,
+    explicit_workspace_id: Option<&str>,
+) -> WorkspaceResult<i64> {
+    if let Some(workspace_id) = explicit_workspace_id {
+        if workspace_id.trim().is_empty() {
+            return Err(WorkspaceError::Invalid(
+                "workspace_id must not be empty".into(),
+            ));
+        }
+        return internal_workspace_id(tx, workspace_id)?.ok_or_else(|| {
+            WorkspaceError::RegistrationWorkspaceNotFound(workspace_id.to_string())
+        });
+    }
+    if let Some(workspace_id) = default_internal_workspace_id(tx)? {
+        return Ok(workspace_id);
+    }
+    let mut statement = tx.prepare("SELECT id FROM workspaces ORDER BY id LIMIT 2")?;
+    let workspaces = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    match workspaces.as_slice() {
+        [] => Err(WorkspaceError::Required),
+        [workspace_id] => Ok(*workspace_id),
+        _ => Err(WorkspaceError::Ambiguous),
+    }
+}
+
+pub(crate) fn insert_registration_membership(
+    tx: &Transaction<'_>,
+    router_id: i64,
+    workspace_id: i64,
+    now_ms: i64,
+) -> WorkspaceResult<()> {
+    tx.execute(
+        "INSERT INTO workspace_devices(router_id, workspace_id, added_at_ms)
+         VALUES(?1, ?2, ?3)",
+        params![router_id, workspace_id, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Registration/move post-condition: the router is managed and owns exactly
+/// one membership row, pointing at the expected workspace.
+pub(crate) fn verify_membership(
+    tx: &Transaction<'_>,
+    router_id: i64,
+    workspace_id: i64,
+) -> WorkspaceResult<()> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT management_state FROM routers WHERE id = ?1",
+            [router_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let memberships: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM workspace_devices WHERE router_id = ?1",
+        [router_id],
+        |row| row.get(0),
+    )?;
+    let points_at_target: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_devices
+                       WHERE router_id = ?1 AND workspace_id = ?2)",
+        params![router_id, workspace_id],
+        |row| row.get(0),
+    )?;
+    if state.as_deref() != Some("managed") || memberships != 1 || !points_at_target {
+        return Err(WorkspaceError::Verification(format!(
+            "router {router_id} is not managed with exactly one membership in workspace \
+             {workspace_id} (state={state:?}, memberships={memberships})"
+        )));
+    }
+    Ok(())
+}

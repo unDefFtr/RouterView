@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::Config;
 use crate::config_store::ConfigStore;
-use crate::secrets::{device_password_slot, SecretCipher};
+use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
 use rusqlite::types::Value;
 
 fn fixture() -> Connection {
@@ -120,10 +120,34 @@ fn atomic_import_preserves_all_traffic_and_binds_config_secret_mac_once() {
     env.router_username = "env-user".into();
     env.router_password = "env-password".into();
     migrate(&mut c, &env, &cipher).unwrap();
-    assert_eq!(schema::user_version(&c).unwrap(), 8);
+    assert_eq!(schema::user_version(&c).unwrap(), 9);
     assert_eq!(
         tables.iter().map(|t| rows(&c, t)).collect::<Vec<_>>(),
         before
+    );
+    // The importer binds the managed router before v9 runs, so the backfill
+    // gives it exactly one membership and leaves history-only sources out.
+    assert_eq!(
+        c.query_row(
+            "SELECT COUNT(*) FROM workspace_devices wd
+             JOIN routers r ON r.id = wd.router_id
+             WHERE r.internal_uuid = 'opaque/router:legacy'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT COUNT(*) FROM workspace_devices wd
+             JOIN routers r ON r.id = wd.router_id
+             WHERE r.internal_uuid = 'other-history'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        0
     );
     assert_eq!(
         c.query_row("SELECT router_id FROM managed_import_completion", [], |r| r
@@ -387,6 +411,68 @@ fn deletion_and_replay_never_restore_credentials_from_environment() {
     );
 }
 
+/// A valid v8 database that already completed the one-time import: managed
+/// registry, migrated MAC ownership, completion row, preserved history, and a
+/// scoped credential encrypted with `cipher`.
+fn v8_imported_fixture(path: &Path, cipher: &SecretCipher) -> Connection {
+    let mut conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    schema::create_v8_fixture(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO database_migrations(version,name,source_version,applied_at,
+             legacy_points_count,legacy_rollups_count)
+         VALUES (1,'core_schema',0,1,0,0),
+                (2,'legacy_traffic_composite_keys',0,2,0,0),
+                (3,'security_and_configuration',0,3,0,0),
+                (4,'router_scoped_exact_traffic',0,4,0,0),
+                (5,'traffic_rollup_cutoff_index',0,5,0,0),
+                (6,'traffic_retention_cutoff_indexes',0,6,0,0),
+                (7,'oidc_session_identity',0,7,0,0),
+                (8,'managed_router_registry',0,8,0,0);
+         INSERT INTO config(key,value) VALUES('instance_id','fixture-instance');
+         INSERT INTO routers(id,internal_uuid,hardware_identity,fallback_target,
+             identity_source,first_seen_at_ms,last_seen_at_ms,management_state,
+             deleted_at_ms,runtime_generation,display_name)
+         VALUES(42,'device/managed',NULL,'router.local','fallback',1,2,'managed',
+             NULL,4,'Edge');
+         INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,
+             username,accept_invalid_certs,poll_interval_secs,onboarding_state,revision)
+         VALUES(42,'routeros','router.local',443,'https','admin',0,5,'complete',9);
+         INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms)
+         VALUES(1,42,0,10);
+         INSERT INTO router_interfaces(id,router_id,interface_key,name,kind,
+             first_seen_at_ms,last_seen_at_ms)
+         VALUES(77,42,'wan:ether1','ether1','wan',1,2);
+         INSERT INTO traffic_samples(id,router_id,interface_id,started_at_ms,ended_at_ms,
+             duration_ms,download_bytes,upload_bytes,download_bps,upload_bps,quality,
+             source,created_at_ms)
+         VALUES(101,42,77,1,2,1,100,50,800,400,'exact','fixture',2);",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    legacy_import::migrate_overrides(&tx, Some(42)).unwrap();
+    tx.commit().unwrap();
+    let slot = device_password_slot("device/managed");
+    let secret = cipher
+        .encrypt("fixture-instance", &slot, b"stored-password")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id) VALUES(?1,?2,?3,?4)",
+        params![slot, secret.ciphertext, secret.nonce, secret.key_id],
+    )
+    .unwrap();
+    conn
+}
+
+fn stored_secret(conn: &Connection, name: &str) -> (Vec<u8>, Vec<u8>, String) {
+    conn.query_row(
+        "SELECT ciphertext,nonce,key_id FROM encrypted_secrets WHERE name=?1",
+        [name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
 /// RV-013: rehearse the documented upgrade, backup, restore, and rollback path
 /// against real files, including a WAL source snapshot and a failed upgrade
 /// under the wrong master key.
@@ -465,7 +551,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
         &cipher,
     )
     .unwrap();
-    assert_eq!((report.from_version, report.to_version), (7, 8));
+    assert_eq!((report.from_version, report.to_version), (7, 9));
     assert!(
         report
             .backup
@@ -476,7 +562,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
     assert_eq!(preserved(&upgrade), before_migration);
 
     let conn = Connection::open(&upgrade).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 8);
+    assert_eq!(schema::user_version(&conn).unwrap(), 9);
     assert_eq!(
         conn.query_row("SELECT router_id FROM managed_import_completion", [], |r| r
             .get::<_, i64>(0))
@@ -557,7 +643,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
         &cipher,
     )
     .unwrap();
-    assert_eq!(rerun.from_version, 8);
+    assert_eq!(rerun.from_version, 9);
     assert!(rerun.backup.is_none());
     assert_eq!(check_database(&upgrade).unwrap().table_counts, counts);
 
@@ -658,8 +744,8 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
         &cipher,
     )
     .unwrap();
-    assert_eq!(retried.to_version, 8);
-    assert_eq!(check_database(&failed).unwrap().user_version, 8);
+    assert_eq!(retried.to_version, 9);
+    assert_eq!(check_database(&failed).unwrap().user_version, 9);
 
     // 10. No artifact on disk carries the plaintext credential.
     for path in [&pre_upgrade, &upgrade, &failed] {
@@ -672,4 +758,233 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
             path.display()
         );
     }
+}
+
+#[test]
+fn v8_to_v9_with_wrong_master_key_fails_before_any_schema_change() {
+    let directory = TestDirectory::new("v8-wrong-master-key");
+    let database = directory.join("routerview.db");
+    let key_a = SecretCipher::from_bytes([7; 32]);
+    let key_b = SecretCipher::from_bytes([8; 32]);
+    let slot = device_password_slot("device/managed");
+    let conn = v8_imported_fixture(&database, &key_a);
+    let before = snapshot(&conn);
+    let secret_before = stored_secret(&conn, &slot);
+    drop(conn);
+
+    let error = migrate_database(
+        &database,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &key_b,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, DatabaseError::Verification(_)),
+        "unexpected error: {error}"
+    );
+    assert!(error
+        .to_string()
+        .contains("encrypted secret verification failed"));
+    assert_no_plaintext_credential(&error.to_string());
+
+    let report = check_database(&database).unwrap();
+    assert_eq!(report.user_version, 8);
+    assert_eq!(report.foreign_key_violations, 0);
+    let conn = Connection::open(&database).unwrap();
+    assert!(snapshot(&conn) == before);
+    assert_eq!(stored_secret(&conn, &slot), secret_before);
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema
+             WHERE name IN ('workspaces','workspace_defaults','workspace_devices')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM database_migrations", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        8
+    );
+}
+
+#[test]
+fn v8_to_v9_with_matching_key_backfills_workspace_and_preserves_credentials() {
+    let directory = TestDirectory::new("v8-matching-master-key");
+    let database = directory.join("routerview.db");
+    let key_a = SecretCipher::from_bytes([7; 32]);
+    let slot = device_password_slot("device/managed");
+    let conn = v8_imported_fixture(&database, &key_a);
+    let secret_before = stored_secret(&conn, &slot);
+    drop(conn);
+
+    let report = migrate_database(
+        &database,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &key_a,
+    )
+    .unwrap();
+    assert_eq!((report.from_version, report.to_version), (8, 9));
+    let backup = report.backup.as_ref().expect("pre-migration backup");
+    assert!(backup.path.exists());
+    assert_eq!(backup.user_version, 8);
+
+    let conn = Connection::open(&database).unwrap();
+    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(stored_secret(&conn, &slot), secret_before);
+    let encrypted = EncryptedSecret {
+        ciphertext: secret_before.0.clone(),
+        nonce: secret_before.1.clone(),
+        key_id: secret_before.2.clone(),
+    };
+    assert!(
+        key_a
+            .decrypt("fixture-instance", &slot, &encrypted)
+            .unwrap()
+            .as_slice()
+            == b"stored-password"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT w.name FROM workspace_devices wd
+             JOIN workspaces w ON w.id = wd.workspace_id
+             WHERE wd.router_id = 42",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "Default"
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM workspace_devices", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT source_version FROM database_migrations WHERE version = 9",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        8
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM database_migrations", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        9
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM traffic_samples WHERE router_id = 42",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn current_v9_requires_matching_key_and_is_a_noop() {
+    let directory = TestDirectory::new("v9-key-verification");
+    let database = directory.join("routerview.db");
+    let key_a = SecretCipher::from_bytes([7; 32]);
+    let key_b = SecretCipher::from_bytes([8; 32]);
+    let conn = v8_imported_fixture(&database, &key_a);
+    drop(conn);
+    migrate_database(
+        &database,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &key_a,
+    )
+    .unwrap();
+    let before = snapshot(&Connection::open(&database).unwrap());
+
+    let error = migrate_database(
+        &database,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &key_b,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, DatabaseError::Verification(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(check_database(&database).unwrap().user_version, 9);
+    assert!(snapshot(&Connection::open(&database).unwrap()) == before);
+
+    let report = migrate_database(
+        &database,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &key_a,
+    )
+    .unwrap();
+    assert_eq!((report.from_version, report.to_version), (9, 9));
+    assert!(report.backup.is_none());
+    assert!(snapshot(&Connection::open(&database).unwrap()) == before);
+}
+
+#[test]
+fn already_imported_database_without_credentials_upgrades_under_any_key() {
+    let directory = TestDirectory::new("v8-no-credentials");
+    let database = directory.join("routerview.db");
+    let mut conn = Connection::open(&database).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    schema::create_v8_fixture(&conn).unwrap();
+    let tx = conn.transaction().unwrap();
+    legacy_import::migrate_overrides(&tx, None).unwrap();
+    tx.commit().unwrap();
+    conn.execute_batch(
+        "INSERT INTO config(key,value) VALUES('instance_id','fixture-instance');
+         INSERT INTO managed_import_completion(id,router_id,no_device,completed_at_ms)
+         VALUES(1,NULL,1,10);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = migrate_database(
+        &database,
+        Some(directory.0.as_path()),
+        &Config::test_defaults(),
+        &SecretCipher::from_bytes([8; 32]),
+    )
+    .unwrap();
+    assert_eq!((report.from_version, report.to_version), (8, 9));
+    let conn = Connection::open(&database).unwrap();
+    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM workspace_devices", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
 }

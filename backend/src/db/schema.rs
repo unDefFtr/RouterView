@@ -170,6 +170,17 @@ pub(crate) fn apply_migrations_with_import(
                 before,
             )?;
         }
+        if original_version < 9 {
+            migrate_v9_workspaces(&tx)?;
+            record_migration(
+                &tx,
+                9,
+                "workspaces_and_membership",
+                original_version,
+                backup,
+                before,
+            )?;
+        }
 
         let after = legacy_counts(&tx)?;
         if before != after {
@@ -221,6 +232,14 @@ pub(super) fn create_pre_registry_fixture(conn: &Connection, version: i64) -> Da
         migrate_v7_oidc_sessions(conn)?;
     }
     conn.pragma_update(None, "user_version", version)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn create_v8_fixture(conn: &Connection) -> DatabaseResult<()> {
+    create_pre_registry_fixture(conn, 7)?;
+    migrate_v8_managed_registry(conn)?;
+    conn.pragma_update(None, "user_version", 8)?;
     Ok(())
 }
 
@@ -459,6 +478,136 @@ fn migrate_v8_managed_registry(conn: &Connection) -> DatabaseResult<()> {
          );",
     )?;
     Ok(())
+}
+
+fn migrate_v9_workspaces(conn: &Connection) -> DatabaseResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE workspaces (
+             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+             workspace_id  TEXT NOT NULL UNIQUE,
+             name          TEXT NOT NULL
+                 CHECK (length(trim(name)) BETWEEN 1 AND 64 AND name = trim(name)),
+             description   TEXT CHECK (description IS NULL OR length(description) <= 500),
+             revision      INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+             created_at_ms INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         );
+         CREATE UNIQUE INDEX idx_workspaces_name_nocase ON workspaces(name COLLATE NOCASE);
+
+         CREATE TABLE workspace_defaults (
+             id                INTEGER PRIMARY KEY CHECK (id = 1),
+             workspace_id      INTEGER NOT NULL UNIQUE,
+             designated_at_ms  INTEGER NOT NULL,
+             FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+         );
+
+         CREATE TABLE workspace_devices (
+             router_id    INTEGER PRIMARY KEY,
+             workspace_id INTEGER NOT NULL,
+             added_at_ms  INTEGER NOT NULL,
+             FOREIGN KEY(router_id) REFERENCES routers(id) ON DELETE RESTRICT,
+             FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE RESTRICT
+         );
+         CREATE INDEX idx_workspace_devices_workspace
+             ON workspace_devices(workspace_id, router_id);
+
+         CREATE TRIGGER workspace_devices_managed_only_insert
+         BEFORE INSERT ON workspace_devices
+         WHEN NOT EXISTS (SELECT 1 FROM routers
+                          WHERE id = NEW.router_id AND management_state = 'managed')
+         BEGIN SELECT RAISE(ABORT, 'workspace membership requires a managed router'); END;
+
+         CREATE TRIGGER workspace_devices_managed_only_update
+         BEFORE UPDATE OF router_id, workspace_id ON workspace_devices
+         WHEN NOT EXISTS (SELECT 1 FROM routers
+                          WHERE id = NEW.router_id AND management_state = 'managed')
+         BEGIN SELECT RAISE(ABORT, 'workspace membership requires a managed router'); END;
+
+         CREATE TRIGGER workspace_devices_router_immutable_update
+         BEFORE UPDATE OF router_id ON workspace_devices
+         WHEN NEW.router_id <> OLD.router_id
+         BEGIN SELECT RAISE(ABORT, 'workspace membership router is immutable'); END;
+
+         CREATE TRIGGER workspace_devices_managed_delete
+         BEFORE DELETE ON workspace_devices
+         WHEN EXISTS (SELECT 1 FROM routers
+                      WHERE id = OLD.router_id AND management_state = 'managed')
+         BEGIN SELECT RAISE(ABORT, 'delete the managed device before its workspace membership'); END;",
+    )?;
+
+    let now_ms = migration_now_ms();
+    let workspace_id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO workspaces(workspace_id, name, description, revision, created_at_ms,
+                                updated_at_ms)
+         VALUES(?1, 'Default', NULL, 0, ?2, ?2)",
+        params![workspace_id, now_ms],
+    )?;
+    let internal_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO workspace_defaults(id, workspace_id, designated_at_ms)
+         VALUES(1, ?1, ?2)",
+        params![internal_id, now_ms],
+    )?;
+    conn.execute(
+        "INSERT INTO workspace_devices(router_id, workspace_id, added_at_ms)
+         SELECT id, ?1, ?2 FROM routers
+         WHERE management_state = 'managed' AND deleted_at_ms IS NULL",
+        params![internal_id, now_ms],
+    )?;
+
+    verify_v9_workspaces(conn)
+}
+
+fn verify_v9_workspaces(conn: &Connection) -> DatabaseResult<()> {
+    let workspaces: i64 =
+        conn.query_row("SELECT COUNT(*) FROM workspaces", [], |row| row.get(0))?;
+    let defaults: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM workspace_defaults d
+         JOIN workspaces w ON w.id = d.workspace_id
+         WHERE d.id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let managed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routers
+         WHERE management_state = 'managed' AND deleted_at_ms IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let memberships: i64 = conn.query_row("SELECT COUNT(*) FROM workspace_devices", [], |row| {
+        row.get(0)
+    })?;
+    let missing: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routers r
+         LEFT JOIN workspace_devices wd ON wd.router_id = r.id
+         WHERE r.management_state = 'managed' AND r.deleted_at_ms IS NULL
+           AND wd.router_id IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let invalid: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM workspace_devices wd
+         JOIN routers r ON r.id = wd.router_id
+         WHERE r.management_state <> 'managed' OR r.deleted_at_ms IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    if workspaces != 1 || defaults != 1 || missing != 0 || invalid != 0 || memberships != managed {
+        return Err(DatabaseError::Verification(format!(
+            "workspace backfill invariant failed: workspaces={workspaces}, defaults={defaults}, \
+             managed={managed}, memberships={memberships}, missing={missing}, invalid={invalid}"
+        )));
+    }
+    Ok(())
+}
+
+fn migration_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn migrate_v4_exact_traffic(conn: &Connection, legacy: LegacyCounts) -> DatabaseResult<()> {
