@@ -22,6 +22,8 @@ function managedDevice(deviceId: string): ManagedDeviceSummary {
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
   };
 }

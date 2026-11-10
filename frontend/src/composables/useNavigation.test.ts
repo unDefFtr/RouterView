@@ -24,6 +24,8 @@ function managedDevice(deviceId: string): ManagedDeviceSummary {
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
   };
 }
@@ -53,6 +55,7 @@ describe('useNavigation', () => {
     const { items } = useNavigation();
 
     expect(items.value.map(item => item.route)).toEqual([
+      '/workspaces',
       '/managed-devices',
       '/managed-devices',
       '/managed-devices',
@@ -70,6 +73,7 @@ describe('useNavigation', () => {
     const { items } = useNavigation();
 
     expect(items.value.map(item => item.route)).toEqual([
+      '/workspaces',
       '/managed-devices/device-a/dashboard',
       '/managed-devices/device-a/terminals',
       '/managed-devices/device-a/traffic',

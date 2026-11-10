@@ -152,6 +152,8 @@ describe('SettingsView', () => {
       config_revision: 2,
       poll_interval_secs: 5,
       deleted_at_ms: null,
+      workspace_id: 'workspace-a',
+      asset_id: null,
       readiness: null,
     }];
     registry.state = 'ready';

@@ -24,6 +24,7 @@ import grid from 'feather-icons/dist/icons/grid.svg?raw';
 import hardDrive from 'feather-icons/dist/icons/hard-drive.svg?raw';
 import helpCircle from 'feather-icons/dist/icons/help-circle.svg?raw';
 import info from 'feather-icons/dist/icons/info.svg?raw';
+import layers from 'feather-icons/dist/icons/layers.svg?raw';
 import link from 'feather-icons/dist/icons/link.svg?raw';
 import list from 'feather-icons/dist/icons/list.svg?raw';
 import lock from 'feather-icons/dist/icons/lock.svg?raw';
@@ -73,6 +74,7 @@ export const featherIcons: Readonly<Record<string, string>> = {
   'hard-drive': hardDrive,
   'help-circle': helpCircle,
   info,
+  layers,
   link,
   list,
   lock,

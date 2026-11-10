@@ -10,7 +10,11 @@ const api = vi.hoisted(() => ({
   login: vi.fn(), logout: vi.fn(), pair: vi.fn(), setupAdmin: vi.fn(),
 }));
 
-vi.mock('@/api', () => ({ API_UNAUTHORIZED_EVENT: 'routerview:unauthorized', ...api }));
+vi.mock('@/api', async (importOriginal) => ({
+  ...await importOriginal<Record<string, unknown>>(),
+  API_UNAUTHORIZED_EVENT: 'routerview:unauthorized',
+  ...api,
+}));
 
 function route(
   name: string,
@@ -31,6 +35,8 @@ function deviceSummary(deviceId: string, complete: boolean) {
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
   };
 }

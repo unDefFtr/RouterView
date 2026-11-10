@@ -26,7 +26,8 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ replace: mocks.replace }),
 }));
 
-vi.mock('@/api', () => ({
+vi.mock('@/api', async (importOriginal) => ({
+  ...await importOriginal<Record<string, unknown>>(),
   API_UNAUTHORIZED_EVENT: 'routerview:unauthorized',
   ...mocks,
 }));

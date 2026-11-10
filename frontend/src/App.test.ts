@@ -50,7 +50,8 @@ vi.mock('@/stores/websocket', () => ({
   useWebSocketStore: () => appMocks.websocketStore,
 }));
 
-vi.mock('@/api', () => ({
+vi.mock('@/api', async (importOriginal) => ({
+  ...await importOriginal<Record<string, unknown>>(),
   API_UNAUTHORIZED_EVENT: 'routerview:unauthorized',
   fetchAuthStatus: appMocks.fetchAuthStatus,
   fetchMe: appMocks.fetchMe,
@@ -75,6 +76,8 @@ function managedDevice(deviceId: string): ManagedDeviceSummary {
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
   };
 }

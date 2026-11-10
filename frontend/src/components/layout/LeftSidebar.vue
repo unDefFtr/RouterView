@@ -8,6 +8,7 @@ const iconNameMap: Record<string, string> = {
   grid: 'grid',
   monitor: 'monitor',
   chart: 'bar-chart-2',
+  layers: 'layers',
   settings: 'settings',
 };
 

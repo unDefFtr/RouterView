@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { useWorkspaceRegistryStore } from '@/stores/workspaceRegistry';
 import {
   ApiError,
   fetchServiceConfig,
@@ -13,7 +14,9 @@ import {
 import { isAbortError } from '@/utils/trafficHistory';
 
 const router = useRouter();
+const route = useRoute();
 const registry = useDeviceRegistryStore();
+const workspaceRegistry = useWorkspaceRegistryStore();
 
 const form = reactive({
   display_name: '',
@@ -29,6 +32,16 @@ const form = reactive({
 const allowInsecureRouterHttp = ref(false);
 const loadingPolicy = ref(true);
 const policyNotice = ref<string | null>(null);
+// Only an absent query or a deliberate automatic selection enables implicit
+// resolution. Null/repeated query values are invalid explicit destinations.
+function workspaceDestination(value: unknown): string | null {
+  if (value === undefined) return null;
+  return typeof value === 'string' ? value : '';
+}
+
+const workspaceId = ref<string | null>(workspaceDestination(route.query.workspace));
+const workspaceNotice = ref<string | null>(null);
+const workspaceListLoading = ref(false);
 const testing = ref(false);
 const submitting = ref(false);
 const testResult = ref<ConnectionTestResult | null>(null);
@@ -74,6 +87,7 @@ let testGeneration = 0;
 let testController: AbortController | null = null;
 let policyGeneration = 0;
 let submitGeneration = 0;
+let workspaceGeneration = 0;
 
 function connectionDraft() {
   return {
@@ -118,8 +132,24 @@ const canSubmit = computed(() =>
   connectionValid.value
   && pollIntervalValid.value
   && connectionVerified.value
+  && !workspaceListLoading.value
+  && (workspaceId.value === null || workspaceRegistry.knownIds.has(workspaceId.value))
   && !submitting.value,
 );
+
+// The route query is authoritative for an explicit destination. A reused
+// component must follow browser back/forward even when no mount occurs. The
+// watcher does not fire for a manual <select> change because the query is
+// unchanged. No directory callback writes workspaceId, so a late read cannot
+// restore a superseded destination.
+watch(() => route.query.workspace, (value) => {
+  const next = workspaceDestination(value);
+  workspaceId.value = next;
+  workspaceNotice.value = null;
+  workspaceGeneration++;
+  workspaceListLoading.value = false;
+  if (next !== null) void loadWorkspaces();
+}, { flush: 'sync' });
 
 // Any change to the draft invalidates the tested connection.
 watch(connectionFingerprint, () => {
@@ -148,6 +178,27 @@ async function loadPolicy(): Promise<void> {
     policyNotice.value = '无法读取部署策略，仅允许 HTTPS';
   } finally {
     if (generation === policyGeneration) loadingPolicy.value = false;
+  }
+}
+
+const workspaceOptions = computed(() => workspaceRegistry.workspaces);
+
+async function loadWorkspaces(): Promise<void> {
+  const generation = ++workspaceGeneration;
+  workspaceListLoading.value = true;
+  workspaceNotice.value = null;
+  try {
+    const loaded = await workspaceRegistry.load();
+    if (generation !== workspaceGeneration) return;
+    if (!loaded) {
+      workspaceNotice.value = '无法读取工作区目录。显式目标不会回退，请重试或手动选择自动解析。';
+      return;
+    }
+    if (workspaceId.value !== null && !workspaceRegistry.knownIds.has(workspaceId.value)) {
+      workspaceNotice.value = '指定的工作区不存在。请选择其他工作区，或手动选择自动解析。';
+    }
+  } finally {
+    if (generation === workspaceGeneration) workspaceListLoading.value = false;
   }
 }
 
@@ -188,6 +239,9 @@ async function runConnectionTest(): Promise<void> {
 async function submit(): Promise<void> {
   if (submitting.value || !canSubmit.value) return;
   const generation = ++submitGeneration;
+  // Route changes and manual selection are both possible while this request is
+  // pending; the submitted destination belongs to the click that started it.
+  const selectedWorkspaceId = workspaceId.value;
   submitting.value = true;
   formError.value = null;
   const draft = connectionDraft();
@@ -197,9 +251,13 @@ async function submit(): Promise<void> {
       ...draft,
       poll_interval_secs: form.poll_interval_secs,
       display_name: displayName.length > 0 ? displayName : null,
+      // Omitted, not null, keeps the backend's implicit resolution. The
+      // selected id is sent unchanged.
+      ...(selectedWorkspaceId === null ? {} : { workspace_id: selectedWorkspaceId }),
     });
     if (generation !== submitGeneration) return;
     form.router_password = '';
+    if (selectedWorkspaceId !== null) void workspaceRegistry.load();
     // A refresh failure still navigates: the route guard retries and
     // classifies the device from the backend.
     await registry.load();
@@ -227,12 +285,14 @@ async function submit(): Promise<void> {
 
 onMounted(() => {
   void loadPolicy();
+  void loadWorkspaces();
 });
 
 onUnmounted(() => {
   policyGeneration++;
   testGeneration++;
   submitGeneration++;
+  workspaceGeneration++;
   testController?.abort();
   testController = null;
   form.router_password = '';
@@ -269,6 +329,41 @@ onUnmounted(() => {
             :placeholder="field.placeholder"
             :disabled="submitting"
           />
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="add-device-workspace">所属工作区</label>
+          <select
+            id="add-device-workspace"
+            v-model="workspaceId"
+            class="field-input"
+            :disabled="submitting || workspaceListLoading"
+          >
+            <option :value="null">自动解析（后端按默认或唯一工作区）</option>
+            <option
+              v-if="workspaceId !== null && !workspaceRegistry.knownIds.has(workspaceId)"
+              :value="workspaceId"
+              disabled
+            >指定的工作区不可用</option>
+            <option
+              v-for="workspace in workspaceOptions"
+              :key="workspace.workspace_id"
+              :value="workspace.workspace_id"
+            >{{ workspace.name }}</option>
+          </select>
+          <span class="field-hint">
+            只有在此显式选择时才会发送工作区 ID；自动解析失败时后端会拒绝注册。
+          </span>
+          <span v-if="workspaceNotice" class="field-error" role="status">
+            {{ workspaceNotice }}
+          </span>
+          <button
+            v-if="workspaceNotice"
+            type="button"
+            class="btn-secondary"
+            :disabled="workspaceListLoading || submitting"
+            @click="loadWorkspaces"
+          >重新加载工作区</button>
         </div>
 
         <div class="field-row">
@@ -427,6 +522,13 @@ onUnmounted(() => {
   background: var(--color-danger-subtle);
   color: var(--color-danger);
   font-size: 0.76rem;
+}
+
+.field-error {
+  color: var(--color-danger);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .field-group {

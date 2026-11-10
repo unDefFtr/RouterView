@@ -9,6 +9,7 @@ declare module 'vue-router' {
     fullScreen?: boolean;
     requiresAuth?: boolean;
     requiresWizard?: boolean;
+    workspaceScoped?: boolean;
     guestOnly?: boolean;
     oidcCompletion?: boolean;
     capability?: Capability;

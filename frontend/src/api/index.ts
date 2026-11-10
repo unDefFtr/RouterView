@@ -1,3 +1,63 @@
+// Auth owns advancement; transport captures this opaque lifetime before awaiting.
+// This is not a credential or a second copy of authenticated user state.
+let authenticationGeneration = 0;
+
+export function getAuthenticationGeneration(): number {
+  return authenticationGeneration;
+}
+
+export function advanceAuthenticationGeneration(): number {
+  authenticationGeneration += 1;
+  return authenticationGeneration;
+}
+
+interface AuthCookieOperationOptions {
+  /** False only for logout, whose server-side revocation must never be skipped. */
+  skipWhenSuperseded?: boolean;
+}
+
+let authCookieQueue: Promise<void> = Promise.resolve();
+let authCookieIntent = 0;
+
+function supersededAuthOperation(): DOMException {
+  return new DOMException('Authentication operation superseded', 'AbortError');
+}
+
+/**
+ * Serializes every authentication request that can write the session or CSRF
+ * cookie. The browser applies Set-Cookie while response headers settle, which
+ * precedes the JavaScript continuation, so request settlement is the only
+ * ordering boundary that can protect a newer session from an older response.
+ *
+ * A queued operation is skipped before dispatch when a later authentication
+ * lifecycle or cookie-writing intent superseded it. A dispatched request is
+ * never released by a local timer: the barrier advances when fetch settles,
+ * and an aborted fetch can no longer apply Set-Cookie. Logout always runs so
+ * its server-side revocation is not lost. OIDC completion is a full-document
+ * navigation whose cookie is written before this document's queue exists.
+ */
+function runAuthCookieOperation<T>(
+  operation: () => Promise<T>,
+  options: AuthCookieOperationOptions = {},
+): Promise<T> {
+  const generation = getAuthenticationGeneration();
+  const intent = ++authCookieIntent;
+  const settled = authCookieQueue.then(() => {
+    if (
+      options.skipWhenSuperseded !== false
+      && (
+        generation !== getAuthenticationGeneration()
+        || intent !== authCookieIntent
+      )
+    ) {
+      throw supersededAuthOperation();
+    }
+    return operation();
+  });
+  authCookieQueue = settled.then(() => undefined, () => undefined);
+  return settled;
+}
+
 const API_BASE = '/api';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const CSRF_COOKIE = '__Host-routerview_csrf';
@@ -119,9 +179,9 @@ function isMutation(method: string): boolean {
   return !['GET', 'HEAD', 'OPTIONS'].includes(method);
 }
 
-function emitUnauthorized(detail: ApiErrorDetail): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent(API_UNAUTHORIZED_EVENT, { detail }));
+function emitUnauthorized(detail: ApiErrorDetail, generation: number): void {
+  if (generation !== authenticationGeneration || typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(API_UNAUTHORIZED_EVENT, { detail: { ...detail, generation } }));
 }
 
 async function apiRequest<T>(
@@ -129,6 +189,7 @@ async function apiRequest<T>(
   parser: Parser<T>,
   options: ApiRequestOptions = {},
 ): Promise<T> {
+  const authenticationGenerationAtStart = getAuthenticationGeneration();
   const {
     body,
     timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -184,7 +245,9 @@ async function apiRequest<T>(
         fields: {},
         request_id: '',
       };
-      if (response.status === 401 && invalidateSessionOnUnauthorized) emitUnauthorized(detail);
+      if (response.status === 401 && invalidateSessionOnUnauthorized) {
+        emitUnauthorized(detail, authenticationGenerationAtStart);
+      }
       throw new ApiError(response.status, detail);
     }
 
@@ -358,10 +421,11 @@ export async function fetchMe(): Promise<AuthUser> {
 }
 
 export async function login(username: string, password: string): Promise<AuthUser> {
-  return apiRequest('/auth/login', parseAuthUser, {
+  return runAuthCookieOperation(() => apiRequest('/auth/login', parseAuthUser, {
     method: 'POST',
     body: { username, password },
-  });
+    invalidateSessionOnUnauthorized: false,
+  }));
 }
 
 export async function setupAdmin(
@@ -369,32 +433,29 @@ export async function setupAdmin(
   username: string,
   password: string,
 ): Promise<AuthUser> {
-  return apiRequest('/auth/setup', parseAuthUser, {
+  return runAuthCookieOperation(() => apiRequest('/auth/setup', parseAuthUser, {
     method: 'POST',
     body: { token, username, password },
     invalidateSessionOnUnauthorized: false,
-  });
+  }));
 }
 
 export async function logout(): Promise<void> {
-  return apiRequest('/auth/logout', parseVoid, { method: 'POST' });
+  return runAuthCookieOperation(
+    () => apiRequest('/auth/logout', parseVoid, {
+      method: 'POST',
+      invalidateSessionOnUnauthorized: false,
+    }),
+    { skipWhenSuperseded: false },
+  );
 }
 
 export async function pair(code: string): Promise<AuthUser> {
-  return apiRequest('/auth/pair', parseAuthUser, {
+  return runAuthCookieOperation(() => apiRequest('/auth/pair', parseAuthUser, {
     method: 'POST',
     body: { code },
-  });
-}
-
-export async function fetchSessions(): Promise<AuthSession[]> {
-  return apiRequest('/auth/sessions', parseSessions);
-}
-
-export async function revokeSession(id: string): Promise<void> {
-  return apiRequest(`/auth/sessions/${encodeURIComponent(id)}`, parseVoid, {
-    method: 'DELETE',
-  });
+    invalidateSessionOnUnauthorized: false,
+  }));
 }
 
 export async function createPairing(
@@ -402,6 +463,7 @@ export async function createPairing(
   role: UserRole,
   password?: string,
 ): Promise<PairingResult> {
+  const requestGeneration = getAuthenticationGeneration();
   try {
     return await apiRequest('/auth/pairings', parsePairing, {
       method: 'POST',
@@ -410,7 +472,7 @@ export async function createPairing(
     });
   } catch (error) {
     if (!(error instanceof ApiError) || error.status !== 401) throw error;
-
+    if (requestGeneration !== getAuthenticationGeneration()) throw error;
     let sessionStillValid = false;
     try {
       const status = await apiRequest('/auth/status', parseAuthStatus, {
@@ -420,9 +482,20 @@ export async function createPairing(
     } catch {
       // A session that cannot be verified must not remain trusted locally.
     }
-    if (!sessionStillValid) emitUnauthorized(error.detail);
+    if (!sessionStillValid && requestGeneration === getAuthenticationGeneration()) {
+      emitUnauthorized(error.detail, requestGeneration);
+    }
     throw error;
   }
+}
+export async function fetchSessions(): Promise<AuthSession[]> {
+  return apiRequest('/auth/sessions', parseSessions);
+}
+
+export async function revokeSession(id: string): Promise<void> {
+  return apiRequest(`/auth/sessions/${encodeURIComponent(id)}`, parseVoid, {
+    method: 'DELETE',
+  });
 }
 
 // Traffic history
@@ -863,6 +936,11 @@ export interface DeviceConnectionDraft {
 export interface RegisterManagedDeviceRequest extends DeviceConnectionDraft {
   poll_interval_secs: number;
   display_name?: string | null;
+  /**
+   * Explicit owning workspace. Omitted (or null) keeps the backend's implicit
+   * resolution; an explicit id is sent unchanged and never falls back.
+   */
+  workspace_id?: string | null;
 }
 
 export interface ManagedDeviceConfigPatch {
@@ -911,6 +989,10 @@ export interface ManagedDeviceSummary {
   config_revision: number | null;
   poll_interval_secs: number | null;
   deleted_at_ms: number | null;
+  /** Owning workspace membership. A tombstoned device has none. */
+  workspace_id: string | null;
+  /** Managed asset id; null until the v10 asset schema exists. */
+  asset_id: string | null;
   readiness: ManagedDeviceReadiness | null;
 }
 
@@ -1023,6 +1105,8 @@ function parseManagedDeviceSummary(value: unknown, path = 'response'): ManagedDe
     deleted_at_ms: record.deleted_at_ms === null
       ? null
       : asInteger(record.deleted_at_ms, `${path}.deleted_at_ms`),
+    workspace_id: asNullableString(record.workspace_id, `${path}.workspace_id`),
+    asset_id: asNullableString(record.asset_id, `${path}.asset_id`),
     readiness: record.readiness === undefined
       ? null
       : parseManagedReadiness(record.readiness, `${path}.readiness`),
@@ -1230,6 +1314,12 @@ export async function registerManagedDevice(
     return parseManagedDeviceSummary(value);
   }, { method: 'POST', body: payload });
   if (
+    typeof payload.workspace_id === 'string'
+    && summary.workspace_id !== payload.workspace_id
+  ) {
+    throw new ApiSchemaError('Registration response does not match the requested workspace');
+  }
+  if (
     sessionEpoch === configSessionEpoch
     && !invalidatedManagedDeviceConfigIds.has(summary.device_id)
   ) {
@@ -1365,6 +1455,237 @@ export async function testManagedDeviceSaved(
   );
 }
 
+// Workspaces
+
+export interface WorkspaceSummary {
+  workspace_id: string;
+  name: string;
+  description: string | null;
+  revision: number;
+  device_count: number;
+  /** Zero until the v10 asset schema exists. */
+  asset_count: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export type WorkspaceDetail = WorkspaceSummary;
+
+export interface WorkspaceCreateRequest {
+  name: string;
+  description?: string | null;
+}
+
+export interface WorkspaceMetadataPatch {
+  name?: string;
+  /** Omitted keeps the stored value; explicit null clears it. */
+  description?: string | null;
+}
+
+export interface WorkspaceUpdateRequest extends WorkspaceMetadataPatch {
+  expected_revision: number;
+}
+
+export interface PageInfo {
+  limit: number;
+  cursor: string | null;
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+/** A managed device as returned by a workspace membership page. */
+export interface WorkspaceMember extends ManagedDeviceSummary {
+  workspace_id: string;
+  added_at_ms: number;
+}
+
+export interface WorkspaceMembershipPage {
+  devices: WorkspaceMember[];
+  total: number;
+  page: PageInfo;
+}
+
+export interface WorkspaceMemberPageOptions {
+  limit?: number;
+  /** Opaque `wm1:` cursor. It is forwarded unchanged and never constructed here. */
+  cursor?: string | null;
+}
+
+export interface WorkspaceDeviceMove {
+  workspace_id: string;
+  device_id: string;
+}
+
+function parseWorkspace(value: unknown, path = 'response', expectedId?: string): WorkspaceSummary {
+  const record = asRecord(value, path);
+  if (expectedId !== undefined && record.workspace_id !== expectedId) {
+    schemaError(`${path}.workspace_id`, `the workspace ${expectedId}`);
+  }
+  return {
+    workspace_id: asString(record.workspace_id, `${path}.workspace_id`),
+    name: asString(record.name, `${path}.name`),
+    description: asNullableString(record.description, `${path}.description`),
+    revision: asInteger(record.revision, `${path}.revision`),
+    device_count: asInteger(record.device_count, `${path}.device_count`),
+    asset_count: asInteger(record.asset_count, `${path}.asset_count`),
+    created_at_ms: asInteger(record.created_at_ms, `${path}.created_at_ms`),
+    updated_at_ms: asInteger(record.updated_at_ms, `${path}.updated_at_ms`),
+  };
+}
+
+function parsePageInfo(value: unknown, path: string): PageInfo {
+  const record = asRecord(value, path);
+  const cursor = asNullableString(record.cursor, `${path}.cursor`);
+  const nextCursor = asNullableString(record.next_cursor, `${path}.next_cursor`);
+  const hasMore = asBoolean(record.has_more, `${path}.has_more`);
+  // The server's completeness flag and cursor must agree; otherwise a caller
+  // could either stop early or follow a nonexistent cursor.
+  if (hasMore !== (nextCursor !== null)) {
+    schemaError(`${path}.has_more`, 'to agree with next_cursor');
+  }
+  return {
+    limit: asInteger(record.limit, `${path}.limit`),
+    cursor,
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
+}
+
+function parseWorkspaceMember(
+  value: unknown,
+  path: string,
+  workspaceId: string,
+): WorkspaceMember {
+  const summary = parseManagedDeviceSummary(value, path);
+  // The page's scope is authoritative; a member from another workspace would
+  // be a backend contract violation, not data this client may display.
+  if (summary.workspace_id !== workspaceId) {
+    schemaError(`${path}.workspace_id`, `the workspace ${workspaceId}`);
+  }
+  return {
+    ...summary,
+    workspace_id: workspaceId,
+    added_at_ms: asInteger(asRecord(value, path).added_at_ms, `${path}.added_at_ms`),
+  };
+}
+
+function parseWorkspaceMembershipPage(
+  value: unknown,
+  workspaceId: string,
+): WorkspaceMembershipPage {
+  const record = asRecord(value);
+  return {
+    devices: arrayOf(
+      record.devices,
+      'response.devices',
+      (device, path) => parseWorkspaceMember(device, path, workspaceId),
+    ),
+    total: asInteger(record.total, 'response.total'),
+    page: parsePageInfo(record.page, 'response.page'),
+  };
+}
+
+function parseWorkspaceDeviceMove(value: unknown, path = 'response'): WorkspaceDeviceMove {
+  const record = asRecord(value, path);
+  return {
+    workspace_id: asString(record.workspace_id, `${path}.workspace_id`),
+    device_id: asString(record.device_id, `${path}.device_id`),
+  };
+}
+
+export async function listWorkspaces(signal?: AbortSignal): Promise<WorkspaceSummary[]> {
+  return apiRequest(
+    '/workspaces',
+    value => arrayOf(value, 'response', parseWorkspace),
+    { signal },
+  );
+}
+
+export async function createWorkspace(
+  payload: WorkspaceCreateRequest,
+  signal?: AbortSignal,
+): Promise<WorkspaceDetail> {
+  return apiRequest('/workspaces', parseWorkspace, {
+    method: 'POST',
+    body: payload,
+    signal,
+  });
+}
+
+export async function fetchWorkspace(
+  workspaceId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceDetail> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}`,
+    value => parseWorkspace(value, 'response', workspaceId),
+    { signal },
+  );
+}
+
+export async function updateWorkspace(
+  workspaceId: string,
+  request: WorkspaceUpdateRequest,
+): Promise<WorkspaceDetail> {
+  if (!Number.isSafeInteger(request.expected_revision) || request.expected_revision < 0) {
+    throw new RangeError('expected_revision must be a non-negative safe integer');
+  }
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}`,
+    value => parseWorkspace(value, 'response', workspaceId),
+    { method: 'PUT', body: request },
+  );
+}
+
+export async function deleteWorkspace(
+  workspaceId: string,
+  expectedRevision: number,
+): Promise<void> {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+    throw new RangeError('expected_revision must be a non-negative safe integer');
+  }
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}?${query.toString()}`,
+    parseVoid,
+    { method: 'DELETE' },
+  );
+}
+
+export async function listWorkspaceDevices(
+  workspaceId: string,
+  options: WorkspaceMemberPageOptions = {},
+  signal?: AbortSignal,
+): Promise<WorkspaceMembershipPage> {
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) query.set('limit', String(options.limit));
+  if (options.cursor !== undefined && options.cursor !== null) {
+    query.set('cursor', options.cursor);
+  }
+  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/devices${suffix}`,
+    value => parseWorkspaceMembershipPage(value, workspaceId),
+    { signal },
+  );
+}
+
+/** Moves one managed device into the workspace; the backend operation is idempotent. */
+export async function moveWorkspaceDevice(
+  workspaceId: string,
+  deviceId: string,
+): Promise<WorkspaceDeviceMove> {
+  const result = await apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/devices/${encodeURIComponent(deviceId)}`,
+    parseWorkspaceDeviceMove,
+    { method: 'PUT', body: {} },
+  );
+  if (result.workspace_id !== workspaceId || result.device_id !== deviceId) {
+    throw new ApiSchemaError('Workspace move response does not match the requested membership');
+  }
+  return result;
+}
+
 // Probe targets
 
 export interface ProbeTarget {
@@ -1411,4 +1732,6 @@ export async function resetProbeTargets(): Promise<ProbeTargetsResponse> {
 
 export function __resetApiStateForTests(): void {
   resetConfigState();
+  authCookieQueue = Promise.resolve();
+  authCookieIntent = 0;
 }

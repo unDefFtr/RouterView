@@ -6,6 +6,7 @@ import { useWebSocketStore } from '@/stores/websocket';
 import { useAuthStore } from '@/stores/auth';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { useWorkspaceRegistryStore } from '@/stores/workspaceRegistry';
 import { resetConfigState, retainManagedDeviceConfig } from '@/api';
 import {
   cancelOverrideLoads,
@@ -20,6 +21,7 @@ const auth = useAuthStore();
 const wsStore = useWebSocketStore();
 const dashboard = useDashboardStore();
 const registry = useDeviceRegistryStore();
+const workspaceRegistry = useWorkspaceRegistryStore();
 const overrides = useDeviceOverrides();
 
 const isFullScreen = computed(() => !!route.meta.fullScreen);
@@ -76,9 +78,10 @@ async function startApplication(): Promise<void> {
 function stopApplication(): void {
   applicationGeneration++;
   appliedSelection = undefined;
-  // Configuration revisions belong to the ended session even when startup
-  // never completed, so the reset precedes the started guard.
+  // Configuration revisions and workspace context belong to the ended session
+  // even when startup never completed, so both resets precede the guard.
   resetConfigState();
+  workspaceRegistry.clear();
   if (!applicationStarted) return;
   applicationStarted = false;
   wsStore.disconnect();

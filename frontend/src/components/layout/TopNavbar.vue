@@ -33,7 +33,7 @@ const liveTitle = computed(() => {
 
 async function logout(): Promise<void> {
   await auth.logout().catch(() => undefined);
-  await router.replace('/login');
+  if (!auth.authenticated) await router.replace('/login');
 }
 </script>
 

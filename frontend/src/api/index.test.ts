@@ -52,6 +52,8 @@ const deviceSummaryFixture = (deviceId: string, revision = 0, complete = false) 
   config_revision: revision,
   poll_interval_secs: 3,
   deleted_at_ms: null,
+  workspace_id: 'workspace-a',
+  asset_id: null,
   readiness: {
     state: 'degraded',
     reason: 'degraded',

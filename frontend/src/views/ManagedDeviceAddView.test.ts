@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
+import type { VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { ApiError } from '@/api';
 import ManagedDeviceAddView from './ManagedDeviceAddView.vue';
@@ -9,12 +10,14 @@ import { deferred } from '@/test/deferred';
 const apiMocks = vi.hoisted(() => ({
   fetchServiceConfig: vi.fn(),
   listManagedDevices: vi.fn(),
+  listWorkspaces: vi.fn(),
   fetchManagedDevice: vi.fn(),
   registerManagedDevice: vi.fn(),
   testManagedDeviceDraft: vi.fn(),
 }));
 
 const routerMocks = vi.hoisted(() => ({
+  query: {} as Record<string, string | null | string[]>,
   replace: vi.fn(),
 }));
 
@@ -24,6 +27,7 @@ vi.mock('@/api', async (importOriginal) => {
 });
 
 vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: routerMocks.query }),
   useRouter: () => ({ replace: routerMocks.replace }),
   RouterLink: {
     props: ['to'],
@@ -56,6 +60,8 @@ function createdDevice(deviceId = 'device-created') {
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
   };
 }
@@ -70,21 +76,24 @@ async function mountAdd() {
   return { wrapper, registry: useDeviceRegistryStore() };
 }
 
-async function fillValidDraft(wrapper: Awaited<ReturnType<typeof mountAdd>>['wrapper']) {
+async function fillValidDraft(wrapper: VueWrapper) {
   await wrapper.get('#add-device-host').setValue('192.168.88.1');
   await wrapper.get('#add-device-username').setValue('admin');
   await wrapper.get('#add-device-password').setValue('router-secret');
 }
 
-const testButton = (wrapper: Awaited<ReturnType<typeof mountAdd>>['wrapper']) =>
+const testButton = (wrapper: VueWrapper) =>
   wrapper.get('.add-actions button[type="button"]');
-const submitButton = (wrapper: Awaited<ReturnType<typeof mountAdd>>['wrapper']) =>
+const submitButton = (wrapper: VueWrapper) =>
   wrapper.get('button[type="submit"]');
 
 describe('ManagedDeviceAddView', () => {
   beforeEach(() => {
+    routerMocks.query = {};
     apiMocks.fetchServiceConfig.mockReset();
     apiMocks.listManagedDevices.mockReset();
+    apiMocks.listWorkspaces.mockReset();
+    apiMocks.listWorkspaces.mockResolvedValue([]);
     apiMocks.fetchManagedDevice.mockReset();
     apiMocks.registerManagedDevice.mockReset();
     apiMocks.testManagedDeviceDraft.mockReset();
@@ -172,6 +181,39 @@ describe('ManagedDeviceAddView', () => {
     });
     expect((wrapper.get('#add-device-password').element as HTMLInputElement).value).toBe('');
   });
+
+  it('preserves an explicit workspace selection during registration', async () => {
+    routerMocks.query = { workspace: 'workspace-a' };
+    apiMocks.listWorkspaces.mockResolvedValue([{ workspace_id: 'workspace-a', name: 'North',
+      description: null, revision: 1, device_count: 0, asset_count: 0, created_at_ms: 0, updated_at_ms: 0 }]);
+    apiMocks.registerManagedDevice.mockResolvedValue(createdDevice());
+    apiMocks.listManagedDevices.mockResolvedValue([createdDevice()]);
+    const { wrapper } = await mountAdd();
+    await fillValidDraft(wrapper);
+    await testButton(wrapper).trigger('click');
+    await flushPromises();
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(apiMocks.registerManagedDevice.mock.calls[0]?.[0].workspace_id).toBe('workspace-a');
+    expect(routerMocks.replace).toHaveBeenCalledWith({
+      name: 'device-dashboard', params: { deviceId: 'device-created' },
+    });
+  });
+
+  it.each([null, ['workspace-a', 'workspace-b'], 'missing-workspace', ''].map(workspace => ({ workspace })))(
+    'does not fall back to implicit registration for an invalid explicit query $workspace',
+    async ({ workspace }) => {
+      routerMocks.query = { workspace };
+      const { wrapper } = await mountAdd();
+      await fillValidDraft(wrapper);
+      await testButton(wrapper).trigger('click');
+      await flushPromises();
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(submitButton(wrapper).attributes('disabled')).toBeDefined();
+      expect(apiMocks.registerManagedDevice).not.toHaveBeenCalled();
+    },
+  );
 
   it('navigates even when the directory refresh fails', async () => {
     apiMocks.registerManagedDevice.mockResolvedValue(createdDevice());

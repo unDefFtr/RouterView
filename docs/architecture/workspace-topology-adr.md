@@ -291,8 +291,8 @@ Rules:
 The v9 migration creates exactly one workspace named `Default` and records it
 as the designated default in `workspace_defaults` (id 1). That marker exists
 for unscoped registration compatibility (D5), not for UI selection: the
-frontend still auto-selects only when the list has exactly one workspace, and
-multi-workspace installations require an explicit route or choice. It replaces
+frontend never selects or enters a Workspace by cardinality, and every
+Workspace route requires an explicit user action or URL identity. It replaces
 the earlier "no default marker" idea because unscoped registration needs a
 deterministic, durable default that is not derived from row order; the marker
 has no effect on routing or on authorization.
@@ -853,7 +853,9 @@ Resolution order, evaluated only when `workspace_id` is absent:
 
 With several workspaces and a valid designated default, unscoped registration
 binds to that default deterministically. The default is not a UI selection and
-the frontend still auto-selects only a sole workspace.
+unscoped registration resolution is a backend compatibility rule only. The
+frontend never auto-selects or auto-enters a Workspace, including when exactly
+one exists.
 
 An explicit `workspace_id` must name an existing workspace (422 `invalid_data`
 for an unknown id). No count-based or row-order selection exists, and no
@@ -1309,17 +1311,20 @@ pre-existing global `/api/managed-devices` list is unchanged by this contract.
 
 ## Frontend routing and state contracts
 
-Proposed (not implemented). RV-019 ships the minimum; RV-022, RV-024 and RV-027
-add the rest.
+RV-019's directory, route context, member directory, typed client, and minimal
+metadata controls are implemented in the current working tree; see
+[Workspace frontend](../workspace-frontend.md) for usage and compatibility.
+Topology, overview, inspectors, and consolidated navigation remain proposed for
+RV-022 through RV-027.
 
 | Path | Name | Purpose | Milestone |
 | --- | --- | --- | --- |
-| `/workspaces` | `workspaces` | workspace directory, create dialog, delete-empty | RV-019 |
+| `/workspaces` | `workspaces` | workspace directory, inline create form, delete-empty; always shows the directory and never redirects by cardinality, with `?directory=1` retained as a compatible alias | RV-019 |
 | `/workspaces/:workspaceId` | - | `WorkspaceRouteLayout` shell (auth, resolution states) | RV-019 |
 | `/workspaces/:workspaceId/devices` | `workspace-devices` | member device directory -> canonical device pages | RV-019 default |
 | `/workspaces/:workspaceId/topology` | `workspace-topology` | canvas; `?asset=` opens the inspector | RV-022 (becomes default) |
 | `/workspaces/:workspaceId/overview` | `workspace-overview` | counts and monitoring coverage | RV-024 |
-| `/workspaces/:workspaceId/settings` | `workspace-settings` | workspace metadata/settings | RV-027 |
+| `/workspaces/:workspaceId/settings` | `workspace-settings` | basic metadata/CAS/delete at RV-019; consolidated settings at RV-027 | RV-019 / RV-027 |
 | `/managed-devices/:deviceId/{dashboard,traffic,terminals,settings}` | unchanged | device detail pages | existing |
 | `/`, `/devices`, `/traffic` | unchanged | URL compatibility redirects | existing |
 
@@ -1327,9 +1332,9 @@ State contracts:
 
 - New `stores/workspaceRegistry.ts`, modelled on `deviceRegistry`: list,
   selection, `resolveWorkspaceRoute(workspaceId)` with terminal states
-  `selected|unknown|error`, single-workspace bootstrap only, `clear`, `retain`,
-  and no writes to the route from the store. It is the only workspace-scope
-  authority.
+  `selected|unknown|error`, no workspace selection by directory cardinality,
+  `clear`, `retain`, and no writes to the route from the store. It is the only
+  workspace-scope authority.
 - New `stores/topology.ts`: `byWorkspace: Record<workspaceId, {page,
   totals, graphComplete, linksComplete, loadState, error, selectedAssetId,
   selectionEpoch, saving, layoutRevision, layoutWritable}>`; actions `load`,
@@ -1547,14 +1552,41 @@ Rollback: additive; R0/R1/R2.
 
 ### RV-019 - Minimal Workspace Routing and Context
 
-Deps: RV-018. Deliver: `workspaceRegistry` store, `/workspaces` directory and
-create dialog, `WorkspaceRouteLayout`, `/workspaces/:id/devices` member list
-linking to canonical device pages, resolution states, Vitest. `:id` defaults to
-`devices` until RV-022 changes it to `topology`. Acceptance: single-workspace
-bootstrap, multi-workspace requires an explicit route, deep link survives login
-and reload, unknown workspace state, no implicit device selection, no UI
-redesign. Parallel: with RV-020. Risks: route/store authority inversion. Rollback:
+Deps: RV-018. Deliver: the typed frontend Workspace API client
+(`frontend/src/api/`) covering Workspace list/create/detail/update/delete,
+the membership directory page and move call, the explicit `workspace_id` field
+on device registration, and additive `workspace_id`/`asset_id` parsing and types
+for existing managed-device responses; `workspaceRegistry` store, `/workspaces`
+directory and inline create form, `WorkspaceRouteLayout`,
+`/workspaces/:id/devices` member list linking to canonical device pages,
+resolution states, Vitest. `:id` defaults to `devices` until RV-022 changes it
+to `topology`. Acceptance: the client sends `expected_revision` on every CAS
+mutation and surfaces 409 `revision_conflict`, 409 `workspace_not_empty`, 409
+`workspace_name_conflict`, 403, 404 and 422 `invalid_data`/`invalid_path` from
+the shared envelope; omitted vs explicit-null Workspace metadata fields are
+tested; directory paging round-trips opaque `wm1:` `next_cursor` values and
+surfaces malformed-cursor errors without assuming valid issued cursors expire;
+registration omits `workspace_id` for implicit resolution and sends an explicit
+id only from an explicit user selection; existing device-scoped API consumers
+compile unchanged against the additive fields; every cardinality, including a
+single Workspace, renders a selectable directory with no automatic entry,
+deep link survives login and reload, unknown workspace state, no implicit
+device selection, no UI redesign.
+Parallel: with RV-020. Risks: route/store authority inversion. Rollback:
 frontend-only; revert the commit.
+
+Implementation note (RV-019): minimal metadata editing/deletion also ships at
+`/workspaces/:workspaceId/settings`; RV-027 still owns final settings/navigation
+consolidation. `/workspaces` always renders the directory. Zero Workspaces show
+the create/empty state, one is listed for explicit entry, and several require
+explicit selection; there is no automatic entry and `?directory=1` remains a
+compatible directory URL. Empty/multiple directories and invalid explicit IDs
+never select an arbitrary fallback. A pending creation or directory read is
+fenced from cancelled departures and session replacement without rolling back a
+committed mutation. Device URLs, data stores, configuration queues, and `/ws/v2`
+are unchanged.
+See [Workspace frontend](../workspace-frontend.md) for request semantics,
+asynchronous isolation, and deferred scope.
 
 ### RV-020 - Network Asset and Topology Graph Schema
 
@@ -1708,7 +1740,7 @@ flowchart TD
 | AC-6 | Layout writes cannot mutate network facts | RV-021/RV-022 tests |
 | AC-7 | Cross-workspace reads/writes and ambiguous registration fail closed | RV-017/RV-018/RV-021 tests |
 | AC-8 | Frontend switching cannot mix workspace or asset state | RV-019/RV-022/RV-023 Vitest + browser pass |
-| AC-9 | No implicit selection when several workspaces or devices exist; the single-instance bootstrap is the only implicit selection | RV-019 guard tests |
+| AC-9 | No implicit Workspace selection or entry at any cardinality; the existing legacy single-device bootstrap remains the only implicit device selection | RV-019 guard tests |
 | AC-10 | No new runtime dependency, second store, or icon/styling system | RV-022/RV-027 review + bundle check |
 | AC-11 | Manual connectivity is never presented as verified physical state | RV-016 review + RV-022 UI copy |
 | AC-12 | Documentation and implementation stay in sync at each milestone | RV-026 docs pass |

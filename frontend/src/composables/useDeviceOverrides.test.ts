@@ -19,7 +19,10 @@ const apiMocks = vi.hoisted(() => ({
   updateDeviceOverride: vi.fn(),
 }));
 
-vi.mock('@/api', () => apiMocks);
+vi.mock('@/api', async (importOriginal) => ({
+  ...await importOriginal<Record<string, unknown>>(),
+  ...apiMocks,
+}));
 
 function managedDevice(deviceId: string): ManagedDeviceSummary {
   return {
@@ -32,6 +35,8 @@ function managedDevice(deviceId: string): ManagedDeviceSummary {
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
   };
 }

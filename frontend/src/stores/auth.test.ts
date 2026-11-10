@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { useAuthStore } from './auth';
-import type { AuthUser } from '@/api';
+import { deferred } from '@/test/deferred';
+import type { AuthStatus, AuthUser } from '@/api';
 
 const api = vi.hoisted(() => ({
   fetchAuthStatus: vi.fn(),
@@ -10,10 +11,13 @@ const api = vi.hoisted(() => ({
   logout: vi.fn(),
   pair: vi.fn(),
   setupAdmin: vi.fn(),
+  generation: 0,
 }));
 
 vi.mock('@/api', () => ({
   API_UNAUTHORIZED_EVENT: 'routerview:unauthorized',
+  getAuthenticationGeneration: () => api.generation,
+  advanceAuthenticationGeneration: () => { api.generation += 1; return api.generation; },
   ...api,
 }));
 
@@ -39,6 +43,7 @@ const viewer: AuthUser = {
 let store: ReturnType<typeof useAuthStore>;
 
 beforeEach(() => {
+  api.generation = 0;
   setActivePinia(createPinia());
   store = useAuthStore();
 });
@@ -126,10 +131,52 @@ describe('auth store', () => {
   it('invalidates an active session when the central client reports a 401', () => {
     store.state = 'authenticated';
     store.user = admin;
+    api.generation = 4;
     store.startUnauthorizedListener();
-    window.dispatchEvent(new CustomEvent('routerview:unauthorized'));
+    window.dispatchEvent(new CustomEvent('routerview:unauthorized', { detail: { generation: 4 } }));
     expect(store.state).toBe('anonymous');
     expect(store.user).toBeNull();
     expect(store.lastInvalidation).toBe('http');
+  });
+
+  it('ignores a late refresh response after a replacement session', async () => {
+    const status = deferred<{ setup_required: boolean; authenticated: boolean; oidc: null }>();
+    api.fetchAuthStatus.mockReturnValueOnce(status.promise);
+    const refresh = store.refresh();
+    api.login.mockResolvedValueOnce(admin);
+    await store.login('admin', 'synthetic-password');
+    status.resolve({ setup_required: false, authenticated: false, oidc: null });
+    await refresh;
+    expect(store.user).toEqual(admin);
+    expect(store.authenticated).toBe(true);
+  });
+
+  it.each([{ fails: false }, { fails: true }])('ignores an obsolete logout completion (fails: $fails)', async ({ fails }) => {
+    const pending = deferred<void>();
+    api.logout.mockReturnValueOnce(pending.promise);
+    const logout = store.logout();
+    api.login.mockResolvedValueOnce(admin);
+    await store.login('admin', 'synthetic-password');
+    if (fails) pending.reject(new Error('obsolete logout failed'));
+    else pending.resolve();
+    await logout;
+    expect(store.user).toEqual(admin);
+    expect(store.authenticated).toBe(true);
+  });
+
+  it('does not let an older initialize completion clear a replacement refresh', async () => {
+    const older = deferred<AuthStatus>();
+    const newer = deferred<AuthStatus>();
+    api.fetchAuthStatus.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    api.fetchMe.mockResolvedValueOnce(viewer);
+    const initializing = store.initialize();
+    const replacement = store.refresh();
+    older.resolve({ setup_required: false, authenticated: false, oidc: null });
+    await initializing;
+    const joined = store.initialize();
+    newer.resolve({ setup_required: false, authenticated: true, oidc: null });
+    await Promise.all([replacement, joined]);
+    expect(store.authenticated).toBe(true);
+    expect(store.user).toEqual(viewer);
   });
 });

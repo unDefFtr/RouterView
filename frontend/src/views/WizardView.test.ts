@@ -88,6 +88,8 @@ function deviceSummaryFixture(overrides: Record<string, unknown> = {}): Record<s
     config_revision: 4,
     poll_interval_secs: 3,
     deleted_at_ms: null,
+    workspace_id: 'workspace-a',
+    asset_id: null,
     readiness: null,
     ...overrides,
   };

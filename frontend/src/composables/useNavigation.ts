@@ -23,6 +23,7 @@ const SECTION_BY_ID: Record<string, string> = {
 };
 
 const ITEMS: NavItem[] = [
+  { id: 'workspaces', label: '工作区', icon: 'layers', route: '/workspaces' },
   { id: 'overview', label: '概览', icon: 'grid', route: '' },
   { id: 'devices', label: '设备', icon: 'monitor', route: '' },
   { id: 'traffic', label: '流量', icon: 'chart', route: '' },
@@ -34,6 +35,9 @@ const ID_BY_ROUTE_NAME: Record<string, string> = {
   'device-terminals': 'devices',
   'device-traffic': 'traffic',
   'device-settings': 'settings',
+  workspaces: 'workspaces',
+  'workspace-devices': 'workspaces',
+  'workspace-settings': 'workspaces',
   settings: 'settings',
 };
 
