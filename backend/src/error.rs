@@ -363,4 +363,92 @@ mod tests {
             StatusCode::METHOD_NOT_ALLOWED
         );
     }
+
+    #[tokio::test]
+    async fn workspace_errors_map_to_the_documented_statuses_and_codes() {
+        use crate::db::WorkspaceError as Workspace;
+
+        let cases = [
+            (
+                Workspace::Required,
+                StatusCode::CONFLICT,
+                "workspace_required",
+            ),
+            (
+                Workspace::Ambiguous,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_data",
+            ),
+            (
+                Workspace::NotFound("workspace".into()),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                Workspace::RegistrationWorkspaceNotFound("workspace".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_data",
+            ),
+            (
+                Workspace::NameConflict,
+                StatusCode::CONFLICT,
+                "workspace_name_conflict",
+            ),
+            (
+                Workspace::RevisionConflict,
+                StatusCode::CONFLICT,
+                "revision_conflict",
+            ),
+            (
+                Workspace::NotEmpty { devices: 3 },
+                StatusCode::CONFLICT,
+                "workspace_not_empty",
+            ),
+            (
+                Workspace::LimitReached { limit: 64 },
+                StatusCode::CONFLICT,
+                "workspace_limit_reached",
+            ),
+            (
+                Workspace::Invalid("bad metadata".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_data",
+            ),
+            (
+                Workspace::DeviceNotFound("device".into()),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                Workspace::DeviceNotManaged("device".into()),
+                StatusCode::CONFLICT,
+                "not_managed",
+            ),
+        ];
+        for (error, expected_status, expected_code) in cases {
+            let response = AppError::from(error).into_response();
+            assert_eq!(response.status(), expected_status);
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], expected_code);
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_verification_failures_are_sanitized() {
+        let response = AppError::from(crate::db::WorkspaceError::Verification(
+            "router 7 is not managed with exactly one membership in workspace 3".into(),
+        ))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("internal_error"));
+        assert!(!text.contains("router 7"));
+        assert!(!text.contains("membership"));
+    }
 }

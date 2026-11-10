@@ -276,10 +276,12 @@ Rules:
   workspaces are not capacity-refused; the only move refusal is
   `device_has_links`.
 - **Bounded reads.** No topology endpoint materializes an unbounded asset,
-  link, port, workspace-device or layout set. Pages use indexed ordering plus
-  `LIMIT`, and each page reports whether it is complete (see the API section).
-  A workspace whose totals exceed one page is never represented as a complete
-  graph.
+  link, port, workspace-device or layout set. Pages use keyed ordering plus
+  `LIMIT`; each page reads only the rows needed for its own scope, and workspace
+  member pages additionally resolve their public-id order inside that
+  workspace's membership set rather than scanning the global device table. Every
+  page reports whether it is complete (see the API section). A workspace whose
+  totals exceed one page is never represented as a complete graph.
 - **No silent layout loss.** Layout is presentation state. When the workspace
   exceeds `MAX_LAYOUT_ASSETS`, the layout write is refused with
   `layout_capacity_exceeded` instead of accepting a partial replacement that
@@ -1069,15 +1071,20 @@ adapter must not label a workspace "healthy" from one device's poll.
 
 ## API contracts
 
-Proposed (not implemented). All routes are authenticated and mount on the
-existing protected router ([router.rs](../../backend/src/router.rs),
-`create_router`). Reads require any live session; every mutation (`POST`, `PUT`,
-`DELETE`) requires the admin role through the existing `auth::require_auth` rule
-([auth.rs](../../backend/src/auth.rs) line 422). The frontend may hide a control
-without the matching capability (`configure`, `manage_devices`), but the
-backend's authorization decision stays role-based and global. Origin/CSRF rules
-and the error envelope are unchanged. No existing route, field or protocol is
-removed.
+Implemented for the v9 Workspace surface (RV-017 persistence, RV-018 HTTP API):
+the first seven rows below, the optional `workspace_id` on
+`POST /api/managed-devices`, and the additive `workspace_id`/`asset_id` device
+fields. Asset, port, link, layout and overview routes are proposed for RV-020
+and RV-021 and are not mounted. The typed frontend client for the implemented
+workspace surface ships in RV-019 (see that milestone; it is not part of RV-018).
+All routes are authenticated and mount on the existing protected router
+([router.rs](../../backend/src/router.rs), `create_router`). Reads require any
+live session; every mutation (`POST`, `PUT`, `DELETE`) requires the admin role
+through the existing `auth::require_auth` rule ([auth.rs](../../backend/src/auth.rs)
+line 422). The frontend may hide a control without the matching capability
+(`configure`, `manage_devices`), but the backend's authorization decision stays
+role-based and global. Origin/CSRF rules and the error envelope are unchanged.
+No existing route, field or protocol is removed.
 
 | Method | Path | Success |
 | --- | --- | --- |
@@ -1110,10 +1117,23 @@ why its precondition is unreachable. `limit` and `cursor` are optional on every
 paged read; `limit` defaults to the route's table size and may not exceed it,
 and `cursor` is an opaque server value. `link_limit` applies only to the
 snapshot, defaults to `MAX_SNAPSHOT_LINKS_PAGE` and may not exceed it. Pages are
-ordered by the public id (`asset_id`, `port_id`, `link_id`, `device_id`) and the
-cursor encodes the last returned key, so concurrent inserts cannot duplicate or
-skip a key that sorts after it. A malformed parameter is 400 `invalid_query`; an
-out-of-range limit or invalid cursor is 422 `invalid_data`.
+keyset-paginated: ordered by the public id (`asset_id`, `port_id`, `link_id`,
+`device_id`), with a cursor that encodes the last returned key of that same
+ordering, so a key that sorts after the cursor is never duplicated or skipped.
+
+Pagination is consistent for an unchanged dataset, not a snapshot across
+separate requests. Concurrent insertion, deletion or ownership movement can
+cause entries to be skipped or repeated during a multi-page traversal, and no
+endpoint claims otherwise. Avoiding that would require a snapshot token, which
+this contract does not define. A cursor is not bound to the workspace, asset or
+port it was created under; reusing it elsewhere only continues at that key
+inside the requested scope, and malformed or foreign-scheme cursors are
+rejected rather than reinterpreted. A malformed parameter is 400
+`invalid_query`; an out-of-range limit or invalid cursor is 422 `invalid_data`.
+A workspace, asset, port or link path id that is not syntactically valid for
+its documented identifier form is 400 `invalid_path`; a syntactically valid but
+unknown id is 404 `not_found`. Device ids keep their opaque legacy form and are
+never UUID-validated.
 
 Payloads (exact keys):
 
@@ -1242,7 +1262,9 @@ existing field is renamed or removed.
 Error semantics:
 
 - 400 `invalid_query` / `invalid_path` from the extractors (malformed or
-  oversized ids, malformed cursor), `invalid_json` for a malformed body.
+  oversized path ids, malformed query values) and from the workspace identifier
+  gate (a `workspace_id` that is not a bounded UUID), `invalid_json` for a
+  malformed body. Device ids are never UUID-validated.
 - 403 `forbidden` when a viewer session attempts any mutation (the admin gate).
 - 404 `not_found` for an unknown workspace, asset, port or link, **and** for an
   asset, port or link addressed under a workspace it does not belong to (no
@@ -1481,8 +1503,10 @@ State contracts:
 
 ## Dependency-ordered implementation milestones
 
-Each milestone below is unimplemented. Dependencies are the only sequencing
-constraint; no milestone may ship a partial incompatible contract.
+Each milestone below was unimplemented when this ADR was accepted; RV-017 and
+RV-018 are now implemented (see [operations.md](../operations.md)). Dependencies
+are the only sequencing constraint; no milestone may ship a partial incompatible
+contract.
 
 ### RV-017 - Workspace Persistence, Registration Membership, and Default
 
@@ -1509,13 +1533,16 @@ Deps: RV-017. Deliver: `/api/workspaces` CRUD, `/devices` GET page/PUT
 membership, the optional `workspace_id` request field on device registration
 mapped to the RV-017 helper, additive `workspace_id`/`asset_id` on device
 payloads (`asset_id` null until RV-020), capability mapping, workspace-creation
-admission (asset/port/link admission stays in RV-021), frontend API client.
+admission (asset/port/link admission stays in RV-021). The typed frontend
+Workspace API client is **not** part of this milestone; RV-019 owns it.
 Acceptance: statuses and codes per the API table, viewer 403, explicit and
 default registration, unresolved registration 409/422, idempotent move,
 history_only 409, unknown 404, name conflict 409, non-empty delete 409 with
 counts, concurrent rename one 409, move leaves worker readiness and adapter
-count unchanged. RV-018 must not be the first place membership is created; it
-only exposes selection and validation. Risks: payload additions and guard order.
+count unchanged, keyset pagination ordered by the public device id with an
+opaque versioned cursor, malformed workspace ids 400 `invalid_path`. RV-018 must
+not be the first place membership is created; it only exposes selection and
+validation. Risks: payload additions and guard order.
 Rollback: additive; R0/R1/R2.
 
 ### RV-019 - Minimal Workspace Routing and Context

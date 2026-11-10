@@ -64,11 +64,13 @@ pub struct WorkspaceDevice {
     pub added_at_ms: i64,
 }
 
-/// One bounded member-device page. The cursor is the last router id returned.
+/// One bounded member-device page ordered by the public device id. The cursor
+/// is the last returned device id; pages are keyset-paginated and are not a
+/// snapshot across separate requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDevicePage {
     pub devices: Vec<WorkspaceDevice>,
-    pub next_after_router_id: Option<i64>,
+    pub next_after_device_id: Option<String>,
     pub complete: bool,
 }
 
@@ -77,6 +79,21 @@ pub struct WorkspaceDevicePage {
 pub struct WorkspaceMetadataUpdate<'a> {
     pub name: Option<&'a str>,
     pub description: Option<Option<&'a str>>,
+}
+
+/// One workspace plus its member-device count, for the Workspace list route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSummary {
+    pub workspace: Workspace,
+    pub device_count: u64,
+}
+
+fn aliased_workspace_columns(alias: &str) -> String {
+    WORKSPACE_COLUMNS
+        .split(", ")
+        .map(|column| format!("{alias}.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<Workspace> {
@@ -223,6 +240,30 @@ impl TrafficDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Workspace list projection with the member-device count computed by one
+    /// aggregate subquery per row. Totals never materialize membership rows.
+    pub fn list_workspace_summaries(&self) -> WorkspaceResult<Vec<WorkspaceSummary>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {}, (SELECT COUNT(*) FROM workspace_devices wd
+                          WHERE wd.workspace_id = w.id)
+             FROM workspaces w
+             ORDER BY w.name COLLATE NOCASE, w.id
+             LIMIT ?1",
+            aliased_workspace_columns("w")
+        ))?;
+        let rows = statement.query_map([MAX_WORKSPACES], |row| {
+            Ok(WorkspaceSummary {
+                workspace: workspace_from_row(row)?,
+                device_count: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn default_workspace(&self) -> WorkspaceResult<Option<Workspace>> {
         let conn = self
             .conn
@@ -234,11 +275,7 @@ impl TrafficDb {
                     "SELECT {} FROM workspaces w
                      JOIN workspace_defaults d ON d.workspace_id = w.id
                      WHERE d.id = 1",
-                    WORKSPACE_COLUMNS
-                        .split(", ")
-                        .map(|column| format!("w.{column}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    aliased_workspace_columns("w")
                 ),
                 [],
                 workspace_from_row,
@@ -381,11 +418,7 @@ impl TrafficDb {
                      JOIN workspace_devices wd ON wd.workspace_id = w.id
                      JOIN routers r ON r.id = wd.router_id
                      WHERE r.internal_uuid = ?1",
-                    WORKSPACE_COLUMNS
-                        .split(", ")
-                        .map(|column| format!("w.{column}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    aliased_workspace_columns("w")
                 ),
                 [device_id],
                 workspace_from_row,
@@ -393,11 +426,21 @@ impl TrafficDb {
             .optional()?)
     }
 
+    /// One bounded membership page ordered by the public device id, which is
+    /// the ADR ordering key. The query reads only the requested workspace's
+    /// membership index and probes `routers` by primary key; ordering is then
+    /// resolved inside that bounded row set, so the work is proportional to
+    /// the workspace's member count and never to the global device table, and
+    /// the response is always `LIMIT`-bounded.
+    ///
+    /// The page is stable for an unchanged dataset only. Concurrent membership
+    /// insertion, deletion or movement can skip or repeat entries between
+    /// separate requests; there is no snapshot token.
     pub fn list_workspace_devices(
         &self,
         workspace_id: &str,
         limit: usize,
-        after_router_id: Option<i64>,
+        after_device_id: Option<&str>,
     ) -> WorkspaceResult<WorkspaceDevicePage> {
         let limit = limit.clamp(1, MAX_WORKSPACE_DEVICES_PAGE);
         let conn = self
@@ -416,15 +459,15 @@ impl TrafficDb {
         };
         let mut statement = conn.prepare(
             "SELECT wd.router_id, r.internal_uuid, wd.added_at_ms
-             FROM workspace_devices wd
-             JOIN routers r ON r.id = wd.router_id
-             WHERE wd.workspace_id = ?1 AND (?2 IS NULL OR wd.router_id > ?2)
-             ORDER BY wd.router_id
+             FROM routers r
+             JOIN workspace_devices wd ON wd.router_id = r.id
+             WHERE wd.workspace_id = ?1 AND (?2 IS NULL OR r.internal_uuid > ?2)
+             ORDER BY r.internal_uuid
              LIMIT ?3",
         )?;
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let rows =
-            statement.query_map(params![internal_id, after_router_id, fetch_limit], |row| {
+            statement.query_map(params![internal_id, after_device_id, fetch_limit], |row| {
                 Ok(WorkspaceDevice {
                     router_id: row.get(0)?,
                     device_id: row.get(1)?,
@@ -433,15 +476,15 @@ impl TrafficDb {
             })?;
         let mut devices = rows.collect::<Result<Vec<_>, _>>()?;
         let complete = devices.len() <= limit;
-        let next_after_router_id = if complete {
+        let next_after_device_id = if complete {
             None
         } else {
             devices.truncate(limit);
-            devices.last().map(|device| device.router_id)
+            devices.last().map(|device| device.device_id.clone())
         };
         Ok(WorkspaceDevicePage {
             devices,
-            next_after_router_id,
+            next_after_device_id,
             complete,
         })
     }
@@ -449,9 +492,11 @@ impl TrafficDb {
     /// Moves one managed device to another workspace without touching its
     /// identity, configuration, credentials, runtime generation or history.
     ///
-    /// RV-020 obligation: once `topology_layout_nodes` exists, this transaction
-    /// must also delete the source workspace's layout positions for the moved
-    /// device's asset. v9 has no topology tables and must not reference them.
+    /// RV-020 obligation: once `topology_links` and `topology_layout_nodes`
+    /// exist, this transaction must reject a linked device with 409
+    /// `device_has_links` and delete the source workspace's layout positions
+    /// for the moved device's asset. v9 has no topology tables and must not
+    /// reference them.
     pub fn move_device(
         &self,
         target_workspace_id: &str,

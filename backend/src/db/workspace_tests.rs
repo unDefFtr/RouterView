@@ -1,6 +1,7 @@
 use super::device_config::{ManagedDeviceConnection, ManagedRegistration};
 use super::workspaces::{
     WorkspaceError, WorkspaceMetadataUpdate, DEFAULT_WORKSPACE_DEVICES_PAGE, MAX_WORKSPACES,
+    MAX_WORKSPACE_DEVICES_PAGE,
 };
 use super::{schema, TrafficDb};
 use crate::secrets::{device_password_slot, EncryptedSecret};
@@ -474,6 +475,40 @@ fn direct_membership_writes_enforce_managed_state_and_immutability() {
 }
 
 #[test]
+fn workspace_validation_uses_rust_unicode_white_space() {
+    let db = test_db();
+    let supplementary = "𐐷".repeat(64);
+
+    let workspace = db
+        .create_workspace(&format!("\u{0085}{supplementary}"), None, 1)
+        .unwrap();
+    assert_eq!(workspace.name, supplementary);
+
+    // U+FEFF is not Unicode White_Space, so Rust keeps it and exceeds 64.
+    assert!(matches!(
+        db.create_workspace(&format!("\u{FEFF}{supplementary}"), None, 2)
+            .unwrap_err(),
+        WorkspaceError::Invalid(_)
+    ));
+
+    // Descriptions are stored without trimming, so edge whitespace counts.
+    let long_description = format!(" {}", "𐐷".repeat(500));
+    assert!(matches!(
+        db.create_workspace("Valid", Some(&long_description), 3)
+            .unwrap_err(),
+        WorkspaceError::Invalid(_)
+    ));
+    let exact_description = "𐐷".repeat(500);
+    let described = db
+        .create_workspace("Exact", Some(&exact_description), 4)
+        .unwrap();
+    assert_eq!(
+        described.description.as_deref(),
+        Some(exact_description.as_str())
+    );
+}
+
+#[test]
 fn workspace_crud_uses_trimming_case_insensitive_names_and_cas() {
     let db = test_db();
     let workspace = db.create_workspace("  Lab  ", Some("desc"), 20).unwrap();
@@ -585,27 +620,223 @@ fn workspace_deletion_removes_the_default_marker() {
 fn workspace_device_listing_is_bounded_and_cursor_paged() {
     let db = test_db();
     let default = default_workspace_id(&db);
-    for device in ["device/A", "device/B", "device/C"] {
+    // Registration order deliberately disagrees with public-id order.
+    for device in ["device/C", "device/A", "device/B"] {
         register(&db, device, None).unwrap();
     }
+
     let first = db.list_workspace_devices(&default, 2, None).unwrap();
     assert_eq!(first.devices.len(), 2);
     assert!(!first.complete);
-    let cursor = first.next_after_router_id.unwrap();
     assert_eq!(first.devices[0].device_id, "device/A");
+    assert_eq!(first.devices[1].device_id, "device/B");
+    let cursor = first.next_after_device_id.clone().unwrap();
+    assert_eq!(cursor, "device/B");
+
     let second = db
-        .list_workspace_devices(&default, DEFAULT_WORKSPACE_DEVICES_PAGE, Some(cursor))
+        .list_workspace_devices(&default, DEFAULT_WORKSPACE_DEVICES_PAGE, Some(&cursor))
         .unwrap();
     assert_eq!(second.devices.len(), 1);
     assert!(second.complete);
-    assert_eq!(second.next_after_router_id, None);
+    assert_eq!(second.next_after_device_id, None);
     assert_eq!(second.devices[0].device_id, "device/C");
+
+    // A page that exactly fills the limit still reports completion.
+    let exact = db.list_workspace_devices(&default, 3, None).unwrap();
+    assert_eq!(exact.devices.len(), 3);
+    assert!(exact.complete);
+    assert_eq!(exact.next_after_device_id, None);
+
+    // Legacy device ids are opaque strings, not UUIDs, and still paginate.
+    let legacy = db.create_workspace("Legacy", None, 20).unwrap();
+    for device in ["router/a_b", "legacy:001", "legacy:000", "router/A"] {
+        register(&db, device, Some(&legacy.workspace_id)).unwrap();
+    }
+    let legacy_page = db
+        .list_workspace_devices(&legacy.workspace_id, 2, None)
+        .unwrap();
+    assert_eq!(
+        legacy_page
+            .devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["legacy:000", "legacy:001"]
+    );
+    let cursor = legacy_page.next_after_device_id.clone().unwrap();
+    let rest = db
+        .list_workspace_devices(&legacy.workspace_id, 2, Some(&cursor))
+        .unwrap();
+    assert_eq!(
+        rest.devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["router/A", "router/a_b"]
+    );
+    assert!(rest.complete);
+
+    // An empty workspace is a complete empty page.
+    let empty = db.create_workspace("Empty", None, 20).unwrap();
+    let page = db
+        .list_workspace_devices(&empty.workspace_id, 2, None)
+        .unwrap();
+    assert!(page.devices.is_empty());
+    assert!(page.complete);
+    assert_eq!(page.next_after_device_id, None);
 
     assert!(matches!(
         db.list_workspace_devices("missing-workspace", 2, None)
             .unwrap_err(),
         WorkspaceError::NotFound(_)
     ));
+}
+
+#[test]
+fn workspace_device_page_plan_stays_inside_the_workspace_index() {
+    let db = test_db();
+    for device in ["device/C", "device/A", "device/B"] {
+        register(&db, device, None).unwrap();
+    }
+    let conn = db.test_connection();
+    let mut statement = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT wd.router_id, r.internal_uuid, wd.added_at_ms
+             FROM routers r
+             JOIN workspace_devices wd ON wd.router_id = r.id
+             WHERE wd.workspace_id = ?1 AND (?2 IS NULL OR r.internal_uuid > ?2)
+             ORDER BY r.internal_uuid
+             LIMIT ?3",
+        )
+        .unwrap();
+    let plan = statement
+        .query_map(params![1_i64, Option::<&str>::None, 3_i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let joined = plan.join(" | ");
+    // Only the requested workspace's membership rows are read; routers is
+    // probed by primary key. The ordering step therefore sorts that bounded
+    // row set (at most one workspace's members) and never scans the global
+    // device table. A full traversal with early exit would have to scan every
+    // router per page, which is worse for workspaces with few members.
+    assert!(
+        joined.contains("idx_workspace_devices_workspace"),
+        "the page must start from the workspace membership index: {joined}"
+    );
+    assert!(
+        joined.contains("SEARCH r USING INTEGER PRIMARY KEY"),
+        "routers must only be probed by primary key: {joined}"
+    );
+    assert!(
+        !joined.contains("SCAN r") && !joined.contains("SCAN routers"),
+        "the page must not scan the global device table: {joined}"
+    );
+}
+
+static TRACED_STATEMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn trace_statement(event: rusqlite::trace::TraceEvent<'_>) {
+    if matches!(event, rusqlite::trace::TraceEvent::Stmt(..)) {
+        TRACED_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Executes one bounded member-detail load and returns the number of SQL
+/// statements it executed.
+fn traced_detail_load(db: &TrafficDb, router_ids: &[i64]) -> (usize, usize) {
+    {
+        let conn = db.test_connection();
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_statement),
+        );
+    }
+    TRACED_STATEMENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let rows = db.live_managed_device_rows(router_ids).unwrap();
+    let statements = TRACED_STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
+    {
+        let conn = db.test_connection();
+        conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+    }
+    (rows.len(), statements)
+}
+
+#[test]
+fn workspace_member_details_load_secrets_in_one_batched_statement() {
+    let db = test_db();
+    let default = default_workspace_id(&db);
+    // A full 500-device page, with the credential cleared on every other row.
+    let mut cleared = Vec::new();
+    for index in 0..500 {
+        let device_id = format!("device/{index:03}");
+        register(&db, &device_id, None).unwrap();
+        if index % 2 == 1 {
+            cleared.push(device_id);
+        }
+    }
+    for device_id in &cleared {
+        db.test_connection()
+            .execute(
+                "DELETE FROM encrypted_secrets WHERE name=?1",
+                [device_password_slot(device_id)],
+            )
+            .unwrap();
+    }
+
+    let page = db
+        .list_workspace_devices(&default, MAX_WORKSPACE_DEVICES_PAGE, None)
+        .unwrap();
+    assert_eq!(page.devices.len(), MAX_WORKSPACE_DEVICES_PAGE);
+    assert!(page.complete);
+    let router_ids = page
+        .devices
+        .iter()
+        .map(|device| device.router_id)
+        .collect::<Vec<_>>();
+
+    let (rows, statements) = traced_detail_load(&db, &router_ids);
+    assert_eq!(rows, MAX_WORKSPACE_DEVICES_PAGE);
+    // One detail SELECT plus one batched secret SELECT: constant for the page
+    // size, not one statement per device.
+    assert_eq!(
+        statements, 2,
+        "a bounded detail load must batch secret existence"
+    );
+
+    let rows = db.live_managed_device_rows(&router_ids).unwrap();
+    let flags = rows
+        .iter()
+        .map(|row| (row.device_id.as_str(), row.password_set))
+        .collect::<std::collections::HashMap<_, _>>();
+    for device_id in &cleared {
+        assert!(!flags[device_id.as_str()], "{device_id}");
+    }
+    // Explicit checks for the first rows, so the flag is not merely "all the
+    // same value".
+    assert!(flags["device/000"]);
+    assert!(!flags["device/001"]);
+    assert!(flags["device/002"]);
+    assert!(!flags["device/499"]);
+
+    // A single-row load and an empty load keep the same bounded shape.
+    let (single_rows, single_statements) = traced_detail_load(&db, &router_ids[..1]);
+    assert_eq!((single_rows, single_statements), (1, 2));
+    let (empty_rows, empty_statements) = traced_detail_load(&db, &[]);
+    assert_eq!((empty_rows, empty_statements), (0, 0));
+
+    // The global registry projection shares the batched lookup.
+    let listed = db.list_managed_devices().unwrap();
+    assert_eq!(listed.len(), MAX_WORKSPACE_DEVICES_PAGE);
+    assert!(listed
+        .iter()
+        .any(|row| row.device_id == "device/000" && row.password_set));
+    assert!(listed
+        .iter()
+        .any(|row| row.device_id == "device/001" && !row.password_set));
 }
 
 fn v8_fixture() -> Connection {

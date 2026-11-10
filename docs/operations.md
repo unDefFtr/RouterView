@@ -787,26 +787,135 @@ migration transaction:
 Managed-device registration is atomic: workspace resolution, the router row,
 `managed_device_config`, the device-scoped encrypted secret and exactly one
 `workspace_devices` row share one `Immediate` transaction, and the transaction
-verifies the exactly-one-membership post-condition before commit. Unscoped
-registration resolves the designated default first, then a sole workspace, and
-otherwise fails closed with 409 `workspace_required` (no workspaces) or 422
-`invalid_data` (several workspaces without a default). The database helper also
-accepts an explicit workspace ID for RV-018; the existing HTTP registration
-request does not expose that field yet. An explicit workspace ID must exist; it
-never falls back, and registration never creates a workspace implicitly.
+verifies the exactly-one-membership post-condition before commit. RV-018 exposes
+the optional `workspace_id` request field; it is resolved inside that same
+transaction before any write, so an invalid id commits nothing. An explicit
+workspace ID must exist; it never falls back to the default or to another
+workspace, and registration never creates a workspace implicitly. Omitted and
+explicitly null `workspace_id` both take the implicit path: the designated
+default first, then a sole workspace, and otherwise fail closed with 409
+`workspace_required` (no workspaces) or 422 `invalid_data` (several workspaces
+without a default).
 
-Workspace creation, metadata update, listing, deletion, default resolution,
-membership lookup, membership movement and the exactly-one-membership
-assertions exist as backend database helpers. RV-017 adds no Workspace HTTP
-route or UI, no per-workspace authorization, and no NetworkAsset or topology
-table. Workspace deletion requires an empty workspace and the expected metadata
-revision; the database also refuses a non-empty delete through foreign keys.
-Deleting the designated default removes the marker. Moving a device preserves
-its identity, configuration, credentials, runtime generation and history, and is
-idempotent for the same target. RV-020 must extend the move transaction to
-delete the source workspace's layout positions once the v10
-`topology_layout_nodes` table exists; v9 contains no topology or layout tables
-and adds no speculative cleanup.
+### Workspace HTTP API
+
+RV-018 adds the v9 Workspace routes. They mount on the existing protected router
+([router.rs](../../backend/src/router.rs) `create_router`): reads need any live
+session, and every mutation needs the admin session plus the existing Origin and
+CSRF checks. A workspace is an organizational management boundary, not a
+security tenant. There is no per-workspace role, ACL or session scope, and this
+milestone adds no frontend workspace route, navigation or typed API client; the
+frontend Workspace client is RV-019's deliverable. Every `workspace_id` path
+segment must be a bounded UUID: a malformed or oversized one is 400
+`invalid_path` before any database work, while a syntactically valid but unknown
+UUID is 404 `not_found`. Device ids keep their opaque legacy form and are never
+UUID-validated.
+
+| Method | Path | Success |
+| --- | --- | --- |
+| GET | `/api/workspaces` | 200 array of summaries ordered by name, case-insensitively, at most `MAX_WORKSPACES` (64) |
+| POST | `/api/workspaces` | 201 workspace detail |
+| GET | `/api/workspaces/{workspace_id}` | 200 detail |
+| PUT | `/api/workspaces/{workspace_id}` | 200 detail |
+| DELETE | `/api/workspaces/{workspace_id}?expected_revision=N` | 204 |
+| GET | `/api/workspaces/{workspace_id}/devices?limit&cursor` | 200 device page |
+| PUT | `/api/workspaces/{workspace_id}/devices/{device_id}` | 200 `{workspace_id,device_id}` |
+
+Workspace summary and detail payload:
+
+```json
+{"workspace_id":"...","name":"Default","description":null,"revision":0,
+ "device_count":2,"asset_count":0,"created_at_ms":0,"updated_at_ms":0}
+```
+
+`device_count` counts member managed devices. `asset_count` is always 0 in v9
+because the schema has no `network_assets` table; RV-020 must replace it with a
+real count. `POST` accepts `{name, description?}` and derives `workspace_id`
+server-side; a client-supplied id is rejected by `deny_unknown_fields`. `PUT`
+accepts `{name?, description?, expected_revision}`: an omitted field keeps the
+stored value, an explicit null `description` clears it, and an explicit null
+`name` is 422 `invalid_data`. `expected_revision` is required and never
+nullable; a stale value is 409 `revision_conflict` and is never retried inside
+the request. Names are trimmed to 1-64 Unicode code points, unique
+case-insensitively, and descriptions stay within 500 code points.
+
+The designated default is deliberately not a payload field: the approved
+summary/detail payload has no default marker, and the marker only affects
+unscoped registration. Deleting the designated default removes the marker and
+creates no new default, so unscoped registration afterwards follows the
+sole-workspace rule or fails closed until a reassignment endpoint exists.
+
+Member-device pages follow the ADR envelope:
+
+```json
+{"devices":["...managed-device detail plus workspace_id, asset_id, added_at_ms..."],
+ "total":3,"page":{"limit":200,"cursor":null,"next_cursor":"wm1:ZGV2aWNlL0I","has_more":false}}
+```
+
+`limit` defaults to 200 and must be between 1 and 500 (`MAX_DEVICES_PAGE`); an
+out-of-range value is 422 `invalid_data` and an unparseable value is 400
+`invalid_query`. `cursor` is an opaque, versioned server value that encodes the
+last returned public device id, the same key the page is ordered by. A
+malformed, oversized or foreign-scheme cursor (including the pre-release
+`wd1:` router-id form) is 422 `invalid_data`; it is rejected, never
+reinterpreted. Legacy device ids that are not UUIDs (for example
+`legacy:device/001`) page normally because the cursor carries the id bytes
+verbatim.
+
+Pagination is keyset-based and stable for an unchanged dataset. It is **not** a
+snapshot across separate requests: concurrent membership insertion, deletion or
+movement can cause an entry to be skipped or repeated during a multi-page
+traversal. Clients must therefore treat a traversal as a best-effort walk and
+must not claim graph completeness from it. `has_more` is true exactly when
+`next_cursor` is present, `total` reports the true membership count at request
+time, and a page never claims to be complete. A cursor is not bound to a
+workspace; reusing one across workspaces continues at that key inside the
+requested workspace and never returns another workspace's entries. Deleted and
+history-only identities never appear as members: membership exists only for
+managed routers, the tombstone removes it, and the detail read is filtered to
+live managed rows.
+
+The page query reads only the requested workspace's membership index, probes
+`routers` by primary key, and orders the resulting row set (bounded by that
+workspace's member count) by the public id; the response is always `LIMIT`
+bounded and no page scans the global device table. The bounded device detail is
+loaded with one statement for the page and one batched secret-existence
+statement, so credential presence never costs a query per device.
+
+Movement (`PUT .../devices/{device_id}`) takes an empty `{}` body, is idempotent
+for the same target, and reuses the RV-017 transaction. It preserves the device
+id, configuration, encrypted credential, runtime generation, worker readiness and
+traffic history; it never restarts a worker and never recreates the identity.
+v9 has no topology tables, so no `device_has_links` guard and no layout cleanup
+run here; RV-020 must extend the same transaction with the link guard and the
+source-workspace layout-node deletion.
+
+| Status | Codes | Cause |
+| --- | --- | --- |
+| 400 | `invalid_query`, `invalid_path`, `invalid_json` | unparseable query value, malformed or oversized `workspace_id` path segment, undecodable path, malformed body |
+| 403 | `forbidden` | viewer mutation, missing CSRF token, foreign Origin |
+| 404 | `not_found` | unknown workspace or unknown device |
+| 409 | `workspace_name_conflict`, `workspace_not_empty`, `workspace_limit_reached`, `revision_conflict`, `workspace_required`, `not_managed` | lifecycle, admission and CAS conflicts (`workspace_not_empty` includes the member count) |
+| 410 | `gone` | tombstoned device on the membership route |
+| 422 | `invalid_data`, `invalid_json` | validation, unknown request fields, unknown `workspace_id` at registration, out-of-range limit, malformed cursor, explicit null on a required field |
+
+`WorkspaceError::Verification` (a managed router without exactly one membership)
+and every other internal failure map to a sanitized 500 `internal_error`; SQL,
+credential and verification details never reach the client.
+
+The pre-existing `GET /api/managed-devices` stays a complete, unpaged array. The
+RV-016 contract leaves that route unchanged, and the array shape cannot grow
+pagination without breaking existing consumers, so RV-018 records it as a
+deliberate, documented exception; every new workspace-scoped list is bounded.
+`GET /api/managed-devices/{device_id}` and the device entries in both lists gain
+additive `workspace_id` and `asset_id` (`asset_id` stays null until RV-020), and
+`POST /api/managed-devices` gains the optional `workspace_id`; no existing field
+is renamed, removed or reinterpreted.
+
+Not implemented in this milestone: the frontend Workspace API client (RV-019),
+Workspace frontend routing and navigation, NetworkAsset, port, topology-link,
+layout and overview routes, per-workspace authorization, and any change to
+managed-device identity or monitoring.
 
 Multi-device operation is unchanged: managed-device CRUD and deletion, one
 worker per managed device, device-scoped traffic history and terminals, and
@@ -814,8 +923,8 @@ worker per managed device, device-scoped traffic history and terminals, and
 unscoped stream; `/ws` is unregistered and returns 404. The v9 upgrade is
 additive, so the R0/R1/R2 rollback rules above still apply, and an older binary
 must never open a v9 database. Workspace and topology contracts are specified in
-[the RV-016 ADR](architecture/workspace-topology-adr.md); only the v9 Workspace
-persistence and membership portions are implemented.
+[the RV-016 ADR](architecture/workspace-topology-adr.md); the v9 Workspace
+persistence, membership and HTTP API portions are implemented.
 
 Do not manually advance `user_version`, edit the completion record, insert
 device config rows, or insert or delete `workspace_devices` rows outside the

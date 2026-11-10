@@ -32,6 +32,24 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(api::system::config_info).put(api::system::update_config),
         )
         .route(
+            "/api/workspaces",
+            get(api::workspaces::list_workspaces).post(api::workspaces::create_workspace),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}",
+            get(api::workspaces::get_workspace)
+                .put(api::workspaces::update_workspace)
+                .delete(api::workspaces::delete_workspace),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/devices",
+            get(api::workspaces::list_workspace_devices),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/devices/{device_id}",
+            put(api::workspaces::move_workspace_device),
+        )
+        .route(
             "/api/managed-devices",
             get(api::managed_devices::list_devices).post(api::managed_devices::register_device),
         )
@@ -140,6 +158,8 @@ mod tests {
 
     const PUBLIC_ORIGIN: &str = "https://routerview.test";
     const PASSWORD: &str = "correct horse battery staple";
+    /// Syntactically valid UUID that no test workspace uses.
+    const UNKNOWN_WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
 
     struct TestSetupServer {
         base_url: String,
@@ -2932,5 +2952,1458 @@ mod tests {
             WsMessage::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1008),
             other => panic!("binary client messages must close the socket: {other:?}"),
         }
+    }
+
+    async fn response_json(response: reqwest::Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        let value = if text.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&text).expect("JSON response body")
+        };
+        (status, value)
+    }
+
+    async fn send_api_json(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        method: reqwest::Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = mutation(client, server, session, method, path)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        response_json(response).await
+    }
+
+    async fn send_without_body(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        method: reqwest::Method,
+        path: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = mutation(client, server, session, method, path)
+            .send()
+            .await
+            .unwrap();
+        response_json(response).await
+    }
+
+    fn workspace_id_by_name(server: &TestSetupServer, name: &str) -> String {
+        server
+            .state
+            .traffic_db
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .find(|workspace| workspace.name == name)
+            .unwrap_or_else(|| panic!("workspace {name} must exist"))
+            .workspace_id
+    }
+
+    async fn create_workspace(
+        client: &reqwest::Client,
+        server: &TestSetupServer,
+        session: &TestSession,
+        name: &str,
+    ) -> serde_json::Value {
+        let (status, body) = send_api_json(
+            client,
+            server,
+            session,
+            reqwest::Method::POST,
+            "/api/workspaces",
+            json!({"name": name}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_crud_enforces_names_revisions_and_bounds() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        // The v9 baseline exposes exactly one workspace; listing never selects one.
+        let (status, list) = get_json(&client, &server, &admin, "/api/workspaces").await;
+        assert_eq!(status, StatusCode::OK);
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "Default");
+        assert_eq!(list[0]["revision"], 0);
+        assert_eq!(list[0]["device_count"], 0);
+        assert_eq!(list[0]["asset_count"], 0);
+        assert!(list[0]["description"].is_null());
+        assert!(list[0]["workspace_id"].as_str().unwrap().len() >= 32);
+        assert!(list[0]["created_at_ms"].is_number());
+
+        let (status, created) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/workspaces",
+            json!({"name": "  Branch  ", "description": "lab"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["name"], "Branch");
+        assert_eq!(created["description"], "lab");
+        assert_eq!(created["revision"], 0);
+        assert_eq!(created["device_count"], 0);
+        let branch_id = created["workspace_id"].as_str().unwrap().to_string();
+
+        // Duplicate names conflict case-insensitively.
+        let (status, body) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/workspaces",
+            json!({"name": "branch"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "workspace_name_conflict");
+
+        for invalid in [
+            json!({"name": "   "}),
+            json!({"name": "x".repeat(65)}),
+            json!({"name": "Long", "description": "y".repeat(501)}),
+        ] {
+            let (status, body) = send_api_json(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::POST,
+                "/api/workspaces",
+                invalid.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+            assert_eq!(body["error"]["code"], "invalid_data");
+        }
+
+        // Server-generated identities are not accepted in request bodies.
+        let (status, body) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/workspaces",
+            json!({"name": "Injected", "workspace_id": "chosen"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "invalid_json");
+
+        let branch_path = format!("/api/workspaces/{branch_id}");
+        let (status, updated) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &branch_path,
+            json!({"name": "Branch office", "expected_revision": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["revision"], 1);
+        assert_eq!(updated["description"], "lab");
+
+        // An explicit null clears the description and keeps other metadata.
+        let (status, cleared) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &branch_path,
+            json!({"description": null, "expected_revision": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert!(cleared["description"].is_null());
+        assert_eq!(cleared["name"], "Branch office");
+        assert_eq!(cleared["revision"], 2);
+
+        let (status, body) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &branch_path,
+            json!({"name": "Stale", "expected_revision": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "revision_conflict");
+
+        // `name` is required on create, so an explicit null is invalid.
+        let (status, body) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &branch_path,
+            json!({"name": null, "expected_revision": 2}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "invalid_data");
+
+        let (status, _) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/workspaces/{UNKNOWN_WORKSPACE}"),
+            json!({"name": "Ghost", "expected_revision": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, detail) = get_json(&client, &server, &admin, &branch_path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["name"], "Branch office");
+        assert_eq!(detail["revision"], 2);
+
+        let (status, _) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{UNKNOWN_WORKSPACE}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Listing is deterministic and case-insensitively ordered.
+        let (_, list) = get_json(&client, &server, &admin, "/api/workspaces").await;
+        let names = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["Branch office", "Default"]);
+
+        let delete_path = format!("{branch_path}?expected_revision=99");
+        let (status, body) = send_without_body(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &delete_path,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "revision_conflict");
+
+        let (status, body) = send_without_body(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &branch_path,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid_query");
+
+        let delete_path = format!("{branch_path}?expected_revision=2");
+        let (status, _) = send_without_body(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &delete_path,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = get_json(&client, &server, &admin, &branch_path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_creation_admits_at_most_the_documented_limit() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        // The v9 Default workspace counts toward the admission limit.
+        for index in 0..63 {
+            create_workspace(&client, &server, &admin, &format!("Workspace {index}")).await;
+        }
+        let (status, body) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/workspaces",
+            json!({"name": "Overflow"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "workspace_limit_reached");
+
+        let (_, list) = get_json(&client, &server, &admin, "/api/workspaces").await;
+        assert_eq!(list.as_array().unwrap().len(), 64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_deletion_requires_an_empty_workspace() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let default_id = workspace_id_by_name(&server, "Default");
+        register(&client, &server, &admin, "192.0.2.90").await;
+
+        let (status, body) = send_without_body(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/workspaces/{default_id}?expected_revision=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "workspace_not_empty");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains('1'),
+            "{body}"
+        );
+        // Rejection changed nothing: the workspace and its default marker stay.
+        assert!(server
+            .state
+            .traffic_db
+            .default_workspace()
+            .unwrap()
+            .is_some());
+
+        let spare = create_workspace(&client, &server, &admin, "Spare").await;
+        let spare_id = spare["workspace_id"].as_str().unwrap();
+        let (status, _) = send_without_body(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/workspaces/{spare_id}?expected_revision=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Deleting an empty workspace leaves the managed device untouched.
+        let (status, devices) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(devices["total"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_device_directory_is_scoped_bounded_and_paged() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let default_id = workspace_id_by_name(&server, "Default");
+        let branch = create_workspace(&client, &server, &admin, "Branch").await;
+        let branch_id = branch["workspace_id"].as_str().unwrap().to_string();
+
+        let mut device_ids = Vec::new();
+        for host in ["192.0.2.101", "192.0.2.102", "192.0.2.103"] {
+            let detail = register(&client, &server, &admin, host).await;
+            device_ids.push(detail["device_id"].as_str().unwrap().to_string());
+        }
+
+        let (status, page) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["page"]["limit"], 200);
+        // The list projection reports the same membership counts.
+        let (_, list) = get_json(&client, &server, &admin, "/api/workspaces").await;
+        let summaries = list.as_array().unwrap();
+        let default_summary = summaries
+            .iter()
+            .find(|entry| entry["workspace_id"] == default_id.as_str())
+            .unwrap();
+        let branch_summary = summaries
+            .iter()
+            .find(|entry| entry["workspace_id"] == branch_id.as_str())
+            .unwrap();
+        assert_eq!(default_summary["device_count"], 3);
+        assert_eq!(branch_summary["device_count"], 0);
+        assert_eq!(page["page"]["has_more"], false);
+        assert!(page["page"]["cursor"].is_null());
+        assert!(page["page"]["next_cursor"].is_null());
+        let mut expected = device_ids.clone();
+        expected.sort();
+        let devices = page["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 3);
+        // Pages are ordered by the public device id, not registration order.
+        assert_eq!(
+            devices
+                .iter()
+                .map(|device| device["device_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(devices[0]["workspace_id"], default_id.as_str());
+        assert!(devices[0]["asset_id"].is_null());
+        assert!(devices[0]["added_at_ms"].is_number());
+        assert_eq!(devices[0]["lifecycle"], "managed");
+        assert_eq!(devices[0]["config_revision"], 0);
+
+        // A workspace is never inferred from another workspace's membership.
+        let (status, empty) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{branch_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["total"], 0);
+        assert!(empty["devices"].as_array().unwrap().is_empty());
+
+        let (status, _) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{UNKNOWN_WORKSPACE}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, first) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices?limit=2"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let first_ids = first["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|device| device["device_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(first_ids, expected[..2].to_vec());
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["page"]["has_more"], true);
+        let cursor = first["page"]["next_cursor"].as_str().unwrap().to_string();
+        assert!(cursor.starts_with("wm1:"));
+        assert!(first["page"]["cursor"].is_null());
+
+        let (status, second) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices?limit=2&cursor={cursor}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let remaining = second["devices"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["device_id"], expected[2].as_str());
+        assert_eq!(second["page"]["has_more"], false);
+        assert!(second["page"]["next_cursor"].is_null());
+        assert_eq!(second["page"]["cursor"], cursor.as_str());
+
+        for (query, expected_status) in [
+            ("?limit=0", StatusCode::UNPROCESSABLE_ENTITY),
+            ("?limit=501", StatusCode::UNPROCESSABLE_ENTITY),
+            ("?limit=abc", StatusCode::BAD_REQUEST),
+            ("?cursor=bogus", StatusCode::UNPROCESSABLE_ENTITY),
+            ("?cursor=wm1:", StatusCode::UNPROCESSABLE_ENTITY),
+            ("?cursor=wm1:!!", StatusCode::UNPROCESSABLE_ENTITY),
+            // The pre-release router-id cursor scheme is rejected, not
+            // reinterpreted as a device id.
+            ("?cursor=wd1:1f", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let (status, _) = get_json(
+                &client,
+                &server,
+                &admin,
+                &format!("/api/workspaces/{default_id}/devices{query}"),
+            )
+            .await;
+            assert_eq!(status, expected_status, "{query}");
+        }
+    }
+
+    fn page_device_ids(body: &serde_json::Value) -> Vec<String> {
+        body["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|device| device["device_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_member_paging_orders_by_public_id_across_cursors() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let default_id = workspace_id_by_name(&server, "Default");
+        let branch = create_workspace(&client, &server, &admin, "Branch").await;
+        let branch_id = branch["workspace_id"].as_str().unwrap().to_string();
+
+        let mut ids = Vec::new();
+        for host in ["192.0.2.150", "192.0.2.151", "192.0.2.152", "192.0.2.153"] {
+            let detail = register(&client, &server, &admin, host).await;
+            ids.push(detail["device_id"].as_str().unwrap().to_string());
+        }
+        ids.sort();
+
+        let (status, first) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices?limit=2"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page_device_ids(&first), ids[..2].to_vec());
+        assert_eq!(first["page"]["has_more"], true);
+        let cursor = first["page"]["next_cursor"].as_str().unwrap().to_string();
+
+        // One member below and one above the cursor key move to Branch.
+        for device_id in [&ids[0], &ids[3]] {
+            let (status, _) = send_api_json(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::PUT,
+                &format!("/api/workspaces/{branch_id}/devices/{device_id}"),
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        // The Default cursor continues at that public key inside Branch and
+        // never leaks Default's entries; the entry below the key is skipped.
+        let (status, scoped) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{branch_id}/devices?cursor={cursor}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page_device_ids(&scoped), vec![ids[3].clone()]);
+        assert_eq!(scoped["page"]["cursor"], cursor.as_str());
+        assert_eq!(scoped["page"]["has_more"], false);
+
+        // A cursor from Default is valid but not tied to that workspace.
+        let (status, branch_page) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{branch_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page_device_ids(&branch_page),
+            vec![ids[0].clone(), ids[3].clone()]
+        );
+        assert_eq!(branch_page["total"], 2);
+
+        // Continuing Default now skips the member that moved away.
+        let (status, second) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices?limit=2&cursor={cursor}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page_device_ids(&second), vec![ids[2].clone()]);
+        assert_eq!(second["page"]["has_more"], false);
+
+        // Empty workspaces are complete empty pages.
+        let empty = create_workspace(&client, &server, &admin, "Empty").await;
+        let empty_id = empty["workspace_id"].as_str().unwrap();
+        let (status, page) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{empty_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 0);
+        assert!(page["devices"].as_array().unwrap().is_empty());
+        assert_eq!(page["page"]["has_more"], false);
+        assert!(page["page"]["next_cursor"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_movement_across_a_cursor_boundary_does_not_repeat_entries() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let default_id = workspace_id_by_name(&server, "Default");
+        let branch = create_workspace(&client, &server, &admin, "Branch").await;
+        let branch_id = branch["workspace_id"].as_str().unwrap().to_string();
+
+        let mut ids = Vec::new();
+        for host in [
+            "192.0.2.160",
+            "192.0.2.161",
+            "192.0.2.162",
+            "192.0.2.163",
+            "192.0.2.164",
+        ] {
+            let detail = register(&client, &server, &admin, host).await;
+            ids.push(detail["device_id"].as_str().unwrap().to_string());
+        }
+        ids.sort();
+
+        let (_, first) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices?limit=2"),
+        )
+        .await;
+        let seen = page_device_ids(&first);
+        assert_eq!(seen, ids[..2].to_vec());
+        let cursor = first["page"]["next_cursor"].as_str().unwrap().to_string();
+
+        // Move a member that sorts after the cursor while page two is fetched.
+        // Both interleavings are legal: the moved member may or may not be
+        // observed, but it must never be duplicated.
+        let move_path = format!("/api/workspaces/{branch_id}/devices/{}", ids[4]);
+        let page_path = format!("/api/workspaces/{default_id}/devices?limit=2&cursor={cursor}");
+        let moved = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &move_path,
+            json!({}),
+        );
+        let page = get_json(&client, &server, &admin, &page_path);
+        let (moved, page) = tokio::join!(moved, page);
+        assert_eq!(moved.0, StatusCode::OK);
+        assert_eq!(page.0, StatusCode::OK);
+
+        let mut traversal = seen;
+        traversal.extend(page_device_ids(&page.1));
+        let mut unique = traversal.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), traversal.len(), "no entry may repeat");
+        let mut sorted = traversal.clone();
+        sorted.sort();
+        assert_eq!(traversal, sorted, "each page is ordered by public id");
+
+        // Repeat the traversal after the movement settles: entries that left
+        // the workspace are never returned again.
+        let mut settled = Vec::new();
+        let mut cursor = None::<String>;
+        let mut total_pages = 0;
+        loop {
+            let path = match &cursor {
+                Some(cursor) => {
+                    format!("/api/workspaces/{default_id}/devices?limit=2&cursor={cursor}")
+                }
+                None => format!("/api/workspaces/{default_id}/devices?limit=2"),
+            };
+            let (status, page) = get_json(&client, &server, &admin, &path).await;
+            assert_eq!(status, StatusCode::OK);
+            settled.extend(page_device_ids(&page));
+            total_pages += 1;
+            assert!(total_pages <= 5, "pagination must terminate");
+            match page["page"]["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
+        }
+        assert_eq!(settled, ids[..4].to_vec());
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .workspace_for_device(&ids[4])
+                .unwrap()
+                .unwrap()
+                .workspace_id,
+            branch_id
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_path_ids_require_uuid_syntax() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let default_id = workspace_id_by_name(&server, "Default");
+        let detail = register(&client, &server, &admin, "192.0.2.170").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+
+        let malformed = vec![
+            "not-a-uuid".to_string(),
+            "a".repeat(64),
+            "x".repeat(4096),
+            "%FF".to_string(),
+        ];
+        for raw in &malformed {
+            for (method, path, body) in [
+                (reqwest::Method::GET, format!("/api/workspaces/{raw}"), None),
+                (
+                    reqwest::Method::GET,
+                    format!("/api/workspaces/{raw}/devices"),
+                    None,
+                ),
+                (
+                    reqwest::Method::PUT,
+                    format!("/api/workspaces/{raw}"),
+                    Some(json!({"expected_revision": 0})),
+                ),
+                (
+                    reqwest::Method::DELETE,
+                    format!("/api/workspaces/{raw}?expected_revision=0"),
+                    None,
+                ),
+                (
+                    reqwest::Method::PUT,
+                    format!("/api/workspaces/{raw}/devices/{device_id}"),
+                    Some(json!({})),
+                ),
+            ] {
+                let request = mutation(&client, &server, &admin, method, &path);
+                let response = match body {
+                    Some(body) => request.json(&body).send().await.unwrap(),
+                    None => request.send().await.unwrap(),
+                };
+                let (status, body) = response_json(response).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+                assert_eq!(body["error"]["code"], "invalid_path", "{path}");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(!message.contains(raw.as_str()), "the id must not echo");
+            }
+        }
+
+        // Syntactically valid but unknown identifiers stay 404.
+        let unknown = "11111111-1111-4111-8111-111111111111";
+        for path in [
+            format!("/api/workspaces/{unknown}"),
+            format!("/api/workspaces/{unknown}/devices"),
+        ] {
+            let (status, body) = get_json(&client, &server, &admin, &path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body["error"]["code"], "not_found");
+        }
+        for (method, path, body) in [
+            (
+                reqwest::Method::PUT,
+                format!("/api/workspaces/{unknown}"),
+                Some(json!({"expected_revision": 0})),
+            ),
+            (
+                reqwest::Method::DELETE,
+                format!("/api/workspaces/{unknown}?expected_revision=0"),
+                None,
+            ),
+            (
+                reqwest::Method::PUT,
+                format!("/api/workspaces/{unknown}/devices/{device_id}"),
+                Some(json!({})),
+            ),
+        ] {
+            let request = mutation(&client, &server, &admin, method, &path);
+            let response = match body {
+                Some(body) => request.json(&body).send().await.unwrap(),
+                None => request.send().await.unwrap(),
+            };
+            let (status, body) = response_json(response).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body["error"]["code"], "not_found", "{path}");
+        }
+
+        // Device identifiers keep their legacy, non-UUID form: an unknown
+        // device under a valid workspace is 404, not 400.
+        let (status, body) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/workspaces/{default_id}/devices/legacy:device/001"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+
+        // An empty segment is not a routable workspace id; the collection path
+        // never coerces a trailing empty segment into an identifier.
+        let (status, body) = {
+            let response = authed(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::GET,
+                "/api/workspaces/",
+            )
+            .send()
+            .await
+            .unwrap();
+            response_json(response).await
+        };
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+
+        // Authentication is still decided before path validation.
+        let response = client
+            .get(format!("{}/api/workspaces/not-a-uuid", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn device_movement_is_idempotent_and_preserves_identity_and_runtime() {
+        use tokio::sync::Semaphore;
+
+        // A parked connector keeps readiness deterministic across the move.
+        let gate = Arc::new(Semaphore::new(0));
+        let connector: crate::poller::worker::BackendConnector = {
+            let gate = gate.clone();
+            Arc::new(move |_config| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    let _permit = gate.acquire().await;
+                    Err(crate::error::AppError::RouterUnreachable)
+                })
+            })
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(connector).await;
+        let admin = setup_admin(&client, &server, &token).await;
+
+        let default_id = workspace_id_by_name(&server, "Default");
+        let branch = create_workspace(&client, &server, &admin, "Branch").await;
+        let branch_id = branch["workspace_id"].as_str().unwrap().to_string();
+        let other = create_workspace(&client, &server, &admin, "Other").await;
+        let other_id = other["workspace_id"].as_str().unwrap().to_string();
+
+        let detail = register(&client, &server, &admin, "192.0.2.110").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        let config_path = format!("/api/managed-devices/{device_id}/config");
+        let (_, before_config) = get_json(&client, &server, &admin, &config_path).await;
+        let before_router_id = server
+            .state
+            .traffic_db
+            .find_managed_device(&device_id)
+            .unwrap()
+            .unwrap()
+            .router_id;
+        let before_generation = server
+            .state
+            .traffic_db
+            .managed_device_runtime(&device_id)
+            .unwrap()
+            .unwrap()
+            .runtime_generation;
+        let before_readiness = server
+            .state
+            .device_coordinator
+            .readiness_for(&device_id)
+            .expect("a managed device has readiness");
+        assert_eq!(
+            before_readiness.state,
+            crate::poller::PollReadinessState::Starting
+        );
+
+        let move_path = format!("/api/workspaces/{branch_id}/devices/{device_id}");
+        let (status, moved) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &move_path,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        assert_eq!(moved["workspace_id"], branch_id.as_str());
+        assert_eq!(moved["device_id"], device_id.as_str());
+
+        // Same-target movement stays idempotent.
+        let (status, _) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &move_path,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, source) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices"),
+        )
+        .await;
+        assert_eq!(source["total"], 0);
+        let (_, target) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{branch_id}/devices"),
+        )
+        .await;
+        assert_eq!(target["total"], 1);
+        assert_eq!(target["devices"][0]["device_id"], device_id.as_str());
+        assert_eq!(target["devices"][0]["workspace_id"], branch_id.as_str());
+
+        // Identity, configuration, credential, generation and readiness survive.
+        let (status, after) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after["workspace_id"], branch_id.as_str());
+        assert_eq!(after["lifecycle"], "managed");
+        assert_eq!(after["config_revision"], before_config["revision"]);
+        let (_, after_config) = get_json(&client, &server, &admin, &config_path).await;
+        assert_eq!(after_config["revision"], before_config["revision"]);
+        assert_eq!(after_config["router_host"], before_config["router_host"]);
+        assert_eq!(after_config["password_set"], true);
+        // The worker keeps its readiness entry and has not been recreated.
+        assert_eq!(after["readiness"], detail["readiness"]);
+        let after_readiness = server
+            .state
+            .device_coordinator
+            .readiness_for(&device_id)
+            .expect("the moved device keeps its worker readiness");
+        assert_eq!(after_readiness, before_readiness);
+        let after_row = server
+            .state
+            .traffic_db
+            .find_managed_device(&device_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_row.router_id, before_router_id);
+        assert_eq!(after_row.workspace_id.as_deref(), Some(branch_id.as_str()));
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .managed_device_runtime(&device_id)
+                .unwrap()
+                .unwrap()
+                .runtime_generation,
+            before_generation
+        );
+        let slot = crate::secrets::device_password_slot(&device_id);
+        let secrets: i64 = server
+            .state
+            .traffic_db
+            .test_connection()
+            .query_row(
+                "SELECT count(*) FROM encrypted_secrets WHERE name=?1",
+                [&slot],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(secrets, 1);
+        let samples: i64 = server
+            .state
+            .traffic_db
+            .test_connection()
+            .query_row(
+                "SELECT count(*) FROM traffic_samples WHERE router_id=?1",
+                [before_router_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(samples, 0);
+
+        // Unknown targets, unknown devices and smuggled fields are rejected.
+        let (status, _) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/workspaces/{UNKNOWN_WORKSPACE}/devices/{device_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/workspaces/{branch_id}/devices/unknown-device"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &move_path,
+            json!({"workspace_id": other_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // The rejected request left the membership in the target workspace.
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .workspace_for_device(&device_id)
+                .unwrap()
+                .unwrap()
+                .workspace_id,
+            branch_id
+        );
+
+        // Concurrent moves serialize: both succeed and exactly one scope owns it.
+        let branch_move_path = format!("/api/workspaces/{branch_id}/devices/{device_id}");
+        let other_move_path = format!("/api/workspaces/{other_id}/devices/{device_id}");
+        let first = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &branch_move_path,
+            json!({}),
+        );
+        let second = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &other_move_path,
+            json!({}),
+        );
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(second.0, StatusCode::OK);
+        let (_, branch_page) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{branch_id}/devices"),
+        )
+        .await;
+        let (_, other_page) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{other_id}/devices"),
+        )
+        .await;
+        assert_eq!(
+            branch_page["total"].as_u64().unwrap() + other_page["total"].as_u64().unwrap(),
+            1
+        );
+        let owned: i64 = server
+            .state
+            .traffic_db
+            .test_connection()
+            .query_row(
+                "SELECT count(*) FROM workspace_devices WHERE router_id=?1",
+                [before_router_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owned, 1);
+
+        gate.add_permits(1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn registration_workspace_selection_is_explicit_or_fails_closed() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let default_id = workspace_id_by_name(&server, "Default");
+
+        let mut explicit = registration_body("192.0.2.120");
+        explicit["workspace_id"] = json!(default_id);
+        let (status, detail) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            explicit,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        assert_eq!(detail["workspace_id"], default_id.as_str());
+
+        // An unknown or blank explicit id never falls back and writes nothing.
+        for invalid in ["missing-workspace", "   "] {
+            let mut body = registration_body("192.0.2.121");
+            body["workspace_id"] = json!(invalid);
+            let (status, body) = send_api_json(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::POST,
+                "/api/managed-devices",
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+            assert_eq!(body["error"]["code"], "invalid_data");
+        }
+        let (_, list) = get_json(&client, &server, &admin, "/api/managed-devices").await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+
+        // An explicit null behaves like omission and binds the designated default.
+        let mut null_scope = registration_body("192.0.2.122");
+        null_scope["workspace_id"] = serde_json::Value::Null;
+        let (status, detail) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            null_scope,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(detail["workspace_id"], default_id.as_str());
+
+        // A valid designated default still wins over the sole-workspace rule.
+        create_workspace(&client, &server, &admin, "Branch").await;
+        let (status, detail) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            registration_body("192.0.2.123"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(detail["workspace_id"], default_id.as_str());
+
+        // Zero workspaces fail closed; a sole workspace is unambiguous.
+        let (second_server, second_token) =
+            start_setup_server_with_connector(offline_connector()).await;
+        let second_admin = setup_admin(&client, &second_server, &second_token).await;
+        let second_default = workspace_id_by_name(&second_server, "Default");
+        let (status, _) = send_without_body(
+            &client,
+            &second_server,
+            &second_admin,
+            reqwest::Method::DELETE,
+            &format!("/api/workspaces/{second_default}?expected_revision=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(second_server
+            .state
+            .traffic_db
+            .default_workspace()
+            .unwrap()
+            .is_none());
+        let (status, list) =
+            get_json(&client, &second_server, &second_admin, "/api/workspaces").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.as_array().unwrap().is_empty());
+
+        let (status, body) = send_api_json(
+            &client,
+            &second_server,
+            &second_admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            registration_body("192.0.2.124"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "workspace_required");
+
+        let only = create_workspace(&client, &second_server, &second_admin, "Only").await;
+        let only_id = only["workspace_id"].as_str().unwrap().to_string();
+        let (status, detail) = send_api_json(
+            &client,
+            &second_server,
+            &second_admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            registration_body("192.0.2.125"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(detail["workspace_id"], only_id.as_str());
+
+        // Several workspaces without a default require an explicit selection.
+        let second = create_workspace(&client, &second_server, &second_admin, "Second").await;
+        let second_id = second["workspace_id"].as_str().unwrap().to_string();
+        let (status, body) = send_api_json(
+            &client,
+            &second_server,
+            &second_admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            registration_body("192.0.2.126"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "invalid_data");
+
+        let mut scoped = registration_body("192.0.2.127");
+        scoped["workspace_id"] = json!(second_id);
+        let (status, detail) = send_api_json(
+            &client,
+            &second_server,
+            &second_admin,
+            reqwest::Method::POST,
+            "/api/managed-devices",
+            scoped,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        assert_eq!(detail["workspace_id"], second_id.as_str());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workspace_routes_require_a_session_admin_role_origin_and_csrf() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let default_id = workspace_id_by_name(&server, "Default");
+        let paths = [
+            (reqwest::Method::GET, "/api/workspaces".to_string()),
+            (
+                reqwest::Method::GET,
+                format!("/api/workspaces/{default_id}"),
+            ),
+            (
+                reqwest::Method::GET,
+                format!("/api/workspaces/{default_id}/devices"),
+            ),
+            (reqwest::Method::POST, "/api/workspaces".to_string()),
+            (
+                reqwest::Method::PUT,
+                format!("/api/workspaces/{default_id}"),
+            ),
+            (
+                reqwest::Method::DELETE,
+                format!("/api/workspaces/{default_id}?expected_revision=0"),
+            ),
+            (
+                reqwest::Method::PUT,
+                format!("/api/workspaces/{default_id}/devices/unknown-device"),
+            ),
+        ];
+        for (method, path) in paths {
+            let response = client
+                .request(method, format!("{}{path}", server.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        let admin = setup_admin(&client, &server, &token).await;
+        let detail = register(&client, &server, &admin, "192.0.2.130").await;
+        let device_id = detail["device_id"].as_str().unwrap();
+
+        let missing_csrf = authed(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::POST,
+            "/api/workspaces",
+        )
+        .json(&json!({"name": "NoCSRF"}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        let foreign_origin = client
+            .post(format!("{}/api/workspaces", server.base_url))
+            .header(header::COOKIE, &admin.cookie)
+            .header(header::ORIGIN, "https://evil.example")
+            .header("x-csrf-token", &admin.csrf)
+            .json(&json!({"name": "Evil"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+
+        let viewer = viewer_session(&client, &server, &admin).await;
+        let (status, list) = get_json(&client, &server, &viewer, "/api/workspaces").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let (status, _) = get_json(
+            &client,
+            &server,
+            &viewer,
+            &format!("/api/workspaces/{default_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        for (method, path, body) in [
+            (
+                reqwest::Method::POST,
+                "/api/workspaces".to_string(),
+                Some(json!({"name": "Viewer"})),
+            ),
+            (
+                reqwest::Method::PUT,
+                format!("/api/workspaces/{default_id}"),
+                Some(json!({"name": "Viewer", "expected_revision": 0})),
+            ),
+            (
+                reqwest::Method::DELETE,
+                format!("/api/workspaces/{default_id}?expected_revision=0"),
+                None,
+            ),
+            (
+                reqwest::Method::PUT,
+                format!("/api/workspaces/{default_id}/devices/{device_id}"),
+                Some(json!({})),
+            ),
+        ] {
+            let request = mutation(&client, &server, &viewer, method, &path);
+            let response = match body {
+                Some(body) => request.json(&body).send().await.unwrap(),
+                None => request.send().await.unwrap(),
+            };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+
+        // Malformed bodies and paths stay in the shared error envelope.
+        let (status, body) = {
+            let response = mutation(
+                &client,
+                &server,
+                &admin,
+                reqwest::Method::POST,
+                "/api/workspaces",
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .unwrap();
+            response_json(response).await
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid_json");
+
+        // Denied mutations changed neither membership nor workspace metadata.
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .workspace_for_device(device_id)
+                .unwrap()
+                .unwrap()
+                .workspace_id,
+            default_id
+        );
+        assert_eq!(
+            server
+                .state
+                .traffic_db
+                .get_workspace(&default_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tombstoned_devices_leave_no_membership_scope() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (server, token) = start_setup_server_with_connector(offline_connector()).await;
+        let admin = setup_admin(&client, &server, &token).await;
+        let default_id = workspace_id_by_name(&server, "Default");
+
+        let detail = register(&client, &server, &admin, "192.0.2.140").await;
+        let device_id = detail["device_id"].as_str().unwrap().to_string();
+        let (status, _) = send_without_body(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::DELETE,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send_api_json(
+            &client,
+            &server,
+            &admin,
+            reqwest::Method::PUT,
+            &format!("/api/workspaces/{default_id}/devices/{device_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE);
+
+        let (status, page) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/workspaces/{default_id}/devices"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 0);
+        assert!(page["devices"].as_array().unwrap().is_empty());
+
+        let (_, deleted) = get_json(
+            &client,
+            &server,
+            &admin,
+            &format!("/api/managed-devices/{device_id}"),
+        )
+        .await;
+        assert_eq!(deleted["lifecycle"], "deleted");
+        assert!(deleted["workspace_id"].is_null());
+        assert!(deleted["asset_id"].is_null());
     }
 }

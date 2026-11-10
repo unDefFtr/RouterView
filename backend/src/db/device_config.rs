@@ -47,6 +47,9 @@ pub struct ManagedDeviceRow {
     pub host: Option<String>,
     pub username: Option<String>,
     pub password_set: bool,
+    /// Owning workspace from the v9 membership row. The tombstone removes the
+    /// membership, so a deleted identity reports `None`.
+    pub workspace_id: Option<String>,
 }
 
 /// Admission result for a device-scoped realtime subscription: the integer
@@ -145,61 +148,106 @@ fn load_config_row(
     .optional()
 }
 
+const MANAGED_ROW_COLUMNS: &str =
+    "r.id,r.internal_uuid,r.display_name,r.hardware_identity,r.management_state,
+     r.deleted_at_ms,c.revision,c.poll_interval_secs,c.onboarding_state,c.host,c.username,
+     w.workspace_id";
+
+const MANAGED_ROW_SOURCE: &str = "FROM routers r
+     LEFT JOIN managed_device_config c ON c.router_id=r.id
+     LEFT JOIN workspace_devices wd ON wd.router_id=r.id
+     LEFT JOIN workspaces w ON w.id=wd.workspace_id";
+
+const LIVE_MANAGED_ROW: &str = "r.management_state='managed' AND r.deleted_at_ms IS NULL";
+
+fn map_managed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedDeviceRow> {
+    Ok(ManagedDeviceRow {
+        router_id: r.get(0)?,
+        device_id: r.get(1)?,
+        display_name: r.get(2)?,
+        hardware_identity: r.get(3)?,
+        management_state: r.get(4)?,
+        deleted_at_ms: r.get(5)?,
+        config_revision: r
+            .get::<_, Option<i64>>(6)?
+            .and_then(|value| u64::try_from(value).ok()),
+        poll_interval_secs: r
+            .get::<_, Option<i64>>(7)?
+            .and_then(|value| u64::try_from(value).ok()),
+        onboarding_state: r.get(8)?,
+        host: r.get(9)?,
+        username: r.get(10)?,
+        password_set: false,
+        workspace_id: r.get(11)?,
+    })
+}
+
+/// Largest parameter list used by one secret-existence statement. The
+/// Workspace page is bounded by `MAX_WORKSPACE_DEVICES_PAGE` (500), so its
+/// detail load is always a single batched statement; the unbounded global
+/// registry list is chunked at the same bound.
+const SECRET_EXISTENCE_CHUNK: usize = 500;
+
+/// Resolves `password_set` for a bounded set of rows with batched
+/// secret-existence statements instead of one query per device. Only slot names
+/// leave the database; no ciphertext or plaintext credential is read.
+fn fill_password_flags(
+    conn: &Connection,
+    rows: &mut [ManagedDeviceRow],
+) -> Result<(), rusqlite::Error> {
+    let mut slots = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        if row.management_state == "managed" {
+            slots.push((index, device_password_slot(&row.device_id)));
+        }
+    }
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut present = std::collections::HashSet::with_capacity(slots.len());
+    for chunk in slots.chunks(SECRET_EXISTENCE_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut statement = conn.prepare(&format!(
+            "SELECT name FROM encrypted_secrets WHERE name IN ({placeholders})"
+        ))?;
+        present.extend(
+            statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|(_, slot)| slot)),
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    for (index, slot) in slots {
+        rows[index].password_set = present.contains(&slot);
+    }
+    Ok(())
+}
+
 fn select_managed_row(
     conn: &Connection,
     filter_managed: bool,
     device_id: Option<&str>,
 ) -> Result<Vec<ManagedDeviceRow>, rusqlite::Error> {
-    let mut sql = String::from(
-        "SELECT r.id,r.internal_uuid,r.display_name,r.hardware_identity,r.management_state,
-                r.deleted_at_ms,c.revision,c.poll_interval_secs,c.onboarding_state,c.host,c.username
-         FROM routers r LEFT JOIN managed_device_config c ON c.router_id=r.id",
-    );
+    let mut sql = format!("SELECT {MANAGED_ROW_COLUMNS} {MANAGED_ROW_SOURCE}");
     match (filter_managed, device_id) {
-        (true, _) => {
-            sql.push_str(" WHERE r.management_state='managed' AND r.deleted_at_ms IS NULL")
-        }
+        (true, _) => sql.push_str(&format!(" WHERE {LIVE_MANAGED_ROW}")),
         (false, Some(_)) => sql.push_str(" WHERE r.internal_uuid=?1"),
         (false, None) => {}
     }
     sql.push_str(" ORDER BY r.id");
 
     let mut stmt = conn.prepare(&sql)?;
-    let map_row = |r: &rusqlite::Row<'_>| -> Result<ManagedDeviceRow, rusqlite::Error> {
-        Ok(ManagedDeviceRow {
-            router_id: r.get(0)?,
-            device_id: r.get(1)?,
-            display_name: r.get(2)?,
-            hardware_identity: r.get(3)?,
-            management_state: r.get(4)?,
-            deleted_at_ms: r.get(5)?,
-            config_revision: r
-                .get::<_, Option<i64>>(6)?
-                .and_then(|value| u64::try_from(value).ok()),
-            poll_interval_secs: r
-                .get::<_, Option<i64>>(7)?
-                .and_then(|value| u64::try_from(value).ok()),
-            onboarding_state: r.get(8)?,
-            host: r.get(9)?,
-            username: r.get(10)?,
-            password_set: false,
-        })
-    };
     let mut rows = match device_id {
-        Some(device_id) => stmt.query_map([device_id], map_row)?.collect::<Vec<_>>(),
-        None => stmt.query_map([], map_row)?.collect::<Vec<_>>(),
+        Some(device_id) => stmt
+            .query_map([device_id], map_managed_row)?
+            .collect::<Vec<_>>(),
+        None => stmt.query_map([], map_managed_row)?.collect::<Vec<_>>(),
     }
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
-    for row in &mut rows {
-        if row.management_state == "managed" {
-            row.password_set = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM encrypted_secrets WHERE name=?1)",
-                [device_password_slot(&row.device_id)],
-                |r| r.get(0),
-            )?;
-        }
-    }
+    fill_password_flags(conn, &mut rows)?;
     Ok(rows)
 }
 
@@ -267,6 +315,34 @@ impl TrafficDb {
         Ok(select_managed_row(&conn, false, Some(device_id))?
             .into_iter()
             .next())
+    }
+
+    /// Live managed-device detail rows for an already bounded set of internal
+    /// router ids, using the same projection as the global registry. The
+    /// workspace member page resolves its ordering and cursor first, so this
+    /// never scans beyond one page.
+    pub fn live_managed_device_rows(
+        &self,
+        router_ids: &[i64],
+    ) -> Result<Vec<ManagedDeviceRow>, rusqlite::Error> {
+        if router_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let placeholders = vec!["?"; router_ids.len()].join(",");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MANAGED_ROW_COLUMNS} {MANAGED_ROW_SOURCE}
+             WHERE {LIVE_MANAGED_ROW} AND r.id IN ({placeholders})
+             ORDER BY r.id"
+        ))?;
+        let mut rows = stmt
+            .query_map(rusqlite::params_from_iter(router_ids), map_managed_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        fill_password_flags(&conn, &mut rows)?;
+        Ok(rows)
     }
 
     /// One transaction creates the router binding, its configuration row, its

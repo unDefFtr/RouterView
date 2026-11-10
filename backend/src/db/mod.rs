@@ -31,7 +31,8 @@ pub(crate) mod workspaces;
 #[allow(unused_imports)]
 pub use workspaces::{
     Workspace, WorkspaceDevice, WorkspaceDevicePage, WorkspaceError, WorkspaceMetadataUpdate,
-    WorkspaceResult, DEFAULT_WORKSPACE_DEVICES_PAGE, MAX_WORKSPACES, MAX_WORKSPACE_DEVICES_PAGE,
+    WorkspaceResult, WorkspaceSummary, DEFAULT_WORKSPACE_DEVICES_PAGE, MAX_WORKSPACES,
+    MAX_WORKSPACE_DEVICES_PAGE,
 };
 
 #[allow(unused_imports)]

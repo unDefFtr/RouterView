@@ -65,6 +65,10 @@ pub struct RegisterManagedDeviceRequest {
     accept_invalid_certs: Option<BoolValue>,
     poll_interval_secs: Option<u64>,
     display_name: Option<String>,
+    /// Explicit owning workspace. Omitted or null uses the v9 implicit
+    /// resolution (designated default, then a sole workspace, else fail
+    /// closed); an explicit value never falls back.
+    workspace_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,7 +276,11 @@ fn readiness_body(
 }
 
 /// Managed-device detail. Deleted devices expose no configuration or readiness.
-fn detail_body(row: &ManagedDeviceRow, readiness: Option<PollReadiness>, now: Instant) -> Value {
+pub(crate) fn detail_body(
+    row: &ManagedDeviceRow,
+    readiness: Option<PollReadiness>,
+    now: Instant,
+) -> Value {
     let configured = row.config_revision.is_some()
         && row
             .host
@@ -293,6 +301,11 @@ fn detail_body(row: &ManagedDeviceRow, readiness: Option<PollReadiness>, now: In
         "config_revision": row.config_revision,
         "poll_interval_secs": row.poll_interval_secs,
         "deleted_at_ms": row.deleted_at_ms,
+        // The v9 membership row is the only workspace source; a tombstoned
+        // device has none.
+        "workspace_id": row.workspace_id,
+        // The managed asset arrives with the v10 schema (RV-020).
+        "asset_id": Value::Null,
         "readiness": if row.management_state == "deleted" {
             Value::Null
         } else {
@@ -423,7 +436,7 @@ pub async fn register_device(
         .map_err(|error| AppError::Secret(error.to_string()))?;
     let registration = state.traffic_db.register_managed_device(
         &device_id,
-        None,
+        body.workspace_id.as_deref(),
         display_name.as_deref(),
         &connection,
         &secret,

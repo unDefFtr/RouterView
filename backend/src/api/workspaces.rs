@@ -1,0 +1,379 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::{extract::State, http::StatusCode, Json};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::managed_devices::detail_body;
+use crate::db::device_config::ManagedDeviceRow;
+use crate::db::{
+    Workspace, WorkspaceError, WorkspaceMetadataUpdate, DEFAULT_WORKSPACE_DEVICES_PAGE,
+    MAX_WORKSPACE_DEVICES_PAGE,
+};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
+use crate::state::AppState;
+
+/// Member-device cursors are opaque, versioned and validated on decode. The
+/// payload is the last returned public device id, which is also the page
+/// ordering key. Pages are stable for an unchanged dataset but are not a
+/// snapshot across requests: concurrent membership insertion, deletion or
+/// movement can skip or repeat entries between pages. The `wm1:` prefix makes
+/// any other cursor scheme (including the pre-release `wd1:` form) invalid.
+const CURSOR_PREFIX: &str = "wm1:";
+/// Bounds the decode path before it allocates or parses anything.
+const CURSOR_MAX_LEN: usize = 512;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn encode_cursor(device_id: &str) -> String {
+    format!(
+        "{CURSOR_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(device_id.as_bytes())
+    )
+}
+
+fn decode_cursor(raw: &str) -> Result<String, AppError> {
+    let invalid = || AppError::InvalidData("cursor is invalid".into());
+    if raw.len() > CURSOR_MAX_LEN {
+        return Err(invalid());
+    }
+    let encoded = raw.strip_prefix(CURSOR_PREFIX).ok_or_else(invalid)?;
+    if encoded.is_empty() {
+        return Err(invalid());
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    if bytes.is_empty() {
+        return Err(invalid());
+    }
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
+/// Server-generated workspace identifiers are UUIDs. Malformed or oversized
+/// path ids are rejected as 400 `invalid_path` before any database work; a
+/// syntactically valid but unknown id stays 404. Device identifiers are
+/// deliberately not constrained here because legacy device ids are not UUIDs.
+fn workspace_path_id(raw: &str) -> Result<&str, AppError> {
+    if raw.len() > 64 || uuid::Uuid::parse_str(raw).is_err() {
+        return Err(AppError::InvalidRequest {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_path",
+            message: "workspace_id must be a UUID".into(),
+        });
+    }
+    Ok(raw)
+}
+
+/// Workspace summary/detail payload. `asset_count` stays zero until the v10
+/// schema adds `network_assets`; v9 has no asset table to count.
+fn workspace_body(workspace: &Workspace, device_count: u64) -> Value {
+    json!({
+        "workspace_id": workspace.workspace_id,
+        "name": workspace.name,
+        "description": workspace.description,
+        "revision": workspace.revision,
+        "device_count": device_count,
+        "asset_count": 0,
+        "created_at_ms": workspace.created_at_ms,
+        "updated_at_ms": workspace.updated_at_ms,
+    })
+}
+
+fn missing_workspace(workspace_id: &str) -> AppError {
+    WorkspaceError::NotFound(workspace_id.to_string()).into()
+}
+
+/// GET /api/workspaces
+pub async fn list_workspaces(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
+    let summaries = state.traffic_db.list_workspace_summaries()?;
+    Ok(Json(Value::Array(
+        summaries
+            .iter()
+            .map(|summary| workspace_body(&summary.workspace, summary.device_count))
+            .collect(),
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateWorkspaceRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// POST /api/workspaces
+pub async fn create_workspace(
+    State(state): State<Arc<AppState>>,
+    ApiJson(body): ApiJson<CreateWorkspaceRequest>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let workspace =
+        state
+            .traffic_db
+            .create_workspace(&body.name, body.description.as_deref(), now_ms())?;
+    Ok((StatusCode::CREATED, Json(workspace_body(&workspace, 0))))
+}
+
+/// GET /api/workspaces/{workspace_id}
+pub async fn get_workspace(
+    State(state): State<Arc<AppState>>,
+    ApiPath(workspace_id): ApiPath<String>,
+) -> Result<Json<Value>, AppError> {
+    let workspace_id = workspace_path_id(&workspace_id)?;
+    let workspace = state
+        .traffic_db
+        .get_workspace(workspace_id)?
+        .ok_or_else(|| missing_workspace(workspace_id))?;
+    let device_count = state.traffic_db.workspace_device_count(workspace_id)?;
+    Ok(Json(workspace_body(&workspace, device_count)))
+}
+
+/// Distinguishes an omitted field (`None`) from an explicit null
+/// (`Some(None)`); serde's own `Option` handling collapses both to `None`.
+fn deserialize_nullable<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWorkspaceRequest {
+    /// Omitted keeps the stored value; explicit null is invalid.
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    name: Option<Option<String>>,
+    /// Omitted keeps the stored value; explicit null clears it.
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    description: Option<Option<String>>,
+    expected_revision: u64,
+}
+
+/// PUT /api/workspaces/{workspace_id}
+pub async fn update_workspace(
+    State(state): State<Arc<AppState>>,
+    ApiPath(workspace_id): ApiPath<String>,
+    ApiJson(body): ApiJson<UpdateWorkspaceRequest>,
+) -> Result<Json<Value>, AppError> {
+    let workspace_id = workspace_path_id(&workspace_id)?;
+    let name = match body.name {
+        None => None,
+        Some(None) => {
+            return Err(AppError::InvalidData(
+                "name must not be null; omit it to keep the stored value".into(),
+            ))
+        }
+        Some(Some(name)) => Some(name),
+    };
+    let update = WorkspaceMetadataUpdate {
+        name: name.as_deref(),
+        description: body.description.as_ref().map(|value| value.as_deref()),
+    };
+    let workspace = state.traffic_db.update_workspace(
+        workspace_id,
+        update,
+        body.expected_revision,
+        now_ms(),
+    )?;
+    let device_count = state.traffic_db.workspace_device_count(workspace_id)?;
+    Ok(Json(workspace_body(&workspace, device_count)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExpectedRevisionQuery {
+    expected_revision: u64,
+}
+
+/// DELETE /api/workspaces/{workspace_id}
+pub async fn delete_workspace(
+    State(state): State<Arc<AppState>>,
+    ApiPath(workspace_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ExpectedRevisionQuery>,
+) -> Result<StatusCode, AppError> {
+    let workspace_id = workspace_path_id(&workspace_id)?;
+    state
+        .traffic_db
+        .delete_workspace(workspace_id, query.expected_revision)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceDeviceQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn page_limit(query: &WorkspaceDeviceQuery) -> Result<usize, AppError> {
+    match query.limit {
+        None => Ok(DEFAULT_WORKSPACE_DEVICES_PAGE),
+        Some(limit) if (1..=MAX_WORKSPACE_DEVICES_PAGE).contains(&limit) => Ok(limit),
+        Some(_) => Err(AppError::InvalidData(format!(
+            "limit must be between 1 and {MAX_WORKSPACE_DEVICES_PAGE}"
+        ))),
+    }
+}
+
+/// GET /api/workspaces/{workspace_id}/devices
+pub async fn list_workspace_devices(
+    State(state): State<Arc<AppState>>,
+    ApiPath(workspace_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WorkspaceDeviceQuery>,
+) -> Result<Json<Value>, AppError> {
+    let workspace_id = workspace_path_id(&workspace_id)?;
+    let limit = page_limit(&query)?;
+    let after_device_id = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let page =
+        state
+            .traffic_db
+            .list_workspace_devices(workspace_id, limit, after_device_id.as_deref())?;
+    let total = state.traffic_db.workspace_device_count(workspace_id)?;
+    let router_ids = page
+        .devices
+        .iter()
+        .map(|member| member.router_id)
+        .collect::<Vec<_>>();
+    let mut rows = state
+        .traffic_db
+        .live_managed_device_rows(&router_ids)?
+        .into_iter()
+        .map(|row| (row.router_id, row))
+        .collect::<HashMap<i64, ManagedDeviceRow>>();
+    let now = Instant::now();
+    let mut devices = Vec::with_capacity(page.devices.len());
+    for member in &page.devices {
+        // A device tombstoned between the membership read and this bounded
+        // detail read is no longer an active member of any page.
+        let Some(row) = rows.remove(&member.router_id) else {
+            continue;
+        };
+        let readiness = state.device_coordinator.readiness_for(&row.device_id);
+        let mut body = detail_body(&row, readiness, now);
+        // The page's scope is authoritative for the entries it returns.
+        body["workspace_id"] = json!(workspace_id);
+        body["added_at_ms"] = json!(member.added_at_ms);
+        devices.push(body);
+    }
+    let next_cursor = page.next_after_device_id.as_deref().map(encode_cursor);
+    Ok(Json(json!({
+        "devices": devices,
+        "total": total,
+        "page": {
+            "limit": limit,
+            "cursor": query.cursor,
+            "next_cursor": next_cursor,
+            "has_more": next_cursor.is_some(),
+        },
+    })))
+}
+
+/// Empty membership-move body. Unknown fields are rejected so a client cannot
+/// smuggle connection or credential changes into a scope change.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveDeviceRequest {}
+
+/// PUT /api/workspaces/{workspace_id}/devices/{device_id}
+pub async fn move_workspace_device(
+    State(state): State<Arc<AppState>>,
+    ApiPath((workspace_id, device_id)): ApiPath<(String, String)>,
+    ApiJson(_body): ApiJson<MoveDeviceRequest>,
+) -> Result<Json<Value>, AppError> {
+    let workspace_id = workspace_path_id(&workspace_id)?;
+    match state
+        .traffic_db
+        .move_device(workspace_id, &device_id, now_ms())
+    {
+        Ok(_) => Ok(Json(json!({
+            "workspace_id": workspace_id,
+            "device_id": device_id,
+        }))),
+        // A tombstoned identity is gone on membership routes; a history-only
+        // identity keeps the existing not-managed conflict.
+        Err(WorkspaceError::DeviceNotManaged(id)) => {
+            let deleted = state
+                .traffic_db
+                .find_managed_device(&id)?
+                .is_some_and(|row| row.management_state == "deleted");
+            if deleted {
+                Err(AppError::Gone(format!("managed device {id} was deleted")))
+            } else {
+                Err(WorkspaceError::DeviceNotManaged(id).into())
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_cursor, encode_cursor, workspace_path_id};
+    use crate::error::AppError;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn cursor_round_trips_public_ids_and_rejects_foreign_values() {
+        for device_id in [
+            "8f0f0f6a-1c5f-4d4e-9b3a-2f9f1e6a1c2d",
+            "router/a_b",
+            "legacy:device/001",
+            "legacy-ü-device",
+        ] {
+            assert_eq!(decode_cursor(&encode_cursor(device_id)).unwrap(), device_id);
+        }
+        let long = "x".repeat(200);
+        assert_eq!(decode_cursor(&encode_cursor(&long)).unwrap(), long);
+
+        // The pre-release internal-key scheme, unversioned payloads, empty
+        // payloads, invalid base64, invalid UTF-8 and oversized values are all
+        // rejected instead of being reinterpreted.
+        for raw in [
+            "wd1:1f".to_string(),
+            "1f".to_string(),
+            "wm1:".to_string(),
+            "wm1:!!".to_string(),
+            "wm1:_w".to_string(),
+            format!("wm1:{}", "A".repeat(600)),
+        ] {
+            assert!(
+                matches!(decode_cursor(&raw), Err(AppError::InvalidData(_))),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_path_id_accepts_only_bounded_uuid_syntax() {
+        let valid = "8f0f0f6a-1c5f-4d4e-9b3a-2f9f1e6a1c2d";
+        assert_eq!(workspace_path_id(valid).unwrap(), valid);
+        // Syntactically valid but unknown ids pass the syntax gate and reach
+        // the database, which reports 404.
+        let unknown = "8f0f0f6a-1c5f-4d4e-9b3a-2f9f1e6a1c2e";
+        assert_eq!(workspace_path_id(unknown).unwrap(), unknown);
+
+        for invalid in [
+            "not-a-uuid".to_string(),
+            String::new(),
+            "device/A".to_string(),
+            "a".repeat(65),
+            "x".repeat(4096),
+        ] {
+            let error = workspace_path_id(&invalid).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    AppError::InvalidRequest {
+                        status: StatusCode::BAD_REQUEST,
+                        code: "invalid_path",
+                        ..
+                    }
+                ),
+                "{invalid}"
+            );
+        }
+    }
+}
