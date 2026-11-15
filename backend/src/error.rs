@@ -202,8 +202,110 @@ impl From<crate::db::WorkspaceError> for AppError {
                 tracing::error!(error = %message, "workspace invariant failed");
                 AppError::Internal("a workspace invariant could not be satisfied".into())
             }
+            Workspace::Cancelled => topology_query_cancelled(),
+            Workspace::TimedOut => topology_query_timeout(),
             Workspace::Database(error) => AppError::Database(error),
         }
+    }
+}
+
+impl From<crate::db::TopologyError> for AppError {
+    fn from(error: crate::db::TopologyError) -> Self {
+        use crate::db::TopologyError as Topology;
+        match error {
+            Topology::WorkspaceNotFound(workspace_id) => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: format!("workspace does not exist: {workspace_id}"),
+            },
+            Topology::AssetNotFound(asset_id) => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: format!("asset does not exist: {asset_id}"),
+            },
+            Topology::PortNotFound(port_id) => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: format!("port does not exist: {port_id}"),
+            },
+            Topology::LinkNotFound(link_id) => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: format!("link does not exist: {link_id}"),
+            },
+            Topology::LayoutNotFound => AppError::InvalidRequest {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+                message: "workspace topology layout does not exist".into(),
+            },
+            Topology::RevisionConflict => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "revision_conflict",
+                message: "the stored revision does not match".into(),
+            },
+            Topology::AssetLimitReached { limit } => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "asset_limit_reached",
+                message: format!("the manual asset limit of {limit} has been reached"),
+            },
+            Topology::PortLimitReached { limit } => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "port_limit_reached",
+                message: format!("the manual port limit of {limit} has been reached"),
+            },
+            Topology::LinkLimitReached { limit } => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "link_limit_reached",
+                message: format!("the manual link limit of {limit} has been reached"),
+            },
+            Topology::LayoutCapacityExceeded { assets, limit } => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "layout_capacity_exceeded",
+                message: format!(
+                    "layout writes require at most {limit} assets; the workspace has {assets}"
+                ),
+            },
+            Topology::ManagedAssetImmutable => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "managed_asset_immutable",
+                message: "managed assets are removed with their device".into(),
+            },
+            Topology::ObservedPortImmutable => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "observed_port_immutable",
+                message: "observed ports are maintained by polling".into(),
+            },
+            // Observed and inferred links are reserved for discovery ingestion;
+            // no public API can create them. A direct-write row is not editable
+            // here, and the contract defines no dedicated public code for it.
+            Topology::LinkNotManual => AppError::Conflict(
+                "observed and inferred links are not editable through the API".into(),
+            ),
+            Topology::Invalid(message) => AppError::InvalidData(message),
+            Topology::Verification(message) => {
+                tracing::error!(error = %message, "topology invariant failed");
+                AppError::Internal("a topology invariant could not be satisfied".into())
+            }
+            Topology::Cancelled => topology_query_cancelled(),
+            Topology::TimedOut => topology_query_timeout(),
+            Topology::Database(error) => AppError::Database(error),
+        }
+    }
+}
+
+pub(crate) fn topology_query_cancelled() -> AppError {
+    AppError::InvalidRequest {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "topology_query_cancelled",
+        message: "Topology query was cancelled because the server is shutting down".into(),
+    }
+}
+
+pub(crate) fn topology_query_timeout() -> AppError {
+    AppError::InvalidRequest {
+        status: StatusCode::GATEWAY_TIMEOUT,
+        code: "topology_query_timeout",
+        message: "Topology query exceeded the 10 second processing limit".into(),
     }
 }
 

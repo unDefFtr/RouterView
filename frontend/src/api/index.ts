@@ -1686,6 +1686,885 @@ export async function moveWorkspaceDevice(
   return result;
 }
 
+// Workspace topology
+
+export type AssetKind =
+  | 'router'
+  | 'switch'
+  | 'access_point'
+  | 'server'
+  | 'host'
+  | 'unknown';
+export type PortMedium = 'copper' | 'fiber' | 'wireless' | 'virtual' | 'unknown';
+export type LinkRelation =
+  | 'physical'
+  | 'wireless'
+  | 'lag'
+  | 'vlan_trunk'
+  | 'tunnel'
+  | 'logical'
+  | 'unknown';
+export type LinkLayer = 'physical' | 'logical';
+export type LinkProvenance = 'manual' | 'observed' | 'inferred';
+
+const ASSET_KIND_VALUES: Record<AssetKind, true> = {
+  router: true,
+  switch: true,
+  access_point: true,
+  server: true,
+  host: true,
+  unknown: true,
+};
+const PORT_MEDIUM_VALUES: Record<PortMedium, true> = {
+  copper: true,
+  fiber: true,
+  wireless: true,
+  virtual: true,
+  unknown: true,
+};
+const LINK_RELATION_VALUES: Record<LinkRelation, true> = {
+  physical: true,
+  wireless: true,
+  lag: true,
+  vlan_trunk: true,
+  tunnel: true,
+  logical: true,
+  unknown: true,
+};
+const LINK_LAYER_VALUES: Record<LinkLayer, true> = {
+  physical: true,
+  logical: true,
+};
+const LINK_PROVENANCE_VALUES: Record<LinkProvenance, true> = {
+  manual: true,
+  observed: true,
+  inferred: true,
+};
+
+export interface WorkspaceAsset {
+  asset_id: string;
+  workspace_id: string;
+  kind: AssetKind;
+  name: string;
+  description: string | null;
+  vendor: string | null;
+  model: string | null;
+  serial: string | null;
+  management_address: string | null;
+  /** True only for the asset owned by a managed device. */
+  managed: boolean;
+  device_id: string | null;
+  revision: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface WorkspacePort {
+  port_id: string;
+  asset_id: string;
+  label: string;
+  medium: PortMedium;
+  /** True when the port is projected from a polled router interface. */
+  observed: boolean;
+  active: boolean;
+  interface_key: string | null;
+  notes: string | null;
+  revision: number;
+}
+
+export interface WorkspaceLinkEndpoint {
+  asset_id: string;
+  port_id: string | null;
+}
+
+export interface WorkspaceLink {
+  link_id: string;
+  workspace_id: string;
+  source: WorkspaceLinkEndpoint;
+  target: WorkspaceLinkEndpoint;
+  relation: LinkRelation;
+  layer: LinkLayer;
+  /** Manual links are declared connectivity, never verified link state. */
+  provenance: LinkProvenance;
+  confidence: number | null;
+  evidence: string | null;
+  label: string | null;
+  notes: string | null;
+  first_seen_at_ms: number | null;
+  last_seen_at_ms: number | null;
+  revision: number;
+}
+
+export interface LayoutPosition {
+  asset_id: string;
+  x: number;
+  y: number;
+}
+
+export interface LayoutViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export interface WorkspaceLayout {
+  layout_id: string;
+  revision: number;
+  viewport: LayoutViewport;
+  positions: LayoutPosition[];
+  stored_count: number;
+  asset_count: number;
+  /** True only when every workspace asset has a stored position. */
+  complete: boolean;
+}
+
+/** Identity of an off-page link endpoint; not an asset payload. */
+export interface AssetReference {
+  asset_id: string;
+  name: string;
+  kind: AssetKind;
+  managed: boolean;
+}
+
+export interface TopologyTotals {
+  asset_count: number;
+  link_count: number;
+}
+
+export interface TopologySnapshot {
+  workspace_id: string;
+  page: PageInfo;
+  totals: TopologyTotals;
+  /** True only when this response contains every asset and incident link. */
+  graph_complete: boolean;
+  assets: WorkspaceAsset[];
+  links: WorkspaceLink[];
+  asset_refs: AssetReference[];
+  links_complete: boolean;
+  layout: WorkspaceLayout;
+}
+
+export interface WorkspaceAssetPage {
+  assets: WorkspaceAsset[];
+  total: number;
+  page: PageInfo;
+}
+
+export interface WorkspacePortPage {
+  ports: WorkspacePort[];
+  total: number;
+  page: PageInfo;
+}
+
+export interface WorkspaceAssetPageOptions {
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface WorkspacePortPageOptions {
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface TopologySnapshotOptions {
+  limit?: number;
+  cursor?: string | null;
+  link_limit?: number;
+}
+
+export interface AssetCounts {
+  router: number;
+  switch: number;
+  access_point: number;
+  server: number;
+  host: number;
+  unknown: number;
+}
+
+export interface ManagedDeviceCounts {
+  ready: number;
+  degraded: number;
+  starting: number;
+  stopped: number;
+}
+
+export interface LinkCounts {
+  manual: number;
+  observed: number;
+  inferred: number;
+}
+
+export interface WorkspaceOverview {
+  workspace_id: string;
+  asset_counts: AssetCounts;
+  managed_device_counts: ManagedDeviceCounts;
+  unmonitored_asset_count: number;
+  link_counts: LinkCounts;
+}
+
+export interface WorkspaceAssetCreateRequest {
+  kind: AssetKind;
+  name: string;
+  description?: string | null;
+  vendor?: string | null;
+  model?: string | null;
+  serial?: string | null;
+  management_address?: string | null;
+}
+
+export interface WorkspaceAssetUpdateRequest {
+  kind?: AssetKind;
+  name?: string;
+  description?: string | null;
+  vendor?: string | null;
+  model?: string | null;
+  serial?: string | null;
+  management_address?: string | null;
+  expected_revision: number;
+}
+
+export interface WorkspacePortCreateRequest {
+  label: string;
+  medium?: PortMedium;
+  notes?: string | null;
+}
+
+export interface WorkspacePortUpdateRequest {
+  label?: string;
+  medium?: PortMedium;
+  notes?: string | null;
+  expected_revision: number;
+}
+
+export interface WorkspaceLinkCreateRequest {
+  source: WorkspaceLinkEndpoint;
+  target: WorkspaceLinkEndpoint;
+  relation: LinkRelation;
+  layer?: LinkLayer;
+  label?: string | null;
+  notes?: string | null;
+}
+
+export interface WorkspaceLinkUpdateRequest {
+  source?: WorkspaceLinkEndpoint;
+  target?: WorkspaceLinkEndpoint;
+  relation?: LinkRelation;
+  layer?: LinkLayer;
+  label?: string | null;
+  notes?: string | null;
+  expected_revision: number;
+}
+
+export interface WorkspaceLayoutWriteRequest {
+  expected_revision: number;
+  viewport: LayoutViewport;
+  /** Full replacement: an omitted asset becomes unplaced. */
+  positions: LayoutPosition[];
+}
+
+function asEnum<T extends string>(
+  value: unknown,
+  allowed: Record<T, true>,
+  path: string,
+  label: string,
+): T {
+  const candidate = asString(value, path);
+  if (!Object.prototype.hasOwnProperty.call(allowed, candidate)) {
+    return schemaError(path, label);
+  }
+  return candidate as T;
+}
+
+function asIntegerRecord(
+  value: unknown,
+  keys: readonly string[],
+  path: string,
+): Record<string, number> {
+  const record = asRecord(value, path);
+  const parsed: Record<string, number> = {};
+  for (const key of keys) {
+    parsed[key] = asInteger(record[key], `${path}.${key}`);
+  }
+  return parsed;
+}
+
+function parseWorkspaceAsset(value: unknown, path = 'response'): WorkspaceAsset {
+  const record = asRecord(value, path);
+  return {
+    asset_id: asString(record.asset_id, `${path}.asset_id`),
+    workspace_id: asString(record.workspace_id, `${path}.workspace_id`),
+    kind: asEnum(record.kind, ASSET_KIND_VALUES, `${path}.kind`, 'asset kind'),
+    name: asString(record.name, `${path}.name`),
+    description: asNullableString(record.description, `${path}.description`),
+    vendor: asNullableString(record.vendor, `${path}.vendor`),
+    model: asNullableString(record.model, `${path}.model`),
+    serial: asNullableString(record.serial, `${path}.serial`),
+    management_address: asNullableString(
+      record.management_address,
+      `${path}.management_address`,
+    ),
+    managed: asBoolean(record.managed, `${path}.managed`),
+    device_id: asNullableString(record.device_id, `${path}.device_id`),
+    revision: asInteger(record.revision, `${path}.revision`),
+    created_at_ms: asInteger(record.created_at_ms, `${path}.created_at_ms`),
+    updated_at_ms: asInteger(record.updated_at_ms, `${path}.updated_at_ms`),
+  };
+}
+
+function parseWorkspacePort(value: unknown, path = 'response'): WorkspacePort {
+  const record = asRecord(value, path);
+  return {
+    port_id: asString(record.port_id, `${path}.port_id`),
+    asset_id: asString(record.asset_id, `${path}.asset_id`),
+    label: asString(record.label, `${path}.label`),
+    medium: asEnum(record.medium, PORT_MEDIUM_VALUES, `${path}.medium`, 'port medium'),
+    observed: asBoolean(record.observed, `${path}.observed`),
+    active: asBoolean(record.active, `${path}.active`),
+    interface_key: asNullableString(record.interface_key, `${path}.interface_key`),
+    notes: asNullableString(record.notes, `${path}.notes`),
+    revision: asInteger(record.revision, `${path}.revision`),
+  };
+}
+
+function parseLinkEndpoint(value: unknown, path: string): WorkspaceLinkEndpoint {
+  const record = asRecord(value, path);
+  return {
+    asset_id: asString(record.asset_id, `${path}.asset_id`),
+    port_id: asNullableString(record.port_id, `${path}.port_id`),
+  };
+}
+
+function parseWorkspaceLink(value: unknown, path = 'response'): WorkspaceLink {
+  const record = asRecord(value, path);
+  return {
+    link_id: asString(record.link_id, `${path}.link_id`),
+    workspace_id: asString(record.workspace_id, `${path}.workspace_id`),
+    source: parseLinkEndpoint(record.source, `${path}.source`),
+    target: parseLinkEndpoint(record.target, `${path}.target`),
+    relation: asEnum(
+      record.relation,
+      LINK_RELATION_VALUES,
+      `${path}.relation`,
+      'link relation',
+    ),
+    layer: asEnum(record.layer, LINK_LAYER_VALUES, `${path}.layer`, 'link layer'),
+    provenance: asEnum(
+      record.provenance,
+      LINK_PROVENANCE_VALUES,
+      `${path}.provenance`,
+      'link provenance',
+    ),
+    confidence: record.confidence === null
+      ? null
+      : asNumber(record.confidence, `${path}.confidence`),
+    evidence: asNullableString(record.evidence, `${path}.evidence`),
+    label: asNullableString(record.label, `${path}.label`),
+    notes: asNullableString(record.notes, `${path}.notes`),
+    first_seen_at_ms: record.first_seen_at_ms === null
+      ? null
+      : asInteger(record.first_seen_at_ms, `${path}.first_seen_at_ms`),
+    last_seen_at_ms: record.last_seen_at_ms === null
+      ? null
+      : asInteger(record.last_seen_at_ms, `${path}.last_seen_at_ms`),
+    revision: asInteger(record.revision, `${path}.revision`),
+  };
+}
+
+function parseLayoutPosition(value: unknown, path: string): LayoutPosition {
+  const record = asRecord(value, path);
+  return {
+    asset_id: asString(record.asset_id, `${path}.asset_id`),
+    x: asNumber(record.x, `${path}.x`),
+    y: asNumber(record.y, `${path}.y`),
+  };
+}
+
+function parseWorkspaceLayout(value: unknown, path = 'response'): WorkspaceLayout {
+  const record = asRecord(value, path);
+  const viewport = asRecord(record.viewport, `${path}.viewport`);
+  return {
+    layout_id: asString(record.layout_id, `${path}.layout_id`),
+    revision: asInteger(record.revision, `${path}.revision`),
+    viewport: {
+      x: asNumber(viewport.x, `${path}.viewport.x`),
+      y: asNumber(viewport.y, `${path}.viewport.y`),
+      zoom: asNumber(viewport.zoom, `${path}.viewport.zoom`),
+    },
+    positions: arrayOf(
+      record.positions,
+      `${path}.positions`,
+      parseLayoutPosition,
+    ),
+    stored_count: asInteger(record.stored_count, `${path}.stored_count`),
+    asset_count: asInteger(record.asset_count, `${path}.asset_count`),
+    complete: asBoolean(record.complete, `${path}.complete`),
+  };
+}
+
+function parseWorkspaceAssetPage(value: unknown, workspaceId: string): WorkspaceAssetPage {
+  const record = asRecord(value);
+  return {
+    assets: arrayOf(record.assets, 'response.assets', (asset, path) => {
+      const parsed = parseWorkspaceAsset(asset, path);
+      // The page's scope is authoritative; an asset from another workspace is
+      // a backend contract violation, not data this client may display.
+      if (parsed.workspace_id !== workspaceId) {
+        schemaError(`${path}.workspace_id`, `the workspace ${workspaceId}`);
+      }
+      return parsed;
+    }),
+    total: asInteger(record.total, 'response.total'),
+    page: parsePageInfo(record.page, 'response.page'),
+  };
+}
+
+function parseWorkspacePortPage(
+  value: unknown,
+  assetId: string,
+): WorkspacePortPage {
+  const record = asRecord(value);
+  return {
+    ports: arrayOf(record.ports, 'response.ports', (port, path) => {
+      const parsed = parseWorkspacePort(port, path);
+      if (parsed.asset_id !== assetId) {
+        schemaError(`${path}.asset_id`, `the asset ${assetId}`);
+      }
+      return parsed;
+    }),
+    total: asInteger(record.total, 'response.total'),
+    page: parsePageInfo(record.page, 'response.page'),
+  };
+}
+
+function parseAssetReference(value: unknown, path: string): AssetReference {
+  const record = asRecord(value, path);
+  return {
+    asset_id: asString(record.asset_id, `${path}.asset_id`),
+    name: asString(record.name, `${path}.name`),
+    kind: asEnum(record.kind, ASSET_KIND_VALUES, `${path}.kind`, 'asset kind'),
+    managed: asBoolean(record.managed, `${path}.managed`),
+  };
+}
+
+function parseTopologySnapshot(value: unknown, workspaceId: string): TopologySnapshot {
+  const record = asRecord(value);
+  if (record.workspace_id !== workspaceId) {
+    schemaError('response.workspace_id', `the workspace ${workspaceId}`);
+  }
+  const page = parsePageInfo(record.page, 'response.page');
+  const totalsRecord = asRecord(record.totals, 'response.totals');
+  const totals: TopologyTotals = {
+    asset_count: asInteger(totalsRecord.asset_count, 'response.totals.asset_count'),
+    link_count: asInteger(totalsRecord.link_count, 'response.totals.link_count'),
+  };
+  const assets = arrayOf(record.assets, 'response.assets', (asset, path) => {
+    const parsed = parseWorkspaceAsset(asset, path);
+    if (parsed.workspace_id !== workspaceId) {
+      schemaError(`${path}.workspace_id`, `the workspace ${workspaceId}`);
+    }
+    return parsed;
+  });
+  const links = arrayOf(record.links, 'response.links', (link, path) => {
+    const parsed = parseWorkspaceLink(link, path);
+    if (parsed.workspace_id !== workspaceId) {
+      schemaError(`${path}.workspace_id`, `the workspace ${workspaceId}`);
+    }
+    return parsed;
+  });
+  const assetRefs = arrayOf(
+    record.asset_refs,
+    'response.asset_refs',
+    parseAssetReference,
+  );
+  const linksComplete = asBoolean(record.links_complete, 'response.links_complete');
+  const graphComplete = asBoolean(record.graph_complete, 'response.graph_complete');
+  const layout = parseWorkspaceLayout(record.layout, 'response.layout');
+  const assetIds = new Set(assets.map(asset => asset.asset_id));
+  const refIds = new Set(assetRefs.map(reference => reference.asset_id));
+  const distinctLinkIds = new Set(links.map(link => link.link_id));
+  for (const [index, link] of links.entries()) {
+    for (const [side, endpoint] of [
+      ['source', link.source],
+      ['target', link.target],
+    ] as const) {
+      if (!assetIds.has(endpoint.asset_id) && !refIds.has(endpoint.asset_id)) {
+        schemaError(
+          `response.links[${index}].${side}.asset_id`,
+          'an asset on the page or an asset reference',
+        );
+      }
+    }
+  }
+  for (const [index, position] of layout.positions.entries()) {
+    if (!assetIds.has(position.asset_id)) {
+      schemaError(
+        `response.layout.positions[${index}].asset_id`,
+        'an asset in this page',
+      );
+    }
+  }
+  // A response may only claim the whole graph when it contains every asset and
+  // every incident link; otherwise a caller could render a partial network as
+  // complete. Duplicate ids do not inflate the returned asset or link count,
+  // and a complete graph has no off-page endpoints, so it carries no refs.
+  if (
+    graphComplete
+    && (
+      page.has_more
+      || !linksComplete
+      || assets.length !== totals.asset_count
+      || assetIds.size !== totals.asset_count
+      || distinctLinkIds.size !== totals.link_count
+      || assetRefs.length !== 0
+    )
+  ) {
+    schemaError(
+      'response.graph_complete',
+      'a page that contains every distinct asset and incident link',
+    );
+  }
+  return {
+    workspace_id: workspaceId,
+    page,
+    totals,
+    graph_complete: graphComplete,
+    assets,
+    links,
+    asset_refs: assetRefs,
+    links_complete: linksComplete,
+    layout,
+  };
+}
+
+function parseWorkspaceOverview(value: unknown, workspaceId: string): WorkspaceOverview {
+  const record = asRecord(value);
+  if (record.workspace_id !== workspaceId) {
+    schemaError('response.workspace_id', `the workspace ${workspaceId}`);
+  }
+  const assetCounts = asIntegerRecord(
+    record.asset_counts,
+    ['router', 'switch', 'access_point', 'server', 'host', 'unknown'],
+    'response.asset_counts',
+  );
+  const managedCounts = asIntegerRecord(
+    record.managed_device_counts,
+    ['ready', 'degraded', 'starting', 'stopped'],
+    'response.managed_device_counts',
+  );
+  const linkCounts = asIntegerRecord(
+    record.link_counts,
+    ['manual', 'observed', 'inferred'],
+    'response.link_counts',
+  );
+  return {
+    workspace_id: workspaceId,
+    asset_counts: {
+      router: assetCounts.router,
+      switch: assetCounts.switch,
+      access_point: assetCounts.access_point,
+      server: assetCounts.server,
+      host: assetCounts.host,
+      unknown: assetCounts.unknown,
+    },
+    managed_device_counts: {
+      ready: managedCounts.ready,
+      degraded: managedCounts.degraded,
+      starting: managedCounts.starting,
+      stopped: managedCounts.stopped,
+    },
+    unmonitored_asset_count: asInteger(
+      record.unmonitored_asset_count,
+      'response.unmonitored_asset_count',
+    ),
+    link_counts: {
+      manual: linkCounts.manual,
+      observed: linkCounts.observed,
+      inferred: linkCounts.inferred,
+    },
+  };
+}
+
+function workspaceAssetPath(workspaceId: string, suffix = ''): string {
+  return `/workspaces/${encodeURIComponent(workspaceId)}/assets${suffix}`;
+}
+
+function requireRevision(revision: number): void {
+  if (!Number.isSafeInteger(revision) || revision < 0) {
+    throw new RangeError('expected_revision must be a non-negative safe integer');
+  }
+}
+
+export async function listWorkspaceAssets(
+  workspaceId: string,
+  options: WorkspaceAssetPageOptions = {},
+  signal?: AbortSignal,
+): Promise<WorkspaceAssetPage> {
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) query.set('limit', String(options.limit));
+  if (options.cursor !== undefined && options.cursor !== null) {
+    query.set('cursor', options.cursor);
+  }
+  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  return apiRequest(
+    `${workspaceAssetPath(workspaceId)}${suffix}`,
+    value => parseWorkspaceAssetPage(value, workspaceId),
+    { signal },
+  );
+}
+
+export async function createWorkspaceAsset(
+  workspaceId: string,
+  payload: WorkspaceAssetCreateRequest,
+  signal?: AbortSignal,
+): Promise<WorkspaceAsset> {
+  const asset = await apiRequest(
+    workspaceAssetPath(workspaceId),
+    parseWorkspaceAsset,
+    { method: 'POST', body: payload, signal },
+  );
+  if (asset.workspace_id !== workspaceId) {
+    throw new ApiSchemaError('Asset response does not match the requested workspace');
+  }
+  return asset;
+}
+
+export async function fetchWorkspaceAsset(
+  workspaceId: string,
+  assetId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceAsset> {
+  const asset = await apiRequest(
+    workspaceAssetPath(workspaceId, `/${encodeURIComponent(assetId)}`),
+    parseWorkspaceAsset,
+    { signal },
+  );
+  if (asset.workspace_id !== workspaceId || asset.asset_id !== assetId) {
+    throw new ApiSchemaError('Asset response does not match the requested identity');
+  }
+  return asset;
+}
+
+export async function updateWorkspaceAsset(
+  workspaceId: string,
+  assetId: string,
+  request: WorkspaceAssetUpdateRequest,
+): Promise<WorkspaceAsset> {
+  requireRevision(request.expected_revision);
+  const asset = await apiRequest(
+    workspaceAssetPath(workspaceId, `/${encodeURIComponent(assetId)}`),
+    parseWorkspaceAsset,
+    { method: 'PUT', body: request },
+  );
+  if (asset.workspace_id !== workspaceId || asset.asset_id !== assetId) {
+    throw new ApiSchemaError('Asset response does not match the requested identity');
+  }
+  return asset;
+}
+
+export async function deleteWorkspaceAsset(
+  workspaceId: string,
+  assetId: string,
+  expectedRevision: number,
+): Promise<void> {
+  requireRevision(expectedRevision);
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
+  return apiRequest(
+    `${workspaceAssetPath(workspaceId, `/${encodeURIComponent(assetId)}`)}?${query.toString()}`,
+    parseVoid,
+    { method: 'DELETE' },
+  );
+}
+
+function workspacePortPath(
+  workspaceId: string,
+  assetId: string,
+  suffix = '',
+): string {
+  return (
+    `/workspaces/${encodeURIComponent(workspaceId)}/assets/`
+    + `${encodeURIComponent(assetId)}/ports${suffix}`
+  );
+}
+
+export async function listWorkspacePorts(
+  workspaceId: string,
+  assetId: string,
+  options: WorkspacePortPageOptions = {},
+  signal?: AbortSignal,
+): Promise<WorkspacePortPage> {
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) query.set('limit', String(options.limit));
+  if (options.cursor !== undefined && options.cursor !== null) {
+    query.set('cursor', options.cursor);
+  }
+  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  return apiRequest(
+    `${workspacePortPath(workspaceId, assetId)}${suffix}`,
+    value => parseWorkspacePortPage(value, assetId),
+    { signal },
+  );
+}
+
+export async function createWorkspacePort(
+  workspaceId: string,
+  assetId: string,
+  payload: WorkspacePortCreateRequest,
+  signal?: AbortSignal,
+): Promise<WorkspacePort> {
+  const port = await apiRequest(
+    workspacePortPath(workspaceId, assetId),
+    parseWorkspacePort,
+    { method: 'POST', body: payload, signal },
+  );
+  if (port.asset_id !== assetId) {
+    throw new ApiSchemaError('Port response does not match the requested asset');
+  }
+  return port;
+}
+
+export async function updateWorkspacePort(
+  workspaceId: string,
+  assetId: string,
+  portId: string,
+  request: WorkspacePortUpdateRequest,
+): Promise<WorkspacePort> {
+  requireRevision(request.expected_revision);
+  const port = await apiRequest(
+    workspacePortPath(workspaceId, assetId, `/${encodeURIComponent(portId)}`),
+    parseWorkspacePort,
+    { method: 'PUT', body: request },
+  );
+  if (port.asset_id !== assetId || port.port_id !== portId) {
+    throw new ApiSchemaError('Port response does not match the requested identity');
+  }
+  return port;
+}
+
+export async function deleteWorkspacePort(
+  workspaceId: string,
+  assetId: string,
+  portId: string,
+  expectedRevision: number,
+): Promise<void> {
+  requireRevision(expectedRevision);
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
+  return apiRequest(
+    `${workspacePortPath(
+      workspaceId,
+      assetId,
+      `/${encodeURIComponent(portId)}`,
+    )}?${query.toString()}`,
+    parseVoid,
+    { method: 'DELETE' },
+  );
+}
+
+function workspaceLinkPath(workspaceId: string, suffix = ''): string {
+  return `/workspaces/${encodeURIComponent(workspaceId)}/links${suffix}`;
+}
+
+export async function createWorkspaceLink(
+  workspaceId: string,
+  payload: WorkspaceLinkCreateRequest,
+  signal?: AbortSignal,
+): Promise<WorkspaceLink> {
+  const link = await apiRequest(
+    workspaceLinkPath(workspaceId),
+    parseWorkspaceLink,
+    { method: 'POST', body: payload, signal },
+  );
+  if (link.workspace_id !== workspaceId) {
+    throw new ApiSchemaError('Link response does not match the requested workspace');
+  }
+  return link;
+}
+
+export async function updateWorkspaceLink(
+  workspaceId: string,
+  linkId: string,
+  request: WorkspaceLinkUpdateRequest,
+): Promise<WorkspaceLink> {
+  requireRevision(request.expected_revision);
+  const link = await apiRequest(
+    workspaceLinkPath(workspaceId, `/${encodeURIComponent(linkId)}`),
+    parseWorkspaceLink,
+    { method: 'PUT', body: request },
+  );
+  if (link.workspace_id !== workspaceId || link.link_id !== linkId) {
+    throw new ApiSchemaError('Link response does not match the requested identity');
+  }
+  return link;
+}
+
+export async function deleteWorkspaceLink(
+  workspaceId: string,
+  linkId: string,
+  expectedRevision: number,
+): Promise<void> {
+  requireRevision(expectedRevision);
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
+  return apiRequest(
+    `${workspaceLinkPath(workspaceId, `/${encodeURIComponent(linkId)}`)}?${query.toString()}`,
+    parseVoid,
+    { method: 'DELETE' },
+  );
+}
+
+export async function fetchWorkspaceTopology(
+  workspaceId: string,
+  options: TopologySnapshotOptions = {},
+  signal?: AbortSignal,
+): Promise<TopologySnapshot> {
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) query.set('limit', String(options.limit));
+  if (options.link_limit !== undefined) {
+    query.set('link_limit', String(options.link_limit));
+  }
+  if (options.cursor !== undefined && options.cursor !== null) {
+    query.set('cursor', options.cursor);
+  }
+  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/topology${suffix}`,
+    value => parseTopologySnapshot(value, workspaceId),
+    { signal },
+  );
+}
+
+export async function fetchWorkspaceLayout(
+  workspaceId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceLayout> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/layout`,
+    parseWorkspaceLayout,
+    { signal },
+  );
+}
+
+export async function saveWorkspaceLayout(
+  workspaceId: string,
+  request: WorkspaceLayoutWriteRequest,
+): Promise<WorkspaceLayout> {
+  requireRevision(request.expected_revision);
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/layout`,
+    parseWorkspaceLayout,
+    { method: 'PUT', body: request },
+  );
+}
+
+export async function fetchWorkspaceOverview(
+  workspaceId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceOverview> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/overview`,
+    value => parseWorkspaceOverview(value, workspaceId),
+    { signal },
+  );
+}
+
 // Probe targets
 
 export interface ProbeTarget {

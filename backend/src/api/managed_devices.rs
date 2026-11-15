@@ -231,15 +231,52 @@ fn draft_connection(
     })
 }
 
+fn stale_after_secs(poll_interval_secs: Option<u64>) -> u64 {
+    poll_interval_secs
+        .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
+        .saturating_mul(3)
+        .max(15)
+}
+
+fn readiness_state_details(
+    readiness: &PollReadiness,
+    stale_after_secs: u64,
+    now: Instant,
+) -> (&'static str, &'static str, bool) {
+    let fresh = readiness
+        .last_successful_at
+        .map(|last| now.saturating_duration_since(last) <= Duration::from_secs(stale_after_secs))
+        .unwrap_or(false);
+    let (state, reason) = match readiness.state {
+        PollReadinessState::Starting => ("starting", "starting"),
+        PollReadinessState::Ready if fresh => ("ready", "ready"),
+        PollReadinessState::Ready => ("degraded", "stale"),
+        PollReadinessState::Degraded => ("degraded", "degraded"),
+        PollReadinessState::Stopped => ("stopped", "stopped"),
+    };
+    (state, reason, fresh)
+}
+
+/// Readiness bucket used by the workspace overview counts. The mapping is the
+/// same one the managed-device detail payload exposes.
+pub(crate) fn readiness_state(
+    readiness: Option<&PollReadiness>,
+    poll_interval_secs: Option<u64>,
+    now: Instant,
+) -> &'static str {
+    readiness
+        .map(|readiness| {
+            readiness_state_details(readiness, stale_after_secs(poll_interval_secs), now).0
+        })
+        .unwrap_or("stopped")
+}
+
 fn readiness_body(
     readiness: Option<PollReadiness>,
     poll_interval_secs: Option<u64>,
     now: Instant,
 ) -> Value {
-    let stale_after_secs = poll_interval_secs
-        .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
-        .saturating_mul(3)
-        .max(15);
+    let stale_after_secs = stale_after_secs(poll_interval_secs);
     let Some(readiness) = readiness else {
         return json!({
             "state": "stopped",
@@ -252,17 +289,7 @@ fn readiness_body(
             "last_error": null,
         });
     };
-    let fresh = readiness
-        .last_successful_at
-        .map(|last| now.saturating_duration_since(last) <= Duration::from_secs(stale_after_secs))
-        .unwrap_or(false);
-    let (state, reason) = match readiness.state {
-        PollReadinessState::Starting => ("starting", "starting"),
-        PollReadinessState::Ready if fresh => ("ready", "ready"),
-        PollReadinessState::Ready => ("degraded", "stale"),
-        PollReadinessState::Degraded => ("degraded", "degraded"),
-        PollReadinessState::Stopped => ("stopped", "stopped"),
-    };
+    let (state, reason, fresh) = readiness_state_details(&readiness, stale_after_secs, now);
     json!({
         "state": state,
         "reason": reason,

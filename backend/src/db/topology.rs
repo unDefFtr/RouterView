@@ -1,5 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 
@@ -21,6 +24,20 @@ pub const MAX_PORTS_PAGE: usize = 500;
 pub const DEFAULT_PORTS_PAGE: usize = 200;
 pub const MAX_LINKS_PAGE: usize = 2000;
 pub const DEFAULT_LINKS_PAGE: usize = 2000;
+
+/// Snapshot page budgets from the workspace topology ADR. Assets and incident
+/// links are bounded independently because one asset can be incident to many
+/// links without making the asset page large.
+pub const MAX_SNAPSHOT_ASSETS_PAGE: usize = MAX_ASSETS_PAGE;
+pub const DEFAULT_SNAPSHOT_ASSETS_PAGE: usize = DEFAULT_ASSETS_PAGE;
+pub const MAX_SNAPSHOT_LINKS_PAGE: usize = MAX_LINKS_PAGE;
+pub const DEFAULT_SNAPSHOT_LINKS_PAGE: usize = DEFAULT_LINKS_PAGE;
+
+/// Managed-device batch size for overview readiness aggregation. The device
+/// inventory is never materialized as one vector: one reusable keyset batch is
+/// handed to the caller and cleared before the next query, so peak resident
+/// devices stay at or below this bound regardless of Workspace size.
+pub(crate) const WORKSPACE_OVERVIEW_DEVICE_BATCH: usize = 500;
 
 pub const DEFAULT_VIEW_KEY: &str = "default";
 
@@ -56,7 +73,19 @@ const LAYOUT_MIN_ZOOM: f64 = 0.1;
 const LAYOUT_MAX_ZOOM: f64 = 8.0;
 
 type LayoutRow = (i64, String, String, i64, f64, f64, f64, i64);
-type LinkRevisionRow = (i64, String, Option<String>, Option<String>, i64);
+type LinkUpdateRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
 
 /// Topology persistence failures. HTTP status and envelope codes are mapped by
 /// the API layer; this module never builds a response.
@@ -92,6 +121,10 @@ pub enum TopologyError {
     Invalid(String),
     #[error("topology invariant failed: {0}")]
     Verification(String),
+    #[error("topology query was cancelled")]
+    Cancelled,
+    #[error("topology query exceeded its processing deadline")]
+    TimedOut,
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
 }
@@ -180,6 +213,100 @@ pub struct LinkPage {
     pub complete: bool,
 }
 
+/// Identity of an off-page link endpoint. Deliberately narrower than
+/// `NetworkAsset`: it is enough to render the edge, not to make inventory
+/// decisions from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphAssetRef {
+    pub asset_id: String,
+    pub name: String,
+    pub kind: String,
+    pub managed: bool,
+}
+
+/// One paged graph snapshot. Every field is read from a single SQLite read
+/// transaction, so assets, incident links, references, totals and layout
+/// positions cannot disagree with each other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphSnapshot {
+    pub workspace_id: String,
+    pub assets: Vec<NetworkAsset>,
+    pub links: Vec<TopologyLink>,
+    pub asset_refs: Vec<GraphAssetRef>,
+    pub asset_total: u64,
+    pub link_total: u64,
+    pub next_after_asset_id: Option<String>,
+    pub has_more: bool,
+    pub links_complete: bool,
+    pub graph_complete: bool,
+    pub layout: TopologyLayout,
+}
+
+/// One member managed device and the poll interval used to decide whether its
+/// readiness sample is fresh. Readiness itself is runtime state, not SQLite
+/// state, and is therefore combined by the API layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceOverviewDevice {
+    pub device_id: String,
+    pub poll_interval_secs: Option<u64>,
+}
+
+/// Workspace-local inventory counts for the overview endpoint. Counts are
+/// aggregate queries; managed devices are streamed to the caller in bounded
+/// keyset batches and are never materialized as one inventory vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceOverview {
+    pub asset_counts: BTreeMap<String, u64>,
+    pub unmonitored_asset_count: u64,
+    pub link_counts: BTreeMap<String, u64>,
+}
+
+/// Cooperative control for topology reads. SQLite cannot be interrupted by a
+/// timer, so the database helpers check this between bounded stages exactly as
+/// the traffic history query does.
+#[derive(Debug, Clone)]
+pub struct TopologyQueryControl {
+    cancelled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl TopologyQueryControl {
+    pub fn with_deadline(cancelled: Arc<AtomicBool>, deadline: Instant) -> Self {
+        Self {
+            cancelled,
+            deadline: Some(deadline),
+        }
+    }
+
+    /// Control that never interrupts a caller. Used by the synchronous helpers
+    /// that tests and non-HTTP callers use.
+    pub fn unbounded() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn check(&self) -> TopologyResult<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(TopologyError::Cancelled);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(TopologyError::TimedOut);
+        }
+        Ok(())
+    }
+}
+
+impl Default for TopologyQueryControl {
+    fn default() -> Self {
+        Self::unbounded()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NewAsset<'a> {
     pub kind: &'a str,
@@ -229,10 +356,10 @@ pub struct NewLink<'a> {
 
 #[derive(Debug, Clone)]
 pub struct LinkUpdate<'a> {
-    pub source: &'a LinkEndpoint,
-    pub target: &'a LinkEndpoint,
-    pub relation: &'a str,
-    pub layer: &'a str,
+    pub source: Option<&'a LinkEndpoint>,
+    pub target: Option<&'a LinkEndpoint>,
+    pub relation: Option<&'a str>,
+    pub layer: Option<&'a str>,
     pub label: Option<Option<&'a str>>,
     pub notes: Option<Option<&'a str>>,
 }
@@ -348,6 +475,14 @@ fn truncate_trimmed(value: &str, max_chars: usize) -> String {
 
 fn validate_trimmed(value: &str, max_chars: usize, field: &str) -> TopologyResult<String> {
     let value = value.trim();
+    // SQLite's text functions stop at the first NUL while its CHECK length
+    // counts differently, so a NUL-bearing manual value would fail late as a
+    // database error. Reject it as operator input instead of mutating it.
+    if value.contains('\0') {
+        return Err(TopologyError::Invalid(format!(
+            "{field} must not contain NUL characters"
+        )));
+    }
     let length = value.chars().count();
     if length == 0 || length > max_chars {
         return Err(TopologyError::Invalid(format!(
@@ -550,16 +685,22 @@ fn load_port(conn: &Connection, internal_id: i64) -> TopologyResult<AssetPort> {
     .ok_or_else(|| TopologyError::Verification("port disappeared".into()))
 }
 
-const LINK_SELECT: &str = "SELECT l.id, l.link_id, w.workspace_id,
+const LINK_COLUMNS: &str = "SELECT l.id, l.link_id, w.workspace_id,
             sa.asset_id, sp.port_id, ta.asset_id, tp.port_id,
             l.relation, l.layer, l.provenance, l.confidence, l.evidence, l.label, l.notes,
-            l.first_seen_at_ms, l.last_seen_at_ms, l.revision
-     FROM topology_links l
-     JOIN workspaces w ON w.id = l.workspace_id
-     JOIN network_assets sa ON sa.id = l.source_asset_id
-     JOIN network_assets ta ON ta.id = l.target_asset_id
-     LEFT JOIN asset_ports sp ON sp.id = l.source_port_id
-     LEFT JOIN asset_ports tp ON tp.id = l.target_port_id";
+            l.first_seen_at_ms, l.last_seen_at_ms, l.revision";
+
+fn link_select() -> String {
+    format!(
+        "{LINK_COLUMNS}
+         FROM topology_links l
+         JOIN workspaces w ON w.id = l.workspace_id
+         JOIN network_assets sa ON sa.id = l.source_asset_id
+         JOIN network_assets ta ON ta.id = l.target_asset_id
+         LEFT JOIN asset_ports sp ON sp.id = l.source_port_id
+         LEFT JOIN asset_ports tp ON tp.id = l.target_port_id"
+    )
+}
 
 fn link_from_row(row: &Row<'_>) -> rusqlite::Result<TopologyLink> {
     Ok(TopologyLink {
@@ -857,6 +998,250 @@ fn validate_coordinate(value: f64, field: &str) -> TopologyResult<()> {
     Ok(())
 }
 
+/// Incident-link query for one snapshot page. The page's internal asset ids are
+/// the only driver; each branch probes an endpoint index, so a workspace with
+/// many links that do not touch the page never contributes rows. `UNION`
+/// deduplicates a link whose two endpoints are both on the page.
+pub(crate) fn snapshot_incident_links_sql(asset_count: usize) -> String {
+    let placeholders = (2..2 + asset_count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{LINK_COLUMNS}
+         FROM (
+             SELECT l2.id FROM topology_links l2 INDEXED BY idx_topology_links_source_asset
+             WHERE l2.workspace_id = ?1 AND l2.source_asset_id IN ({placeholders})
+             UNION
+             SELECT l3.id FROM topology_links l3 INDEXED BY idx_topology_links_target_asset
+             WHERE l3.workspace_id = ?1 AND l3.target_asset_id IN ({placeholders})
+         ) incident
+         JOIN topology_links l ON l.id = incident.id
+         JOIN workspaces w ON w.id = l.workspace_id
+         JOIN network_assets sa ON sa.id = l.source_asset_id
+         JOIN network_assets ta ON ta.id = l.target_asset_id
+         LEFT JOIN asset_ports sp ON sp.id = l.source_port_id
+         LEFT JOIN asset_ports tp ON tp.id = l.target_port_id
+         ORDER BY l.link_id
+         LIMIT ?{}",
+        2 + asset_count
+    )
+}
+
+/// Asset references for returned link endpoints that are not on the page.
+/// Bounded by two endpoints per returned link and ordered by public id.
+fn snapshot_asset_refs_sql(ref_count: usize) -> String {
+    let placeholders = (2..2 + ref_count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "SELECT a.asset_id, a.name, a.kind, (a.router_id IS NOT NULL)
+         FROM network_assets a
+         LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+         JOIN workspaces w ON w.id = COALESCE(a.workspace_id, wd.workspace_id)
+         WHERE a.asset_id IN ({placeholders}) AND w.id = ?1
+         ORDER BY a.asset_id"
+    )
+}
+
+fn load_snapshot_links(
+    conn: &Connection,
+    workspace_internal: i64,
+    page_asset_ids: &[i64],
+    link_limit: usize,
+    control: &TopologyQueryControl,
+) -> TopologyResult<(Vec<TopologyLink>, bool)> {
+    if page_asset_ids.is_empty() {
+        return Ok((Vec::new(), true));
+    }
+    control.check()?;
+    let fetch_limit = i64::try_from(link_limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let sql = snapshot_incident_links_sql(page_asset_ids.len());
+    let mut values = Vec::with_capacity(page_asset_ids.len() + 2);
+    values.push(rusqlite::types::Value::Integer(workspace_internal));
+    values.extend(
+        page_asset_ids
+            .iter()
+            .map(|asset_id| rusqlite::types::Value::Integer(*asset_id)),
+    );
+    values.push(rusqlite::types::Value::Integer(fetch_limit));
+    let mut links = conn
+        .prepare(&sql)?
+        .query_map(rusqlite::params_from_iter(values), link_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    control.check()?;
+    let complete = links.len() <= link_limit;
+    if !complete {
+        links.truncate(link_limit);
+    }
+    Ok((links, complete))
+}
+
+fn load_snapshot_asset_refs(
+    conn: &Connection,
+    workspace_internal: i64,
+    links: &[TopologyLink],
+    page_asset_ids: &HashSet<&str>,
+    control: &TopologyQueryControl,
+) -> TopologyResult<Vec<GraphAssetRef>> {
+    let mut needed = BTreeSet::new();
+    for link in links {
+        for endpoint in [&link.source, &link.target] {
+            if !page_asset_ids.contains(endpoint.asset_id.as_str()) {
+                needed.insert(endpoint.asset_id.clone());
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Ok(Vec::new());
+    }
+    control.check()?;
+    let sql = snapshot_asset_refs_sql(needed.len());
+    let mut values = Vec::with_capacity(needed.len() + 1);
+    values.push(rusqlite::types::Value::Integer(workspace_internal));
+    values.extend(
+        needed
+            .iter()
+            .map(|asset_id| rusqlite::types::Value::Text(asset_id.clone())),
+    );
+    let refs = conn
+        .prepare(&sql)?
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            Ok(GraphAssetRef {
+                asset_id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                managed: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    control.check()?;
+    Ok(refs)
+}
+
+fn load_workspace_overview<F>(
+    conn: &Connection,
+    workspace_internal: i64,
+    control: &TopologyQueryControl,
+    mut visit_devices: F,
+) -> TopologyResult<WorkspaceOverview>
+where
+    F: FnMut(&[WorkspaceOverviewDevice]),
+{
+    let mut asset_counts = BTreeMap::new();
+    let mut push_counts = |rows: Vec<(String, i64)>| {
+        for (kind, count) in rows {
+            *asset_counts.entry(kind).or_insert(0_u64) += u64::try_from(count).unwrap_or(0);
+        }
+    };
+    control.check()?;
+    push_counts(
+        conn.prepare(
+            "SELECT a.kind, COUNT(*)
+             FROM workspace_devices wd
+             JOIN network_assets a ON a.router_id = wd.router_id
+             WHERE wd.workspace_id = ?1
+             GROUP BY a.kind",
+        )?
+        .query_map([workspace_internal], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?,
+    );
+    control.check()?;
+    let unmanaged = conn
+        .prepare(
+            "SELECT a.kind, COUNT(*)
+             FROM network_assets a INDEXED BY idx_network_assets_workspace
+             WHERE a.workspace_id = ?1 AND a.router_id IS NULL
+             GROUP BY a.kind",
+        )?
+        .query_map([workspace_internal], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let unmonitored_asset_count = unmanaged
+        .iter()
+        .map(|(_, count)| u64::try_from(*count).unwrap_or(0))
+        .sum();
+    push_counts(unmanaged);
+    control.check()?;
+    let link_counts = conn
+        .prepare(
+            "SELECT provenance, COUNT(*)
+             FROM topology_links
+             WHERE workspace_id = ?1
+             GROUP BY provenance",
+        )?
+        .query_map([workspace_internal], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    control.check()?;
+    // Walk the membership index in keyset order. Each batch is bounded, is
+    // consumed by the caller (readiness aggregation), and is cleared before the
+    // next query; no offset scan revisits preceding inventory.
+    let mut after_router_id = 0_i64;
+    let mut devices = Vec::with_capacity(WORKSPACE_OVERVIEW_DEVICE_BATCH);
+    let mut statement = conn.prepare(
+        "SELECT wd.router_id, r.internal_uuid, c.poll_interval_secs
+         FROM workspace_devices wd
+         JOIN routers r ON r.id = wd.router_id
+         LEFT JOIN managed_device_config c ON c.router_id = r.id
+         WHERE wd.workspace_id = ?1
+           AND wd.router_id > ?2
+           AND r.management_state = 'managed'
+           AND r.deleted_at_ms IS NULL
+         ORDER BY wd.router_id
+         LIMIT ?3",
+    )?;
+    loop {
+        control.check()?;
+        devices.clear();
+        let mut last_router_id = after_router_id;
+        {
+            let rows = statement.query_map(
+                params![
+                    workspace_internal,
+                    after_router_id,
+                    i64::try_from(WORKSPACE_OVERVIEW_DEVICE_BATCH).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        WorkspaceOverviewDevice {
+                            device_id: row.get(1)?,
+                            poll_interval_secs: row.get(2)?,
+                        },
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (router_id, device) = row?;
+                last_router_id = router_id;
+                devices.push(device);
+            }
+        }
+        let full_batch = devices.len() == WORKSPACE_OVERVIEW_DEVICE_BATCH;
+        if !devices.is_empty() {
+            // A cancellation that arrived while the batch was being read must
+            // stop readiness work before it touches the next batch.
+            control.check()?;
+            visit_devices(&devices);
+            after_router_id = last_router_id;
+        }
+        if !full_batch {
+            break;
+        }
+    }
+    control.check()?;
+    Ok(WorkspaceOverview {
+        asset_counts,
+        unmonitored_asset_count,
+        link_counts,
+    })
+}
+
 impl TrafficDb {
     pub fn create_unmanaged_asset(
         &self,
@@ -935,21 +1320,44 @@ impl TrafficDb {
         limit: usize,
         after_asset_id: Option<&str>,
     ) -> TopologyResult<AssetPage> {
+        self.list_assets_controlled(
+            workspace_id,
+            limit,
+            after_asset_id,
+            &TopologyQueryControl::unbounded(),
+        )
+    }
+
+    /// One bounded page plus its total from one read transaction. The total is
+    /// an aggregate over the workspace-local ownership indexes, and the page is
+    /// always `LIMIT`-bounded.
+    pub(crate) fn list_assets_controlled(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        after_asset_id: Option<&str>,
+        control: &TopologyQueryControl,
+    ) -> TopologyResult<AssetPage> {
         let limit = limit.clamp(1, MAX_ASSETS_PAGE);
-        let conn = self
+        control.check()?;
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let workspace_internal = require_workspace_internal(&conn, workspace_id)?;
-        let total = workspace_asset_count_conn(&conn, workspace_internal)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let workspace_internal = require_workspace_internal(&tx, workspace_id)?;
+        control.check()?;
+        let total = workspace_asset_count_conn(&tx, workspace_internal)?;
+        control.check()?;
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-        let mut assets = conn
+        let mut assets = tx
             .prepare(ASSET_PAGE_SELECT)?
             .query_map(
                 params![workspace_internal, after_asset_id, fetch_limit],
                 asset_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        control.check()?;
         let complete = assets.len() <= limit;
         let next_after_asset_id = if complete {
             None
@@ -957,6 +1365,7 @@ impl TrafficDb {
             assets.truncate(limit);
             assets.last().map(|asset| asset.asset_id.clone())
         };
+        tx.commit()?;
         Ok(AssetPage {
             assets,
             total,
@@ -1155,21 +1564,45 @@ impl TrafficDb {
         limit: usize,
         after_port_id: Option<&str>,
     ) -> TopologyResult<PortPage> {
+        self.list_ports_controlled(
+            workspace_id,
+            asset_id,
+            limit,
+            after_port_id,
+            &TopologyQueryControl::unbounded(),
+        )
+    }
+
+    /// One bounded port page plus its total from one read transaction. Ports
+    /// are workspace- and asset-scoped before any ordering, and the response is
+    /// always `LIMIT`-bounded.
+    pub(crate) fn list_ports_controlled(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        limit: usize,
+        after_port_id: Option<&str>,
+        control: &TopologyQueryControl,
+    ) -> TopologyResult<PortPage> {
         let limit = limit.clamp(1, MAX_PORTS_PAGE);
-        let conn = self
+        control.check()?;
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let workspace_internal = require_workspace_internal(&conn, workspace_id)?;
-        let asset_internal = scoped_asset_internal(&conn, workspace_internal, asset_id)?
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let workspace_internal = require_workspace_internal(&tx, workspace_id)?;
+        let asset_internal = scoped_asset_internal(&tx, workspace_internal, asset_id)?
             .ok_or_else(|| TopologyError::AssetNotFound(asset_id.to_string()))?;
-        let total: i64 = conn.query_row(
+        control.check()?;
+        let total: i64 = tx.query_row(
             "SELECT COUNT(*) FROM asset_ports WHERE asset_id = ?1",
             [asset_internal],
             |row| row.get(0),
         )?;
+        control.check()?;
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-        let mut ports = conn
+        let mut ports = tx
             .prepare(&format!(
                 "{PORT_SELECT}
                  WHERE p.asset_id = ?1 AND (?2 IS NULL OR p.port_id > ?2)
@@ -1181,6 +1614,7 @@ impl TrafficDb {
                 port_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        control.check()?;
         let complete = ports.len() <= limit;
         let next_after_port_id = if complete {
             None
@@ -1188,6 +1622,7 @@ impl TrafficDb {
             ports.truncate(limit);
             ports.last().map(|port| port.port_id.clone())
         };
+        tx.commit()?;
         Ok(PortPage {
             ports,
             total: u64::try_from(total).unwrap_or(0),
@@ -1372,7 +1807,7 @@ impl TrafficDb {
             ],
         )?;
         let link = tx.query_row(
-            &format!("{LINK_SELECT} WHERE l.id = ?1"),
+            &format!("{} WHERE l.id = ?1", link_select()),
             [tx.last_insert_rowid()],
             link_from_row,
         )?;
@@ -1400,10 +1835,11 @@ impl TrafficDb {
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let mut links = conn
             .prepare(&format!(
-                "{LINK_SELECT}
+                "{}
                  WHERE l.workspace_id = ?1 AND (?2 IS NULL OR l.link_id > ?2)
                  ORDER BY l.link_id
-                 LIMIT ?3"
+                 LIMIT ?3",
+                link_select()
             ))?
             .query_map(
                 params![workspace_internal, after_link_id, fetch_limit],
@@ -1425,6 +1861,132 @@ impl TrafficDb {
         })
     }
 
+    /// One paged graph snapshot assembled entirely inside one deferred read
+    /// transaction. SQLite in WAL mode pins that transaction to the state at its
+    /// first read, so a concurrent writer can commit between stages without any
+    /// later stage observing a different asset, link, reference or layout set.
+    ///
+    /// Completeness is derived only from what this response returned: a
+    /// response never claims `graph_complete` while omitting an asset or an
+    /// incident link.
+    pub(crate) fn topology_snapshot(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        after_asset_id: Option<&str>,
+        link_limit: usize,
+        control: &TopologyQueryControl,
+    ) -> TopologyResult<GraphSnapshot> {
+        let limit = limit.clamp(1, MAX_SNAPSHOT_ASSETS_PAGE);
+        let link_limit = link_limit.clamp(1, MAX_SNAPSHOT_LINKS_PAGE);
+        control.check()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let workspace_internal = require_workspace_internal(&tx, workspace_id)?;
+        control.check()?;
+        let asset_total = workspace_asset_count_conn(&tx, workspace_internal)?;
+        let link_total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM topology_links WHERE workspace_id = ?1",
+            [workspace_internal],
+            |row| row.get(0),
+        )?;
+        control.check()?;
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut assets = tx
+            .prepare(ASSET_PAGE_SELECT)?
+            .query_map(
+                params![workspace_internal, after_asset_id, fetch_limit],
+                asset_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = assets.len() > limit;
+        if has_more {
+            assets.truncate(limit);
+        }
+        let next_after_asset_id = if has_more {
+            assets.last().map(|asset| asset.asset_id.clone())
+        } else {
+            None
+        };
+        #[cfg(test)]
+        self.hooks.run_before_snapshot_links();
+        control.check()?;
+        let page_asset_ids = assets
+            .iter()
+            .map(|asset| asset.internal_id)
+            .collect::<Vec<_>>();
+        let (links, links_complete) = load_snapshot_links(
+            &tx,
+            workspace_internal,
+            &page_asset_ids,
+            link_limit,
+            control,
+        )?;
+        let page_asset_public = assets
+            .iter()
+            .map(|asset| asset.asset_id.as_str())
+            .collect::<HashSet<_>>();
+        let asset_refs =
+            load_snapshot_asset_refs(&tx, workspace_internal, &links, &page_asset_public, control)?;
+        control.check()?;
+        let layout = load_layout(&tx, workspace_internal, workspace_id, DEFAULT_VIEW_KEY)?;
+        let mut positions = layout.positions;
+        positions.retain(|position| page_asset_public.contains(position.asset_id.as_str()));
+        control.check()?;
+        let graph_complete = !has_more
+            && links_complete
+            && u64::try_from(assets.len()).unwrap_or(u64::MAX) == asset_total;
+        let layout = TopologyLayout {
+            positions,
+            ..layout
+        };
+        tx.commit()?;
+        Ok(GraphSnapshot {
+            workspace_id: workspace_id.to_string(),
+            assets,
+            links,
+            asset_refs,
+            asset_total,
+            link_total: u64::try_from(link_total).unwrap_or(0),
+            next_after_asset_id,
+            has_more,
+            links_complete,
+            graph_complete,
+            layout,
+        })
+    }
+
+    /// Workspace-local inventory counts from one read transaction. Managed
+    /// devices are streamed in bounded keyset batches to `visit_devices`, where
+    /// the caller combines live runtime readiness because it is not SQLite
+    /// state. The transaction snapshot guarantees the membership set and counts
+    /// describe one database state; readiness is sampled per batch while that
+    /// snapshot is being read.
+    pub(crate) fn workspace_overview<F>(
+        &self,
+        workspace_id: &str,
+        control: &TopologyQueryControl,
+        visit_devices: F,
+    ) -> TopologyResult<WorkspaceOverview>
+    where
+        F: FnMut(&[WorkspaceOverviewDevice]),
+    {
+        control.check()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let workspace_internal = require_workspace_internal(&tx, workspace_id)?;
+        let overview = load_workspace_overview(&tx, workspace_internal, control, visit_devices)?;
+        control.check()?;
+        tx.commit()?;
+        Ok(overview)
+    }
+
     pub fn update_manual_link(
         &self,
         workspace_id: &str,
@@ -1433,19 +1995,22 @@ impl TrafficDb {
         expected_revision: u64,
         now_ms: i64,
     ) -> TopologyResult<TopologyLink> {
-        let relation = validate_enum(update.relation, &LINK_RELATIONS, "relation")?;
-        let layer = validate_enum(update.layer, &LINK_LAYERS, "layer")?;
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let workspace_internal = require_workspace_internal(&tx, workspace_id)?;
-        let current: Option<LinkRevisionRow> = tx
+        let current: Option<LinkUpdateRow> = tx
             .query_row(
-                "SELECT id, provenance, label, notes, revision
-                 FROM topology_links
-                 WHERE link_id = ?1 AND workspace_id = ?2",
+                "SELECT l.id, l.provenance, sa.asset_id, sp.port_id, ta.asset_id, tp.port_id,
+                        l.relation, l.layer, l.label, l.notes, l.revision
+                 FROM topology_links l
+                 JOIN network_assets sa ON sa.id = l.source_asset_id
+                 JOIN network_assets ta ON ta.id = l.target_asset_id
+                 LEFT JOIN asset_ports sp ON sp.id = l.source_port_id
+                 LEFT JOIN asset_ports tp ON tp.id = l.target_port_id
+                 WHERE l.link_id = ?1 AND l.workspace_id = ?2",
                 params![link_id, workspace_internal],
                 |row| {
                     Ok((
@@ -1454,11 +2019,30 @@ impl TrafficDb {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((internal, provenance, current_label, current_notes, revision)) = current else {
+        let Some((
+            internal,
+            provenance,
+            current_source_asset,
+            current_source_port,
+            current_target_asset,
+            current_target_port,
+            current_relation,
+            current_layer,
+            current_label,
+            current_notes,
+            revision,
+        )) = current
+        else {
             return Err(TopologyError::LinkNotFound(link_id.to_string()));
         };
         if provenance != "manual" {
@@ -1467,6 +2051,28 @@ impl TrafficDb {
         if revision_from_db(revision)? != expected_revision {
             return Err(TopologyError::RevisionConflict);
         }
+        // Omitted fields keep the stored value; an explicit null on a required
+        // field is rejected by the API before reaching this helper.
+        let stored_source = LinkEndpoint {
+            asset_id: current_source_asset,
+            port_id: current_source_port,
+        };
+        let stored_target = LinkEndpoint {
+            asset_id: current_target_asset,
+            port_id: current_target_port,
+        };
+        let source = update.source.unwrap_or(&stored_source);
+        let target = update.target.unwrap_or(&stored_target);
+        let relation = validate_enum(
+            update.relation.unwrap_or(&current_relation),
+            &LINK_RELATIONS,
+            "relation",
+        )?;
+        let layer = validate_enum(
+            update.layer.unwrap_or(&current_layer),
+            &LINK_LAYERS,
+            "layer",
+        )?;
         let label = update
             .label
             .map(|value| validate_optional(value, LINK_LABEL_MAX_CHARS, "label"))
@@ -1477,8 +2083,8 @@ impl TrafficDb {
             .map(|value| validate_optional(value, DESCRIPTION_MAX_CHARS, "notes"))
             .transpose()?
             .unwrap_or(current_notes);
-        let (source_asset, source_port) = resolve_endpoint(&tx, workspace_internal, update.source)?;
-        let (target_asset, target_port) = resolve_endpoint(&tx, workspace_internal, update.target)?;
+        let (source_asset, source_port) = resolve_endpoint(&tx, workspace_internal, source)?;
+        let (target_asset, target_port) = resolve_endpoint(&tx, workspace_internal, target)?;
         if source_asset == target_asset {
             return Err(TopologyError::Invalid(
                 "a link must connect two distinct assets".into(),
@@ -1513,7 +2119,7 @@ impl TrafficDb {
             return Err(TopologyError::RevisionConflict);
         }
         let link = tx.query_row(
-            &format!("{LINK_SELECT} WHERE l.id = ?1"),
+            &format!("{} WHERE l.id = ?1", link_select()),
             [internal],
             link_from_row,
         )?;
@@ -1559,12 +2165,28 @@ impl TrafficDb {
     }
 
     pub fn get_layout(&self, workspace_id: &str, view_key: &str) -> TopologyResult<TopologyLayout> {
-        let conn = self
+        self.get_layout_controlled(workspace_id, view_key, &TopologyQueryControl::unbounded())
+    }
+
+    /// Layout revision, viewport, positions and completeness inside one read
+    /// transaction, so the counts cannot disagree with the returned set.
+    pub(crate) fn get_layout_controlled(
+        &self,
+        workspace_id: &str,
+        view_key: &str,
+        control: &TopologyQueryControl,
+    ) -> TopologyResult<TopologyLayout> {
+        control.check()?;
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let workspace_internal = require_workspace_internal(&conn, workspace_id)?;
-        load_layout(&conn, workspace_internal, workspace_id, view_key)
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let workspace_internal = require_workspace_internal(&tx, workspace_id)?;
+        let layout = load_layout(&tx, workspace_internal, workspace_id, view_key)?;
+        control.check()?;
+        tx.commit()?;
+        Ok(layout)
     }
 
     pub fn put_layout(

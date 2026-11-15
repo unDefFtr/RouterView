@@ -49,4 +49,7 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     /// Bounds expensive historical traffic queries independently of request count.
     pub traffic_query_limit: Arc<Semaphore>,
+    /// Bounds graph, port, layout, overview and member-device reads
+    /// independently of request count.
+    pub topology_query_limit: Arc<Semaphore>,
 }

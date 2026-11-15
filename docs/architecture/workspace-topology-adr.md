@@ -1088,17 +1088,21 @@ Endpoint and cascade behavior:
 ```
 
 `unmonitored_asset_count` is the count of assets with `router_id IS NULL`.
-Counts are inventory and readiness facts, not a network health verdict; the
-adapter must not label a workspace "healthy" from one device's poll.
+Inventory counts and the managed-device membership set come from one read
+transaction. Device readiness is live runtime state sampled in bounded keyset
+batches while that snapshot is read, so a worker may transition during
+aggregation. Counts are inventory and readiness facts, not a network health
+verdict; the adapter must not label a workspace "healthy" from one device's
+poll.
 
 ## API contracts
 
 Implemented for the v9 Workspace surface (RV-017 persistence, RV-018 HTTP API):
 the first seven rows below, the optional `workspace_id` on
 `POST /api/managed-devices`, and the additive `workspace_id`/`asset_id` device
-fields. Asset, port, link, layout and overview routes are proposed for RV-020
-and RV-021 and are not mounted. The typed frontend client for the implemented
-workspace surface ships in RV-019 (see that milestone; it is not part of RV-018).
+fields. The asset, port, link, layout and overview rows are mounted by RV-021 on
+the v10 persistence layer. The typed frontend clients ship with their owning
+milestones (RV-019 for the Workspace surface, RV-021 for the graph routes).
 All routes are authenticated and mount on the existing protected router
 ([router.rs](../../backend/src/router.rs), `create_router`). Reads require any
 live session; every mutation (`POST`, `PUT`, `DELETE`) requires the admin role
@@ -1208,15 +1212,17 @@ Payloads (exact keys):
 
 `graph_complete` describes that response, not the workspace. It is true only
 when the response contains every asset and every incident link of the
-workspace: `has_more=false`, `links_complete=true` and the returned asset count
-equals `totals.asset_count`. A multi-page workspace can therefore never report
-`graph_complete=true` for an individual page; the client must not claim
-completeness from one page. `has_more` is true exactly when `next_cursor` is
-present; `links_complete` is false when the page's incident links exceed
-`MAX_SNAPSHOT_LINKS_PAGE`. A client must not render such a page as the complete
-network. `asset_refs` carries only enough identity for an off-page link endpoint
-(`asset_id`, `name`, `kind`, `managed`); it is not an asset payload and its
-fields must not be used for inventory decisions.
+workspace: `has_more=false`, `links_complete=true`, the returned asset count and
+the number of distinct returned asset identities both equal
+`totals.asset_count`, the number of distinct returned links equals
+`totals.link_count`, and `asset_refs` is empty. A multi-page workspace can
+therefore never report `graph_complete=true` for an individual page; the client
+must not claim completeness from one page. `has_more` is true exactly when
+`next_cursor` is present; `links_complete` is false when the page's incident
+links exceed `MAX_SNAPSHOT_LINKS_PAGE`. A client must not render such a page as
+the complete network. `asset_refs` carries only enough identity for an off-page
+link endpoint (`asset_id`, `name`, `kind`, `managed`); it is not an asset payload
+and its fields must not be used for inventory decisions.
 
 Request bodies (exact keys; every mutation body is `deny_unknown_fields`):
 
@@ -1335,7 +1341,8 @@ RV-019's directory, route context, member directory, typed client, and minimal
 metadata controls are implemented in the current working tree; see
 [Workspace frontend](../workspace-frontend.md) for usage and compatibility.
 Topology, overview, inspectors, and consolidated navigation remain proposed for
-RV-022 through RV-027.
+RV-022 through RV-027; the RV-021 graph HTTP API and its typed client are
+implemented, while no topology view is mounted.
 
 | Path | Name | Purpose | Milestone |
 | --- | --- | --- | --- |

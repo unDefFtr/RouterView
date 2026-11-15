@@ -32,18 +32,26 @@ fn now_ms() -> i64 {
 }
 
 fn encode_cursor(device_id: &str) -> String {
-    format!(
-        "{CURSOR_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(device_id.as_bytes())
-    )
+    encode_cursor_with_prefix(CURSOR_PREFIX, device_id)
 }
 
 fn decode_cursor(raw: &str) -> Result<String, AppError> {
+    decode_cursor_with_prefix(CURSOR_PREFIX, raw)
+}
+
+/// Opaque, versioned cursors. The prefix makes another endpoint's cursor scheme
+/// invalid instead of silently reinterpretable. The payload is the last
+/// returned public id, which is also the page ordering key.
+pub(crate) fn encode_cursor_with_prefix(prefix: &str, key: &str) -> String {
+    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(key.as_bytes()))
+}
+
+pub(crate) fn decode_cursor_with_prefix(prefix: &str, raw: &str) -> Result<String, AppError> {
     let invalid = || AppError::InvalidData("cursor is invalid".into());
     if raw.len() > CURSOR_MAX_LEN {
         return Err(invalid());
     }
-    let encoded = raw.strip_prefix(CURSOR_PREFIX).ok_or_else(invalid)?;
+    let encoded = raw.strip_prefix(prefix).ok_or_else(invalid)?;
     if encoded.is_empty() {
         return Err(invalid());
     }
@@ -58,7 +66,7 @@ fn decode_cursor(raw: &str) -> Result<String, AppError> {
 /// path ids are rejected as 400 `invalid_path` before any database work; a
 /// syntactically valid but unknown id stays 404. Device identifiers are
 /// deliberately not constrained here because legacy device ids are not UUIDs.
-fn workspace_path_id(raw: &str) -> Result<&str, AppError> {
+pub(crate) fn workspace_path_id(raw: &str) -> Result<&str, AppError> {
     if raw.len() > 64 || uuid::Uuid::parse_str(raw).is_err() {
         return Err(AppError::InvalidRequest {
             status: StatusCode::BAD_REQUEST,
@@ -236,19 +244,28 @@ pub async fn list_workspace_devices(
     let workspace_id = workspace_path_id(&workspace_id)?;
     let limit = page_limit(&query)?;
     let after_device_id = query.cursor.as_deref().map(decode_cursor).transpose()?;
-    let page =
-        state
-            .traffic_db
-            .list_workspace_devices(workspace_id, limit, after_device_id.as_deref())?;
-    let total = state.traffic_db.workspace_device_count(workspace_id)?;
-    let router_ids = page
-        .devices
-        .iter()
-        .map(|member| member.router_id)
-        .collect::<Vec<_>>();
-    let mut rows = state
-        .traffic_db
-        .live_managed_device_rows(&router_ids)?
+    let traffic_db = state.traffic_db.clone();
+    let workspace = workspace_id.to_string();
+    // Membership page, total and the page's managed-device rows come from one
+    // bounded read under the topology query limit, so the reported total always
+    // describes the same membership set as the returned entries.
+    let (page, rows) = crate::api::topology::run_topology_read(&state, move |control| {
+        let page = traffic_db.list_workspace_devices_controlled(
+            &workspace,
+            limit,
+            after_device_id.as_deref(),
+            &control,
+        )?;
+        let router_ids = page
+            .devices
+            .iter()
+            .map(|member| member.router_id)
+            .collect::<Vec<_>>();
+        let rows = traffic_db.live_managed_device_rows(&router_ids)?;
+        Ok::<_, WorkspaceError>((page, rows))
+    })
+    .await?;
+    let mut rows = rows
         .into_iter()
         .map(|row| (row.router_id, row))
         .collect::<HashMap<i64, ManagedDeviceRow>>();
@@ -270,7 +287,7 @@ pub async fn list_workspace_devices(
     let next_cursor = page.next_after_device_id.as_deref().map(encode_cursor);
     Ok(Json(json!({
         "devices": devices,
-        "total": total,
+        "total": page.total,
         "page": {
             "limit": limit,
             "cursor": query.cursor,

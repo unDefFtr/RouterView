@@ -154,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         device_coordinator: coordinator_control.clone(),
         shutdown_tx: shutdown_tx.clone(),
         traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+        topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
     });
 
     // Build the router

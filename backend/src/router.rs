@@ -50,6 +50,44 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             put(api::workspaces::move_workspace_device),
         )
         .route(
+            "/api/workspaces/{workspace_id}/assets",
+            get(api::topology::list_assets).post(api::topology::create_asset),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/assets/{asset_id}",
+            get(api::topology::get_asset)
+                .put(api::topology::update_asset)
+                .delete(api::topology::delete_asset),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/assets/{asset_id}/ports",
+            get(api::topology::list_ports).post(api::topology::create_port),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/assets/{asset_id}/ports/{port_id}",
+            put(api::topology::update_port).delete(api::topology::delete_port),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/topology",
+            get(api::topology::topology_snapshot),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/links",
+            post(api::topology::create_link),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/links/{link_id}",
+            put(api::topology::update_link).delete(api::topology::delete_link),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/layout",
+            get(api::topology::get_layout).put(api::topology::put_layout),
+        )
+        .route(
+            "/api/workspaces/{workspace_id}/overview",
+            get(api::topology::workspace_overview),
+        )
+        .route(
             "/api/managed-devices",
             get(api::managed_devices::list_devices).post(api::managed_devices::register_device),
         )
@@ -233,6 +271,32 @@ mod tests {
             device_coordinator: coordinator.control(),
             shutdown_tx,
             traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+            topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
+    }
+
+    /// Reuses every shared runtime handle of `state` but replaces the topology
+    /// admission semaphore so tests can observe 429s and permit recovery.
+    fn with_topology_query_limit(state: &Arc<AppState>, permits: usize) -> Arc<AppState> {
+        Arc::new(AppState {
+            config: state.config.clone(),
+            ws_connections: state.ws_connections.clone(),
+            ws_sessions: state.ws_sessions.clone(),
+            last_snapshot: state.last_snapshot.clone(),
+            traffic_db: state.traffic_db.clone(),
+            probe_targets: state.probe_targets.clone(),
+            secret_cipher: state.secret_cipher.clone(),
+            instance_id: state.instance_id.clone(),
+            public_origin: state.public_origin.clone(),
+            auth_security: state.auth_security.clone(),
+            oidc: state.oidc.clone(),
+            setup_token_path: state.setup_token_path.clone(),
+            setup_token_lock: std::sync::Mutex::new(()),
+            setup_shutdown_tx: state.setup_shutdown_tx.clone(),
+            device_coordinator: state.device_coordinator.clone(),
+            shutdown_tx: state.shutdown_tx.clone(),
+            traffic_query_limit: state.traffic_query_limit.clone(),
+            topology_query_limit: Arc::new(tokio::sync::Semaphore::new(permits)),
         })
     }
 
@@ -4408,4 +4472,7 @@ mod tests {
         assert!(deleted["workspace_id"].is_null());
         assert!(deleted["asset_id"].is_null());
     }
+
+    #[path = "topology_api_tests.rs"]
+    mod topology_api;
 }

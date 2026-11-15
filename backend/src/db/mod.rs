@@ -40,6 +40,18 @@ pub use workspaces::{
 };
 
 #[allow(unused_imports)]
+pub(crate) use topology::{
+    AssetPage, AssetPort, AssetUpdate, GraphAssetRef, GraphSnapshot, LayoutPosition, LayoutUpdate,
+    LinkEndpoint, LinkPage, LinkUpdate, NetworkAsset, NewAsset, NewLink, NewPort, PortPage,
+    PortUpdate, TopologyError, TopologyLayout, TopologyLink, TopologyQueryControl, TopologyResult,
+    WorkspaceOverview, DEFAULT_ASSETS_PAGE, DEFAULT_LINKS_PAGE, DEFAULT_PORTS_PAGE,
+    DEFAULT_SNAPSHOT_ASSETS_PAGE, DEFAULT_SNAPSHOT_LINKS_PAGE, DEFAULT_VIEW_KEY, MAX_ASSETS_PAGE,
+    MAX_LAYOUT_ASSETS, MAX_LINKS_PAGE, MAX_MANUAL_ASSETS_PER_WORKSPACE,
+    MAX_MANUAL_LINKS_PER_WORKSPACE, MAX_MANUAL_PORTS_PER_ASSET, MAX_PORTS_PAGE,
+    MAX_SNAPSHOT_ASSETS_PAGE, MAX_SNAPSHOT_LINKS_PAGE,
+};
+
+#[allow(unused_imports)]
 pub use key_management::{
     rotate_key, verify_key, KeyManagementError, KeyRotationReport, KeyVerificationReport,
 };
@@ -135,6 +147,7 @@ pub(crate) struct TestHooks {
     pub(crate) before_sample_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) before_runtime_reconcile: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) before_override_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) before_snapshot_links: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(test)]
@@ -181,6 +194,17 @@ impl TestHooks {
 
     pub(crate) fn run_before_override_apply(&self) {
         run_hook(&self.before_override_apply);
+    }
+
+    pub(crate) fn set_before_snapshot_links(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_snapshot_links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn run_before_snapshot_links(&self) {
+        run_hook(&self.before_snapshot_links);
     }
 }
 

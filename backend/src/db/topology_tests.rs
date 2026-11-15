@@ -1,5 +1,8 @@
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{params, Connection, StatementStatus};
@@ -7,11 +10,11 @@ use rusqlite::{params, Connection, StatementStatus};
 use super::device_config::{ManagedDeviceConnection, ManagedRegistration};
 use super::schema;
 use super::topology::{
-    normalize_asset_name, normalize_observed_port_label, AssetUpdate, LayoutPosition, LayoutUpdate,
-    LinkEndpoint, LinkUpdate, NewAsset, NewLink, NewPort, PortUpdate, TopologyError,
-    ASSET_PAGE_SELECT, DEVICE_LINK_GUARD_SELECT, MAX_LAYOUT_ASSETS,
-    MAX_MANUAL_ASSETS_PER_WORKSPACE, MAX_MANUAL_LINKS_PER_WORKSPACE, MAX_MANUAL_PORTS_PER_ASSET,
-    WORKSPACE_ASSET_COUNT_SELECT,
+    normalize_asset_name, normalize_observed_port_label, snapshot_incident_links_sql, AssetUpdate,
+    LayoutPosition, LayoutUpdate, LinkEndpoint, LinkUpdate, NewAsset, NewLink, NewPort, PortUpdate,
+    TopologyError, TopologyQueryControl, ASSET_PAGE_SELECT, DEVICE_LINK_GUARD_SELECT,
+    MAX_LAYOUT_ASSETS, MAX_MANUAL_ASSETS_PER_WORKSPACE, MAX_MANUAL_LINKS_PER_WORKSPACE,
+    MAX_MANUAL_PORTS_PER_ASSET, WORKSPACE_ASSET_COUNT_SELECT, WORKSPACE_OVERVIEW_DEVICE_BATCH,
 };
 use super::workspaces::{Workspace, WorkspaceError};
 use super::{ManagedRouterBinding, TombstoneOutcome, TrafficDb};
@@ -147,6 +150,57 @@ fn internal_workspace_id(conn: &Connection, public_id: &str) -> i64 {
         |row| row.get(0),
     )
     .unwrap()
+}
+
+/// Seeds managed routers, memberships and their managed assets directly so the
+/// overview can be exercised above the 500-device manual/read budgets without
+/// paying per-device registration cost.
+fn seed_managed_devices(db: &TrafficDb, workspace: &str, count: usize) {
+    let conn = db.test_connection();
+    let workspace_internal = internal_workspace_id(&conn, workspace);
+    conn.execute_batch("BEGIN").unwrap();
+    {
+        let mut router = conn
+            .prepare(
+                "INSERT INTO routers(internal_uuid, fallback_target, identity_source,
+                     first_seen_at_ms, last_seen_at_ms, management_state)
+                 VALUES(?1, ?2, 'fallback', 1, 2, 'managed')",
+            )
+            .unwrap();
+        let mut membership = conn
+            .prepare(
+                "INSERT INTO workspace_devices(router_id, workspace_id, added_at_ms)
+                 VALUES(?1, ?2, 1)",
+            )
+            .unwrap();
+        let mut asset = conn
+            .prepare(
+                "INSERT INTO network_assets(asset_id, router_id, workspace_id, kind, name,
+                     revision, created_at_ms, updated_at_ms)
+                 VALUES(?1, ?2, NULL, 'router', ?3, 0, 1, 1)",
+            )
+            .unwrap();
+        for index in 0..count {
+            router
+                .execute(params![
+                    format!("device/batch-{index:05}"),
+                    format!("192.0.2.{}", index % 250 + 1)
+                ])
+                .unwrap();
+            let router_id = conn.last_insert_rowid();
+            membership
+                .execute(params![router_id, workspace_internal])
+                .unwrap();
+            asset
+                .execute(params![
+                    format!("asset-batch-{index:05}"),
+                    router_id,
+                    format!("Device {index}")
+                ])
+                .unwrap();
+        }
+    }
+    conn.execute_batch("COMMIT").unwrap();
 }
 
 /// Seeds unmanaged assets directly because the admission API caps a workspace
@@ -1869,10 +1923,10 @@ fn links_validate_scope_ports_provenance_and_cascade_behavior() {
             &default,
             &link.link_id,
             LinkUpdate {
-                source: &endpoint(&a.asset_id, None),
-                target: &endpoint(&b.asset_id, None),
-                relation: "logical",
-                layer: "logical",
+                source: Some(&endpoint(&a.asset_id, None)),
+                target: Some(&endpoint(&b.asset_id, None)),
+                relation: Some("logical"),
+                layer: Some("logical"),
                 label: Some(None),
                 notes: Some(Some("moved")),
             },
@@ -1890,10 +1944,10 @@ fn links_validate_scope_ports_provenance_and_cascade_behavior() {
             &default,
             &link.link_id,
             LinkUpdate {
-                source: &endpoint(&a.asset_id, None),
-                target: &endpoint(&b.asset_id, None),
-                relation: "physical",
-                layer: "physical",
+                source: Some(&endpoint(&a.asset_id, None)),
+                target: Some(&endpoint(&b.asset_id, None)),
+                relation: Some("physical"),
+                layer: Some("physical"),
                 label: None,
                 notes: None,
             },
@@ -1991,10 +2045,10 @@ fn links_validate_scope_ports_provenance_and_cascade_behavior() {
             &default,
             "observed-link",
             LinkUpdate {
-                source: &endpoint(&a.asset_id, None),
-                target: &endpoint(&b.asset_id, None),
-                relation: "physical",
-                layer: "physical",
+                source: Some(&endpoint(&a.asset_id, None)),
+                target: Some(&endpoint(&b.asset_id, None)),
+                relation: Some("physical"),
+                layer: Some("physical"),
                 label: None,
                 notes: None,
             },
@@ -3775,5 +3829,677 @@ fn referenced_port_deletion_persists_partial_null_endpoint() {
         })
         .unwrap(),
         0
+    );
+}
+
+// ── RV-021 paged snapshots and overview ────────────────────────────
+
+fn create_asset(
+    db: &TrafficDb,
+    workspace_id: &str,
+    kind: &str,
+    name: &str,
+) -> super::topology::NetworkAsset {
+    db.create_unmanaged_asset(workspace_id, new_asset(kind, name), 30)
+        .unwrap()
+}
+
+fn create_link(
+    db: &TrafficDb,
+    workspace_id: &str,
+    source: &str,
+    target: &str,
+) -> super::topology::TopologyLink {
+    let source = LinkEndpoint {
+        asset_id: source.to_string(),
+        port_id: None,
+    };
+    let target = LinkEndpoint {
+        asset_id: target.to_string(),
+        port_id: None,
+    };
+    db.create_manual_link(
+        workspace_id,
+        NewLink {
+            source: &source,
+            target: &target,
+            relation: "physical",
+            layer: None,
+            label: None,
+            notes: None,
+        },
+        40,
+    )
+    .unwrap()
+}
+
+fn asset_by_id<'a>(
+    snapshot: &'a super::topology::GraphSnapshot,
+    asset_id: &str,
+) -> &'a super::topology::NetworkAsset {
+    snapshot
+        .assets
+        .iter()
+        .find(|asset| asset.asset_id == asset_id)
+        .expect("returned asset")
+}
+
+#[test]
+fn snapshot_pages_assets_and_derives_completeness_from_the_response() {
+    let db = test_db();
+    let empty = create_workspace(&db, "Empty");
+    let empty_snapshot = db
+        .topology_snapshot(&empty.workspace_id, 500, None, 2000, &Default::default())
+        .unwrap();
+    assert_eq!(empty_snapshot.asset_total, 0);
+    assert_eq!(empty_snapshot.link_total, 0);
+    assert!(empty_snapshot.assets.is_empty());
+    assert!(empty_snapshot.links.is_empty());
+    assert!(empty_snapshot.asset_refs.is_empty());
+    assert!(!empty_snapshot.has_more);
+    assert!(empty_snapshot.links_complete);
+    assert!(empty_snapshot.graph_complete);
+    assert_eq!(empty_snapshot.layout.asset_count, 0);
+    assert_eq!(empty_snapshot.layout.stored_count, 0);
+    assert!(empty_snapshot.layout.complete);
+
+    let workspace = create_workspace(&db, "Mixed");
+    let first = create_asset(&db, &workspace.workspace_id, "switch", "First");
+    let second = create_asset(&db, &workspace.workspace_id, "server", "Second");
+    let third = create_asset(&db, &workspace.workspace_id, "host", "Third");
+    create_link(
+        &db,
+        &workspace.workspace_id,
+        &first.asset_id,
+        &second.asset_id,
+    );
+    create_link(
+        &db,
+        &workspace.workspace_id,
+        &second.asset_id,
+        &third.asset_id,
+    );
+
+    let first_page = db
+        .topology_snapshot(&workspace.workspace_id, 2, None, 2000, &Default::default())
+        .unwrap();
+    assert_eq!(first_page.asset_total, 3);
+    assert_eq!(first_page.link_total, 2);
+    assert_eq!(first_page.assets.len(), 2);
+    assert!(first_page.has_more);
+    assert!(!first_page.graph_complete);
+    assert!(first_page.links_complete);
+    let cursor = first_page
+        .next_after_asset_id
+        .clone()
+        .expect("a truncated asset page has a continuation");
+    assert_eq!(
+        first_page
+            .assets
+            .last()
+            .map(|asset| asset.asset_id.as_str()),
+        Some(cursor.as_str())
+    );
+
+    let second_page = db
+        .topology_snapshot(
+            &workspace.workspace_id,
+            2,
+            Some(&cursor),
+            2000,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(second_page.asset_total, 3);
+    assert_eq!(second_page.assets.len(), 1);
+    assert!(!second_page.has_more);
+    assert!(second_page.next_after_asset_id.is_none());
+    // One page never contains every asset, so it never claims the graph.
+    assert!(!second_page.graph_complete);
+    assert!(second_page.links_complete);
+
+    let mut traversed = first_page
+        .assets
+        .iter()
+        .chain(second_page.assets.iter())
+        .map(|asset| asset.asset_id.clone())
+        .collect::<Vec<_>>();
+    traversed.sort();
+    let mut expected = vec![
+        first.asset_id.clone(),
+        second.asset_id.clone(),
+        third.asset_id.clone(),
+    ];
+    expected.sort();
+    assert_eq!(traversed, expected);
+
+    let complete = db
+        .topology_snapshot(
+            &workspace.workspace_id,
+            500,
+            None,
+            2000,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(complete.assets.len(), 3);
+    assert!(!complete.has_more);
+    assert!(complete.links_complete);
+    assert!(complete.graph_complete);
+    assert_eq!(complete.links.len(), 2);
+    assert!(complete.asset_refs.is_empty());
+}
+
+#[test]
+fn snapshot_returns_incident_links_offpage_refs_and_link_completeness() {
+    let db = test_db();
+    let workspace = create_workspace(&db, "Triangle");
+    let a = create_asset(&db, &workspace.workspace_id, "switch", "A");
+    let b = create_asset(&db, &workspace.workspace_id, "switch", "B");
+    let c = create_asset(&db, &workspace.workspace_id, "switch", "C");
+    create_link(&db, &workspace.workspace_id, &a.asset_id, &b.asset_id);
+    create_link(&db, &workspace.workspace_id, &b.asset_id, &c.asset_id);
+    create_link(&db, &workspace.workspace_id, &a.asset_id, &c.asset_id);
+
+    let page = db
+        .topology_snapshot(&workspace.workspace_id, 2, None, 2000, &Default::default())
+        .unwrap();
+    let page_ids = page
+        .assets
+        .iter()
+        .map(|asset| asset.asset_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(page_ids.len(), 2);
+    assert_eq!(page.link_total, 3);
+    assert_eq!(page.links.len(), 3);
+    assert!(page.links_complete);
+    // Every returned link touches the page, and every endpoint is resolvable
+    // either from the asset page or from the reference list.
+    let ref_ids = page
+        .asset_refs
+        .iter()
+        .map(|reference| reference.asset_id.clone())
+        .collect::<Vec<_>>();
+    let mut sorted_refs = ref_ids.clone();
+    sorted_refs.sort();
+    sorted_refs.dedup();
+    assert_eq!(ref_ids, sorted_refs);
+    for link in &page.links {
+        assert!(
+            page_ids.contains(&link.source.asset_id) || page_ids.contains(&link.target.asset_id),
+            "incident link has no endpoint on the page"
+        );
+        for endpoint in [&link.source, &link.target] {
+            assert!(
+                page_ids.contains(&endpoint.asset_id) || ref_ids.contains(&endpoint.asset_id),
+                "endpoint {} is neither on the page nor referenced",
+                endpoint.asset_id
+            );
+        }
+    }
+    assert_eq!(ref_ids.len(), 1);
+    let missing = [&a, &b, &c]
+        .into_iter()
+        .find(|asset| !page_ids.contains(&asset.asset_id))
+        .expect("one asset is off the page");
+    assert_eq!(ref_ids[0], missing.asset_id);
+    let full = db
+        .topology_snapshot(
+            &workspace.workspace_id,
+            500,
+            None,
+            2000,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        page.asset_refs[0].name,
+        asset_by_id(&full, &missing.asset_id).name
+    );
+
+    let truncated = db
+        .topology_snapshot(&workspace.workspace_id, 2, None, 1, &Default::default())
+        .unwrap();
+    assert_eq!(truncated.links.len(), 1);
+    assert!(!truncated.links_complete);
+    assert!(!truncated.graph_complete);
+    for link in &truncated.links {
+        for endpoint in [&link.source, &link.target] {
+            assert!(
+                page_ids.contains(&endpoint.asset_id)
+                    || truncated
+                        .asset_refs
+                        .iter()
+                        .any(|reference| reference.asset_id == endpoint.asset_id),
+                "truncated page lost an endpoint reference"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_layout_positions_are_limited_to_the_returned_assets() {
+    let db = test_db();
+    let workspace = create_workspace(&db, "Layout page");
+    let a = create_asset(&db, &workspace.workspace_id, "switch", "A");
+    let b = create_asset(&db, &workspace.workspace_id, "switch", "B");
+    let c = create_asset(&db, &workspace.workspace_id, "switch", "C");
+    let positions = vec![
+        LayoutPosition {
+            asset_id: a.asset_id.clone(),
+            x: 1.0,
+            y: 2.0,
+        },
+        LayoutPosition {
+            asset_id: b.asset_id.clone(),
+            x: 3.0,
+            y: 4.0,
+        },
+        LayoutPosition {
+            asset_id: c.asset_id.clone(),
+            x: 5.0,
+            y: 6.0,
+        },
+    ];
+    db.put_layout(
+        &workspace.workspace_id,
+        "default",
+        LayoutUpdate {
+            expected_revision: 0,
+            viewport_x: 10.0,
+            viewport_y: 20.0,
+            viewport_zoom: 1.0,
+            positions,
+        },
+        50,
+    )
+    .unwrap();
+
+    let page = db
+        .topology_snapshot(&workspace.workspace_id, 2, None, 2000, &Default::default())
+        .unwrap();
+    assert_eq!(page.layout.stored_count, 3);
+    assert_eq!(page.layout.asset_count, 3);
+    assert!(page.layout.complete);
+    assert!(!page.layout.positions.is_empty());
+    assert!(page.layout.positions.len() <= 2);
+    let page_ids = page
+        .assets
+        .iter()
+        .map(|asset| asset.asset_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    for position in &page.layout.positions {
+        assert!(
+            page_ids.contains(position.asset_id.as_str()),
+            "snapshot leaked a position for an off-page asset"
+        );
+    }
+
+    let full = db
+        .topology_snapshot(
+            &workspace.workspace_id,
+            500,
+            None,
+            2000,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(full.layout.positions.len(), 3);
+}
+
+#[test]
+fn snapshot_is_one_consistent_database_state_across_concurrent_mutations() {
+    let directory = std::env::temp_dir().join(format!(
+        "routerview-snapshot-consistency-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("routerview.db");
+    let db = TrafficDb::open(&path).unwrap();
+    let workspace = create_workspace(&db, "Consistency");
+    let a = create_asset(&db, &workspace.workspace_id, "switch", "A");
+    let b = create_asset(&db, &workspace.workspace_id, "switch", "B");
+    let link = create_link(&db, &workspace.workspace_id, &a.asset_id, &b.asset_id);
+    let workspace_internal = {
+        let conn = db.test_connection();
+        internal_workspace_id(&conn, &workspace.workspace_id)
+    };
+
+    let writer_path = path.clone();
+    let deleted_link = link.link_id.clone();
+    db.hooks.set_before_snapshot_links(Some(Arc::new(move || {
+        let writer = Connection::open(&writer_path).unwrap();
+        writer.busy_timeout(Duration::from_secs(5)).unwrap();
+        writer.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        writer
+            .execute(
+                "INSERT INTO network_assets(asset_id, router_id, workspace_id, kind, name,
+                         revision, created_at_ms, updated_at_ms)
+                     VALUES('concurrent-asset', NULL, ?1, 'host', 'Concurrent host', 0, 5, 5)",
+                [workspace_internal],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "DELETE FROM topology_links WHERE link_id = ?1",
+                [deleted_link.as_str()],
+            )
+            .unwrap();
+    })));
+
+    let snapshot = db
+        .topology_snapshot(
+            &workspace.workspace_id,
+            500,
+            None,
+            2000,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.asset_total, 2);
+    assert_eq!(snapshot.assets.len(), 2);
+    assert_eq!(snapshot.link_total, 1);
+    assert_eq!(snapshot.links.len(), 1);
+    assert_eq!(snapshot.layout.asset_count, 2);
+    assert!(snapshot.graph_complete);
+
+    // The other connection committed while the read transaction was open, so a
+    // fresh snapshot observes the mutation the first snapshot had to hide.
+    let after = db
+        .topology_snapshot(
+            &workspace.workspace_id,
+            500,
+            None,
+            2000,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(after.asset_total, 3);
+    assert_eq!(after.assets.len(), 3);
+    assert_eq!(after.link_total, 0);
+    assert!(after.links.is_empty());
+    assert!(after.graph_complete);
+
+    drop(db);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn snapshot_queries_stay_indexed_and_bounded_with_unrelated_inventory() {
+    let db = test_db();
+    let small = create_workspace(&db, "Small graph");
+    let other = create_workspace(&db, "Unrelated graph");
+    let a = create_asset(&db, &small.workspace_id, "switch", "A");
+    let b = create_asset(&db, &small.workspace_id, "switch", "B");
+    create_link(&db, &small.workspace_id, &a.asset_id, &b.asset_id);
+
+    let conn = db.test_connection();
+    let other_internal = internal_workspace_id(&conn, &other.workspace_id);
+    seed_unmanaged_assets(&conn, other_internal, 20_000, "unrelated");
+    let endpoints = conn
+        .prepare("SELECT id FROM network_assets WHERE workspace_id = ?1 ORDER BY id LIMIT 2")
+        .unwrap()
+        .query_map([other_internal], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    seed_links(
+        &conn,
+        other_internal,
+        endpoints[0],
+        endpoints[1],
+        20_000,
+        "unrelated-link",
+    );
+    let asset_plan = query_plan(&conn, ASSET_PAGE_SELECT, 3);
+    let incident_sql = snapshot_incident_links_sql(2);
+    let incident_plan = query_plan(&conn, &incident_sql, 4);
+    drop(conn);
+
+    assert!(
+        incident_plan.contains("idx_topology_links_source_asset"),
+        "source endpoint lookup must use its index: {incident_plan}"
+    );
+    assert!(
+        incident_plan.contains("idx_topology_links_target_asset"),
+        "target endpoint lookup must use its index: {incident_plan}"
+    );
+    assert!(
+        !incident_plan.contains("SCAN l2") && !incident_plan.contains("SCAN l3"),
+        "incident link discovery may not scan the link table: {incident_plan}"
+    );
+    assert!(
+        !asset_plan.contains("SCAN a2") && !asset_plan.contains("SCAN a3"),
+        "asset discovery may not scan the global asset table: {asset_plan}"
+    );
+
+    let (snapshot, traces) = capture_statements(&db, || {
+        db.topology_snapshot(&small.workspace_id, 500, None, 2000, &Default::default())
+            .unwrap()
+    });
+    assert_eq!(snapshot.assets.len(), 2);
+    assert_eq!(snapshot.links.len(), 1);
+    assert!(snapshot.graph_complete);
+    let asset_page = captured(&traces, ASSET_PAGE_SELECT);
+    assert_eq!(asset_page.fullscan_steps, 0, "plan: {asset_plan}");
+    assert!(
+        asset_page.vm_steps < 2_000,
+        "asset page ran {} vm steps; plan: {asset_plan}",
+        asset_page.vm_steps
+    );
+    let incident = captured(&traces, &incident_sql);
+    assert_eq!(incident.fullscan_steps, 0, "plan: {incident_plan}");
+    assert!(
+        incident.vm_steps < 2_000,
+        "incident link lookup ran {} vm steps; plan: {incident_plan}",
+        incident.vm_steps
+    );
+    assert!(
+        traces.len() < 20,
+        "snapshot issued {} statements, which is not bounded: {:#?}",
+        traces.len(),
+        traces
+            .iter()
+            .map(|trace| trace.sql.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn snapshot_and_layout_reads_observe_cancellation_and_deadlines() {
+    let db = test_db();
+    let workspace = create_workspace(&db, "Control");
+    create_asset(&db, &workspace.workspace_id, "switch", "A");
+
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let control =
+        TopologyQueryControl::with_deadline(cancelled, Instant::now() + Duration::from_secs(30));
+    assert!(matches!(
+        db.topology_snapshot(&workspace.workspace_id, 10, None, 10, &control),
+        Err(TopologyError::Cancelled)
+    ));
+    assert!(matches!(
+        db.list_assets_controlled(&workspace.workspace_id, 10, None, &control),
+        Err(TopologyError::Cancelled)
+    ));
+    assert!(matches!(
+        db.get_layout_controlled(&workspace.workspace_id, "default", &control),
+        Err(TopologyError::Cancelled)
+    ));
+    assert!(matches!(
+        db.workspace_overview(&workspace.workspace_id, &control, |_| {}),
+        Err(TopologyError::Cancelled)
+    ));
+
+    let expired = Arc::new(AtomicBool::new(false));
+    let control =
+        TopologyQueryControl::with_deadline(expired, Instant::now() - Duration::from_millis(1));
+    assert!(matches!(
+        db.topology_snapshot(&workspace.workspace_id, 10, None, 10, &control),
+        Err(TopologyError::TimedOut)
+    ));
+    assert!(matches!(
+        db.list_ports_controlled(&workspace.workspace_id, "unknown-asset", 10, None, &control),
+        Err(TopologyError::TimedOut)
+    ));
+}
+
+#[test]
+fn overview_counts_are_workspace_local_and_provenance_complete() {
+    let db = test_db();
+    let default = default_workspace_id(&db);
+    let registration = register(&db, "device/overview", None);
+    let switch = create_asset(&db, &default, "switch", "Switch");
+    let server = create_asset(&db, &default, "server", "Server");
+    let link = create_link(&db, &default, &registration.asset_id, &switch.asset_id);
+
+    let conn = db.test_connection();
+    {
+        let switch_internal: i64 = conn
+            .query_row(
+                "SELECT id FROM network_assets WHERE asset_id = ?1",
+                [switch.asset_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let server_internal: i64 = conn
+            .query_row(
+                "SELECT id FROM network_assets WHERE asset_id = ?1",
+                [server.asset_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let default_internal = internal_workspace_id(&conn, &default);
+        conn.execute(
+            "INSERT INTO topology_links(link_id, workspace_id, source_asset_id,
+                 target_asset_id, relation, layer, provenance, first_seen_at_ms,
+                 last_seen_at_ms, revision, created_at_ms, updated_at_ms)
+             VALUES('observed-overview', ?1, ?2, ?3, 'physical', 'physical',
+                    'observed', 1, 2, 0, 1, 1)",
+            params![default_internal, switch_internal, server_internal],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let other = create_workspace(&db, "Other overview");
+    create_asset(&db, &other.workspace_id, "unknown", "Elsewhere");
+
+    let mut devices = Vec::new();
+    let overview = db
+        .workspace_overview(&default, &Default::default(), |batch| {
+            devices.extend(batch.iter().cloned());
+        })
+        .unwrap();
+    assert_eq!(overview.asset_counts.get("router"), Some(&1));
+    assert_eq!(overview.asset_counts.get("switch"), Some(&1));
+    assert_eq!(overview.asset_counts.get("server"), Some(&1));
+    assert_eq!(overview.asset_counts.get("host"), None);
+    assert_eq!(overview.unmonitored_asset_count, 2);
+    assert_eq!(overview.link_counts.get("manual"), Some(&1));
+    assert_eq!(overview.link_counts.get("observed"), Some(&1));
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device_id, registration.device_id);
+    assert_eq!(link.provenance, "manual");
+
+    let mut other_devices = Vec::new();
+    let other_overview = db
+        .workspace_overview(&other.workspace_id, &Default::default(), |batch| {
+            other_devices.extend(batch.iter().cloned());
+        })
+        .unwrap();
+    assert_eq!(other_overview.asset_counts.get("unknown"), Some(&1));
+    assert_eq!(other_overview.asset_counts.get("router"), None);
+    assert_eq!(other_overview.unmonitored_asset_count, 1);
+    assert!(other_devices.is_empty());
+}
+
+#[test]
+fn overview_of_empty_workspace_visits_no_devices() {
+    let db = test_db();
+    let workspace = default_workspace_id(&db);
+    let mut visited = 0;
+    let overview = db
+        .workspace_overview(&workspace, &Default::default(), |batch| {
+            visited += batch.len();
+        })
+        .unwrap();
+    assert!(overview.asset_counts.is_empty());
+    assert_eq!(overview.unmonitored_asset_count, 0);
+    assert!(overview.link_counts.is_empty());
+    assert_eq!(visited, 0);
+}
+
+#[test]
+fn overview_streams_twenty_thousand_devices_in_bounded_batches() {
+    let db = test_db();
+    let workspace = default_workspace_id(&db);
+    seed_managed_devices(&db, &workspace, 20_000);
+
+    let mut visited = 0;
+    let mut batches = 0;
+    let mut peak_batch = 0;
+    let overview = db
+        .workspace_overview(&workspace, &Default::default(), |batch| {
+            batches += 1;
+            peak_batch = peak_batch.max(batch.len());
+            visited += batch.len();
+        })
+        .unwrap();
+
+    assert_eq!(visited, 20_000);
+    assert_eq!(overview.asset_counts.get("router"), Some(&20_000));
+    assert_eq!(overview.unmonitored_asset_count, 0);
+    assert_eq!(
+        batches,
+        20_000usize.div_ceil(WORKSPACE_OVERVIEW_DEVICE_BATCH)
+    );
+    assert!(
+        peak_batch <= WORKSPACE_OVERVIEW_DEVICE_BATCH,
+        "peak resident device batch {peak_batch} exceeds {}",
+        WORKSPACE_OVERVIEW_DEVICE_BATCH
+    );
+}
+
+#[test]
+fn overview_stops_between_batches_on_cancellation_or_deadline() {
+    let db = test_db();
+    let workspace = default_workspace_id(&db);
+    seed_managed_devices(&db, &workspace, WORKSPACE_OVERVIEW_DEVICE_BATCH * 3);
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let control = TopologyQueryControl::with_deadline(
+        cancelled.clone(),
+        Instant::now() + Duration::from_secs(30),
+    );
+    let mut visits = 0;
+    let result = db.workspace_overview(&workspace, &control, |batch| {
+        visits += 1;
+        assert!(batch.len() <= WORKSPACE_OVERVIEW_DEVICE_BATCH);
+        if visits == 1 {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    assert!(matches!(result, Err(TopologyError::Cancelled)));
+    assert_eq!(
+        visits, 1,
+        "no readiness work may continue after cancellation"
+    );
+
+    let control = TopologyQueryControl::with_deadline(
+        Arc::new(AtomicBool::new(false)),
+        Instant::now() + Duration::from_millis(20),
+    );
+    let mut visits = 0;
+    let result = db.workspace_overview(&workspace, &control, |_| {
+        visits += 1;
+        if visits == 1 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+    assert!(matches!(result, Err(TopologyError::TimedOut)));
+    assert_eq!(
+        visits, 1,
+        "no readiness work may continue after the deadline"
     );
 }

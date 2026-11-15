@@ -955,12 +955,108 @@ persisted v10 asset, while a deleted or history-only identity reports null.
 `POST /api/managed-devices` gains the optional `workspace_id`; no existing field
 is renamed, removed or reinterpreted.
 
-Not implemented in this milestone: the frontend Workspace API client (RV-019),
-Workspace frontend routing and navigation, asset/port/link/layout/overview HTTP
-routes and graph snapshots (RV-021+), per-workspace authorization, interactive
-topology rendering, and any change to managed-device identity or monitoring.
-Asset, port, link and layout persistence already exists and is exercised only by
-internal helpers in RV-020.
+RV-021 adds the Workspace graph API and typed frontend client over the v10
+persistence layer. Every read below returns either a bounded page or aggregate
+counts; every mutation is admin-only and uses the existing Origin, CSRF, error
+envelope and CAS rules. No existing route changed.
+
+| Method | Path | Success |
+| --- | --- | --- |
+| GET | `/api/workspaces/{workspace_id}/topology?limit&cursor&link_limit` | 200 paged graph snapshot |
+| GET | `/api/workspaces/{workspace_id}/assets?limit&cursor` | 200 asset page |
+| POST | `/api/workspaces/{workspace_id}/assets` | 201 unmanaged asset |
+| GET | `/api/workspaces/{workspace_id}/assets/{asset_id}` | 200 asset |
+| PUT | `/api/workspaces/{workspace_id}/assets/{asset_id}` | 200 asset; CAS |
+| DELETE | `/api/workspaces/{workspace_id}/assets/{asset_id}?expected_revision=N` | 204; managed asset is 409 |
+| GET | `/api/workspaces/{workspace_id}/assets/{asset_id}/ports?limit&cursor` | 200 port page |
+| POST | `/api/workspaces/{workspace_id}/assets/{asset_id}/ports` | 201 manual port |
+| PUT | `/api/workspaces/{workspace_id}/assets/{asset_id}/ports/{port_id}` | 200 port; CAS; observed port is 409 |
+| DELETE | `/api/workspaces/{workspace_id}/assets/{asset_id}/ports/{port_id}?expected_revision=N` | 204; observed port is 409 |
+| POST | `/api/workspaces/{workspace_id}/links` | 201 manual link |
+| PUT | `/api/workspaces/{workspace_id}/links/{link_id}` | 200 link; CAS |
+| DELETE | `/api/workspaces/{workspace_id}/links/{link_id}?expected_revision=N` | 204 |
+| GET | `/api/workspaces/{workspace_id}/layout` | 200 layout |
+| PUT | `/api/workspaces/{workspace_id}/layout` | 200 layout; full replacement with CAS |
+| GET | `/api/workspaces/{workspace_id}/overview` | 200 inventory and readiness counts |
+
+There is deliberately no asset-association endpoint, no write path for
+`observed` or `inferred` links, and no per-Workspace authorization.
+
+Snapshot consistency: the snapshot, asset page, port page, layout read, overview
+and the existing member-device page each run inside one SQLite deferred read
+transaction. In WAL mode that transaction is pinned to the state at its first
+read, so workspace scope, asset totals, the page itself, incident links,
+off-page `asset_refs`, layout positions and completeness flags always describe
+one database state even when another connection commits between stages.
+Overview inventory counts and the managed-device membership set come from that
+one transaction. Device readiness is live runtime state sampled in bounded
+keyset batches while the overview reads that snapshot; it is not a readiness
+snapshot, and a worker may transition during aggregation. Admission,
+cancellation and the query deadline stop the aggregation without returning
+partial counts.
+
+Pagination and completeness: `limit` defaults to 500 and may not exceed 500 for
+assets and the snapshot's asset page, defaults to 200 and may not exceed 500 for
+ports, and `link_limit` defaults to and may not exceed 2000. Cursors are opaque,
+versioned values (`wa1:` for the asset ordering, `wp1:` for ports) and carry the
+last returned public id; another endpoint's cursor scheme is rejected, never
+reinterpreted. `has_more` is true exactly when `next_cursor` is present. The
+snapshot's `links` are the incident links of the returned assets, ordered by
+`link_id`; `links_complete` is false when that page's incident links exceed
+`link_limit`. `graph_complete` is true only when `has_more` is false,
+`links_complete` is true, the returned asset count and the number of distinct
+returned asset identities both equal `totals.asset_count`, the number of
+distinct returned links equals `totals.link_count`, and `asset_refs` is empty;
+a complete graph has no off-page endpoints. An individual page of a larger
+workspace can therefore never claim the whole graph.
+`asset_refs` carries only `asset_id`, `name`, `kind` and `managed` for link
+endpoints outside the page. Layout positions in a snapshot are limited to the
+assets in that page; `stored_count`, `asset_count` and `complete` still describe
+the whole Workspace layout.
+
+Layout writes are a full replacement with `expected_revision` inside one
+`Immediate` transaction: compare the revision, reject a repeated `asset_id` or
+an unknown asset, delete the stored set, insert the submitted set and bump the
+revision once. A stale revision is 409 `revision_conflict`; a workspace above
+`MAX_LAYOUT_ASSETS` (500) is refused with 409 `layout_capacity_exceeded` and its
+stored positions are left untouched. Layout writes never touch assets, ports or
+links. A layout node whose asset no longer resolves to the layout's Workspace is
+ignored by reads and removed by the next admitted write.
+
+Topology errors:
+
+| Status | Codes | Cause |
+| --- | --- | --- |
+| 400 | `invalid_query`, `invalid_path`, `invalid_json` | unparseable query value, non-UUID asset/port/link/Workspace path segment, malformed body |
+| 403 | `forbidden` | viewer mutation, missing CSRF token, foreign Origin |
+| 404 | `not_found` | unknown Workspace, asset, port or link, including an object addressed under another Workspace |
+| 409 | `revision_conflict`, `asset_limit_reached`, `port_limit_reached`, `link_limit_reached`, `layout_capacity_exceeded`, `managed_asset_immutable`, `observed_port_immutable` | CAS, manual admission, layout capacity and immutable managed or observed rows |
+| 422 | `invalid_data`, `invalid_json` | enum, length and coordinate validation, unknown fields, repeated layout `asset_id`, non-manual link fields, out-of-range limit or undecodable cursor |
+| 503 | `topology_query_cancelled` | process shutdown during a bounded read |
+| 504 | `topology_query_timeout` | a bounded read exceeded its 10 second deadline |
+
+Observed and inferred links are reserved for discovery ingestion and are not
+editable through the API; a direct-write row that is addressed by `PUT` is
+rejected as 409 `conflict`. Manual link requests accept no `provenance`,
+`confidence`, `evidence` or seen timestamps at all.
+
+Bounded reads reuse the traffic-query resource pattern with a dedicated
+`topology_query_limit` semaphore, a 10 second deadline, cooperative cancellation
+and SQL `LIMIT`. Snapshot, asset, port, layout and overview reads and the
+member-device page acquire a permit; a request that cannot acquire one is 429
+`rate_limited`. Totals are aggregate queries. Asset pages drive candidate ids
+through the membership and stored-workspace indexes, and incident links drive
+endpoint-index lookups, so an empty or small Workspace never walks unrelated
+global inventory.
+
+The typed frontend client for these routes ships with this milestone in
+`frontend/src/api/index.ts`; it does not add a canvas, inspector, overview view
+or any other RV-022+ UI.
+
+Not implemented in this milestone: the topology canvas, inspectors, overview
+view, realtime graph subscriptions, consolidated Workspace navigation,
+per-workspace authorization, automatic discovery, and any change to
+managed-device identity or monitoring.
 
 Multi-device operation is unchanged: managed-device CRUD and deletion, one
 worker per managed device, device-scoped traffic history and terminals, and
@@ -969,8 +1065,9 @@ unscoped stream; `/ws` is unregistered and returns 404. The v9 and v10 upgrades
 are additive, so the R0/R1/R2 rollback rules above still apply, and an older
 binary must never open a v9 or v10 database. Workspace and topology contracts
 are specified in [the RV-016 ADR](architecture/workspace-topology-adr.md); v9
-Workspace persistence, membership and HTTP APIs and v10 asset, port, link and
-layout persistence are implemented.
+Workspace persistence, membership and HTTP APIs, v10 asset, port, link and
+layout persistence, and the RV-021 graph, layout and overview HTTP APIs are
+implemented.
 
 Do not manually advance `user_version`, edit the completion record, insert
 device config rows, or insert or delete `workspace_devices` rows outside the

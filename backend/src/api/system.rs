@@ -264,6 +264,7 @@ mod tests {
             device_coordinator: coordinator.control(),
             shutdown_tx,
             traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+            topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 

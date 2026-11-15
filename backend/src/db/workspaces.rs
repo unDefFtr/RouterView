@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 
-use super::topology::{self, TopologyError};
+use super::topology::{self, TopologyError, TopologyQueryControl};
 use super::TrafficDb;
 
 /// Manual workspace-creation admission limit. The v9 backfill never applies it.
@@ -43,6 +43,10 @@ pub enum WorkspaceError {
     DeviceNotManaged(String),
     #[error("workspace invariant failed: {0}")]
     Verification(String),
+    #[error("workspace query was cancelled")]
+    Cancelled,
+    #[error("workspace query exceeded its processing deadline")]
+    TimedOut,
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
 }
@@ -73,6 +77,7 @@ pub struct WorkspaceDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDevicePage {
     pub devices: Vec<WorkspaceDevice>,
+    pub total: u64,
     pub next_after_device_id: Option<String>,
     pub complete: bool,
 }
@@ -95,6 +100,8 @@ pub struct WorkspaceSummary {
 fn map_topology_error(error: TopologyError) -> WorkspaceError {
     match error {
         TopologyError::Database(error) => WorkspaceError::Database(error),
+        TopologyError::Cancelled => WorkspaceError::Cancelled,
+        TopologyError::TimedOut => WorkspaceError::TimedOut,
         other => WorkspaceError::Verification(other.to_string()),
     }
 }
@@ -482,12 +489,30 @@ impl TrafficDb {
         limit: usize,
         after_device_id: Option<&str>,
     ) -> WorkspaceResult<WorkspaceDevicePage> {
+        self.list_workspace_devices_controlled(
+            workspace_id,
+            limit,
+            after_device_id,
+            &TopologyQueryControl::unbounded(),
+        )
+    }
+
+    /// Membership page and total from one read transaction.
+    pub(crate) fn list_workspace_devices_controlled(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        after_device_id: Option<&str>,
+        control: &TopologyQueryControl,
+    ) -> WorkspaceResult<WorkspaceDevicePage> {
         let limit = limit.clamp(1, MAX_WORKSPACE_DEVICES_PAGE);
-        let conn = self
+        control.check().map_err(map_topology_error)?;
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let internal_id: Option<i64> = conn
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let internal_id: Option<i64> = tx
             .query_row(
                 "SELECT id FROM workspaces WHERE workspace_id = ?1",
                 [workspace_id],
@@ -497,7 +522,14 @@ impl TrafficDb {
         let Some(internal_id) = internal_id else {
             return Err(WorkspaceError::NotFound(workspace_id.to_string()));
         };
-        let mut statement = conn.prepare(
+        control.check().map_err(map_topology_error)?;
+        let total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM workspace_devices WHERE workspace_id = ?1",
+            [internal_id],
+            |row| row.get(0),
+        )?;
+        control.check().map_err(map_topology_error)?;
+        let mut statement = tx.prepare(
             "SELECT wd.router_id, r.internal_uuid, wd.added_at_ms
              FROM routers r
              JOIN workspace_devices wd ON wd.router_id = r.id
@@ -515,6 +547,8 @@ impl TrafficDb {
                 })
             })?;
         let mut devices = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        control.check().map_err(map_topology_error)?;
         let complete = devices.len() <= limit;
         let next_after_device_id = if complete {
             None
@@ -522,8 +556,10 @@ impl TrafficDb {
             devices.truncate(limit);
             devices.last().map(|device| device.device_id.clone())
         };
+        tx.commit()?;
         Ok(WorkspaceDevicePage {
             devices,
+            total: u64::try_from(total).unwrap_or(0),
             next_after_device_id,
             complete,
         })

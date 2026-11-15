@@ -560,6 +560,7 @@ async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
         device_coordinator: coordinator.control(),
         shutdown_tx,
         traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+        topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
     })
 }
 
