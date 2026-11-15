@@ -1,5 +1,6 @@
-use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 
+use super::topology::{self, TopologyError};
 use super::TrafficDb;
 
 /// Manual workspace-creation admission limit. The v9 backfill never applies it.
@@ -28,8 +29,10 @@ pub enum WorkspaceError {
     NameConflict,
     #[error("workspace revision does not match")]
     RevisionConflict,
-    #[error("workspace still has {devices} member devices")]
-    NotEmpty { devices: u64 },
+    #[error("workspace still has {devices} member devices and {assets} unmanaged assets")]
+    NotEmpty { devices: u64, assets: u64 },
+    #[error("the device's asset has topology links")]
+    DeviceHasLinks,
     #[error("the workspace limit of {limit} has been reached")]
     LimitReached { limit: i64 },
     #[error("invalid workspace metadata: {0}")]
@@ -86,6 +89,14 @@ pub struct WorkspaceMetadataUpdate<'a> {
 pub struct WorkspaceSummary {
     pub workspace: Workspace,
     pub device_count: u64,
+    pub asset_count: u64,
+}
+
+fn map_topology_error(error: TopologyError) -> WorkspaceError {
+    match error {
+        TopologyError::Database(error) => WorkspaceError::Database(error),
+        other => WorkspaceError::Verification(other.to_string()),
+    }
 }
 
 fn aliased_workspace_columns(alias: &str) -> String {
@@ -111,8 +122,8 @@ fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<Workspace> {
 const WORKSPACE_COLUMNS: &str =
     "workspace_id, name, description, revision, created_at_ms, updated_at_ms";
 
-fn internal_workspace_id(tx: &Transaction<'_>, workspace_id: &str) -> WorkspaceResult<Option<i64>> {
-    Ok(tx
+fn internal_workspace_id(conn: &Connection, workspace_id: &str) -> WorkspaceResult<Option<i64>> {
+    Ok(conn
         .query_row(
             "SELECT id FROM workspaces WHERE workspace_id = ?1",
             [workspace_id],
@@ -206,7 +217,9 @@ impl TrafficDb {
              VALUES(?1, ?2, ?3, 0, ?4, ?4)",
             params![workspace_id, name, description, now_ms],
         )?;
-        let workspace = load_workspace_by_id(&tx, tx.last_insert_rowid())?
+        let internal_id = tx.last_insert_rowid();
+        topology::insert_default_layout(&tx, internal_id, now_ms).map_err(map_topology_error)?;
+        let workspace = load_workspace_by_id(&tx, internal_id)?
             .ok_or_else(|| WorkspaceError::Verification("created workspace is missing".into()))?;
         tx.commit()?;
         Ok(workspace)
@@ -249,7 +262,13 @@ impl TrafficDb {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut statement = conn.prepare(&format!(
             "SELECT {}, (SELECT COUNT(*) FROM workspace_devices wd
-                          WHERE wd.workspace_id = w.id)
+                          WHERE wd.workspace_id = w.id),
+                    (SELECT COUNT(*) FROM workspace_devices wd
+                     JOIN network_assets a ON a.router_id = wd.router_id
+                     WHERE wd.workspace_id = w.id)
+                  + (SELECT COUNT(*) FROM network_assets a
+                     INDEXED BY idx_network_assets_workspace
+                     WHERE a.workspace_id = w.id AND a.router_id IS NULL)
              FROM workspaces w
              ORDER BY w.name COLLATE NOCASE, w.id
              LIMIT ?1",
@@ -259,6 +278,7 @@ impl TrafficDb {
             Ok(WorkspaceSummary {
                 workspace: workspace_from_row(row)?,
                 device_count: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                asset_count: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -355,16 +375,24 @@ impl TrafficDb {
         if u64::try_from(revision).ok() != Some(expected_revision) {
             return Err(WorkspaceError::RevisionConflict);
         }
-        // v10 adds an unmanaged-asset count here; the foreign keys already
-        // refuse a non-empty delete if this check is bypassed.
+        // Foreign keys also refuse a non-empty delete, but the backend must
+        // report both counts and the specific conflict code.
         let devices: i64 = tx.query_row(
             "SELECT COUNT(*) FROM workspace_devices WHERE workspace_id = ?1",
             [internal_id],
             |row| row.get(0),
         )?;
-        if devices != 0 {
+        let assets: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM network_assets a
+             INDEXED BY idx_network_assets_workspace
+             WHERE a.workspace_id = ?1 AND a.router_id IS NULL",
+            [internal_id],
+            |row| row.get(0),
+        )?;
+        if devices != 0 || assets != 0 {
             return Err(WorkspaceError::NotEmpty {
                 devices: u64::try_from(devices).unwrap_or(u64::MAX),
+                assets: u64::try_from(assets).unwrap_or(u64::MAX),
             });
         }
         tx.execute("DELETE FROM workspaces WHERE id = ?1", [internal_id])?;
@@ -402,6 +430,18 @@ impl TrafficDb {
             |row| row.get(0),
         )?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Effective asset count for one workspace: managed assets through their
+    /// membership plus unmanaged assets stored on the workspace row.
+    pub fn workspace_asset_count(&self, workspace_id: &str) -> WorkspaceResult<u64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let internal_id = internal_workspace_id(&conn, workspace_id)?
+            .ok_or_else(|| WorkspaceError::NotFound(workspace_id.to_string()))?;
+        topology::workspace_asset_count_conn(&conn, internal_id).map_err(map_topology_error)
     }
 
     /// Explicit membership lookup for one managed identity. Returns `None` for
@@ -492,11 +532,10 @@ impl TrafficDb {
     /// Moves one managed device to another workspace without touching its
     /// identity, configuration, credentials, runtime generation or history.
     ///
-    /// RV-020 obligation: once `topology_links` and `topology_layout_nodes`
-    /// exist, this transaction must reject a linked device with 409
-    /// `device_has_links` and delete the source workspace's layout positions
-    /// for the moved device's asset. v9 has no topology tables and must not
-    /// reference them.
+    /// Graph scope moves atomically: a linked asset refuses the move with
+    /// `device_has_links`, and source-workspace layout positions for the moved
+    /// asset are removed in the same transaction. Repeating the same move is
+    /// idempotent and leaves stored positions intact.
     pub fn move_device(
         &self,
         target_workspace_id: &str,
@@ -537,6 +576,11 @@ impl TrafficDb {
             )));
         };
         if current != target_internal {
+            if topology::device_asset_has_links(&tx, router_id).map_err(map_topology_error)? {
+                return Err(WorkspaceError::DeviceHasLinks);
+            }
+            topology::remove_source_layout_positions(&tx, router_id, current)
+                .map_err(map_topology_error)?;
             let updated = tx.execute(
                 "UPDATE workspace_devices SET workspace_id = ?1 WHERE router_id = ?2",
                 params![target_internal, router_id],
@@ -548,6 +592,7 @@ impl TrafficDb {
             }
         }
         verify_membership(&tx, router_id, target_internal)?;
+        topology::verify_managed_asset(&tx, router_id).map_err(map_topology_error)?;
         let workspace = load_workspace_by_id(&tx, target_internal)?
             .ok_or_else(|| WorkspaceError::NotFound(target_workspace_id.to_string()))?;
         tx.commit()?;

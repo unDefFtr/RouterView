@@ -746,7 +746,7 @@ Treat any of these as a reason to stop and roll back rather than continue:
 
 ## Upgrade and migration
 
-Schema v9 is the current version. The v8 importer still runs in one transaction:
+Schema v10 is the current version. The v8 importer still runs in one transaction:
 it binds the one effective legacy connection to a single matching or newly
 created identity, imports that connection and revision into
 `managed_device_config`, decrypts and re-encrypts the legacy password into the
@@ -784,10 +784,50 @@ migration transaction:
   Re-running `db migrate` against v9 is a no-op. A failed v9 migration rolls back
   its schema, backfill, default marker and `user_version` together.
 
+RV-020 adds the v10 NetworkAsset and topology persistence layer in the same
+migration transaction:
+
+- `network_assets` stores one asset per managed router (`router_id` unique,
+  `kind='router'`, stored `workspace_id` NULL) and unmanaged assets
+  (`router_id` NULL, stored `workspace_id`). A managed asset's effective
+  workspace is always derived from `workspace_devices`; a CHECK requires
+  exactly one of the two ownership columns, and triggers reject asset
+  ownership changes and direct deletion of a managed asset.
+- `asset_ports` stores observed ports (`interface_id` unique, referencing the
+  asset's router interface) and manual ports (`interface_id` NULL). Observed
+  labels are trimmed and capped at 128 code points. Ports cascade with their
+  asset; deleting an observed interface cascades its port.
+- `topology_links` stores workspace-scoped links with both endpoint assets and
+  optional endpoint ports. Triggers reject self-links, cross-workspace
+  endpoints, ports owned by a different endpoint asset, and a membership move
+  while the device asset has links.
+- `topology_layouts` and `topology_layout_nodes` store one `default` layout per
+  workspace and one position per asset per layout. Node scope triggers reject a
+  position for an asset outside the layout workspace; layouts cascade with the
+  workspace and positions cascade with their asset.
+- `router_interfaces` gains nullable `retired_at_ms`. Interface upserts clear
+  it, and a best-effort poll transaction retires interfaces absent from that
+  poll without deleting their rows or traffic history.
+- The v10 backfill creates exactly one `router` asset for every active managed
+  router and one observed port per non-aggregate interface, using deterministic
+  name normalization (trimmed display name, then fallback target, then
+  `device-<device_id>`), and creates the `default` layout for every workspace.
+  History-only and tombstoned routers receive no asset. Managed routers,
+  memberships, interfaces, traffic rows, credentials and revisions are not
+  rewritten.
+- A fresh v10 database has the `Default` workspace, its default layout marker
+  and no assets. Re-running `db migrate` against v10 is a no-op. A failed v10
+  migration rolls back its schema, backfill, layout rows and `user_version`
+  together.
+
 Managed-device registration is atomic: workspace resolution, the router row,
-`managed_device_config`, the device-scoped encrypted secret and exactly one
-`workspace_devices` row share one `Immediate` transaction, and the transaction
-verifies the exactly-one-membership post-condition before commit. RV-018 exposes
+`managed_device_config`, the device-scoped encrypted secret, exactly one
+`workspace_devices` row and exactly one managed `network_assets` row share one
+`Immediate` transaction, and the transaction verifies the
+exactly-one-membership and exactly-one-router-asset post-conditions before
+commit. The asset name comes from the deterministic normalization above, and a
+failure anywhere in the transaction leaves no router, config, secret,
+membership or asset row. RV-018 exposes
 the optional `workspace_id` request field; it is resolved inside that same
 transaction before any write, so an invalid id commits nothing. An explicit
 workspace ID must exist; it never falls back to the default or to another
@@ -828,9 +868,10 @@ Workspace summary and detail payload:
  "device_count":2,"asset_count":0,"created_at_ms":0,"updated_at_ms":0}
 ```
 
-`device_count` counts member managed devices. `asset_count` is always 0 in v9
-because the schema has no `network_assets` table; RV-020 must replace it with a
-real count. `POST` accepts `{name, description?}` and derives `workspace_id`
+`device_count` counts member managed devices. `asset_count` counts the
+workspace's effective assets: managed assets through their membership plus
+unmanaged assets stored on the workspace row.
+`POST` accepts `{name, description?}` and derives `workspace_id`
 server-side; a client-supplied id is rejected by `deny_unknown_fields`. `PUT`
 accepts `{name?, description?, expected_revision}`: an omitted field keeps the
 stored value, an explicit null `description` clears it, and an explicit null
@@ -886,16 +927,17 @@ Movement (`PUT .../devices/{device_id}`) takes an empty `{}` body, is idempotent
 for the same target, and reuses the RV-017 transaction. It preserves the device
 id, configuration, encrypted credential, runtime generation, worker readiness and
 traffic history; it never restarts a worker and never recreates the identity.
-v9 has no topology tables, so no `device_has_links` guard and no layout cleanup
-run here; RV-020 must extend the same transaction with the link guard and the
-source-workspace layout-node deletion.
+The same transaction rejects a device whose asset has any topology link with
+409 `device_has_links`, and removes that asset's positions from the source
+workspace's layouts before changing membership. Manual assets in the source
+workspace keep their positions, and repeating the same move deletes nothing.
 
 | Status | Codes | Cause |
 | --- | --- | --- |
 | 400 | `invalid_query`, `invalid_path`, `invalid_json` | unparseable query value, malformed or oversized `workspace_id` path segment, undecodable path, malformed body |
 | 403 | `forbidden` | viewer mutation, missing CSRF token, foreign Origin |
 | 404 | `not_found` | unknown workspace or unknown device |
-| 409 | `workspace_name_conflict`, `workspace_not_empty`, `workspace_limit_reached`, `revision_conflict`, `workspace_required`, `not_managed` | lifecycle, admission and CAS conflicts (`workspace_not_empty` includes the member count) |
+| 409 | `workspace_name_conflict`, `workspace_not_empty`, `workspace_limit_reached`, `revision_conflict`, `workspace_required`, `not_managed`, `device_has_links` | lifecycle, admission and CAS conflicts (`workspace_not_empty` includes the member-device and unmanaged-asset counts) |
 | 410 | `gone` | tombstoned device on the membership route |
 | 422 | `invalid_data`, `invalid_json` | validation, unknown request fields, unknown `workspace_id` at registration, out-of-range limit, malformed cursor, explicit null on a required field |
 
@@ -908,23 +950,27 @@ RV-016 contract leaves that route unchanged, and the array shape cannot grow
 pagination without breaking existing consumers, so RV-018 records it as a
 deliberate, documented exception; every new workspace-scoped list is bounded.
 `GET /api/managed-devices/{device_id}` and the device entries in both lists gain
-additive `workspace_id` and `asset_id` (`asset_id` stays null until RV-020), and
+additive `workspace_id` and `asset_id`; a live managed device reports its
+persisted v10 asset, while a deleted or history-only identity reports null.
 `POST /api/managed-devices` gains the optional `workspace_id`; no existing field
 is renamed, removed or reinterpreted.
 
 Not implemented in this milestone: the frontend Workspace API client (RV-019),
-Workspace frontend routing and navigation, NetworkAsset, port, topology-link,
-layout and overview routes, per-workspace authorization, and any change to
-managed-device identity or monitoring.
+Workspace frontend routing and navigation, asset/port/link/layout/overview HTTP
+routes and graph snapshots (RV-021+), per-workspace authorization, interactive
+topology rendering, and any change to managed-device identity or monitoring.
+Asset, port, link and layout persistence already exists and is exercised only by
+internal helpers in RV-020.
 
 Multi-device operation is unchanged: managed-device CRUD and deletion, one
 worker per managed device, device-scoped traffic history and terminals, and
 `/ws/v2` as the only realtime stream. The runtime has no singleton publisher or
-unscoped stream; `/ws` is unregistered and returns 404. The v9 upgrade is
-additive, so the R0/R1/R2 rollback rules above still apply, and an older binary
-must never open a v9 database. Workspace and topology contracts are specified in
-[the RV-016 ADR](architecture/workspace-topology-adr.md); the v9 Workspace
-persistence, membership and HTTP API portions are implemented.
+unscoped stream; `/ws` is unregistered and returns 404. The v9 and v10 upgrades
+are additive, so the R0/R1/R2 rollback rules above still apply, and an older
+binary must never open a v9 or v10 database. Workspace and topology contracts
+are specified in [the RV-016 ADR](architecture/workspace-topology-adr.md); v9
+Workspace persistence, membership and HTTP APIs and v10 asset, port, link and
+layout persistence are implemented.
 
 Do not manually advance `user_version`, edit the completion record, insert
 device config rows, or insert or delete `workspace_devices` rows outside the

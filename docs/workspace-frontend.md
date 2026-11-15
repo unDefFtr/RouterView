@@ -114,7 +114,8 @@ and the shared API error envelope. Required response fields remain required.
 - Registration accepts omitted or null `workspace_id` for backend resolution;
   explicit IDs are not normalized into another identity.
 - Managed-device parsing preserves nullable `workspace_id` and `asset_id`.
-  Schema v9 legitimately returns `asset_id: null`; the UI invents no asset ID.
+  Schema v10 returns the persisted asset for a live managed device and null for
+  a deleted or history-only identity; the UI invents no asset ID.
 - Membership cursors are opaque `wm1:` values. They are forwarded unchanged,
   never decoded or constructed from Device IDs. Previously issued valid cursors
   are not assumed to expire. Server cursor errors are surfaced, not retried with

@@ -97,7 +97,7 @@ fn fresh_database_has_one_default_workspace_and_marker() {
     let db = test_db();
     let markers = {
         let conn = db.test_connection();
-        assert_eq!(schema::user_version(&conn).unwrap(), 9);
+        assert_eq!(schema::user_version(&conn).unwrap(), 10);
         conn.query_row("SELECT COUNT(*) FROM workspace_defaults", [], |row| {
             row.get::<_, i64>(0)
         })
@@ -909,7 +909,7 @@ fn v8_single_managed_device_migrates_to_exactly_one_membership() {
     )
     .unwrap();
     schema::apply_migrations(&mut conn, 8, None).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(schema::user_version(&conn).unwrap(), 10);
     assert_eq!(membership_count_raw(&conn), 1);
     assert_eq!(
         conn.query_row(
@@ -922,6 +922,17 @@ fn v8_single_managed_device_migrates_to_exactly_one_membership() {
         "device/single"
     );
     assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM network_assets a
+             JOIN routers r ON r.id = a.router_id
+             WHERE r.internal_uuid = 'device/single' AND a.kind = 'router'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
             row.get::<_, i64>(0)
         })
@@ -931,11 +942,11 @@ fn v8_single_managed_device_migrates_to_exactly_one_membership() {
 }
 
 #[test]
-fn v8_to_v9_backfills_memberships_and_preserves_identity_history_and_credentials() {
+fn v8_to_v10_backfills_memberships_assets_and_preserves_identity_history_and_credentials() {
     let mut conn = v8_fixture();
     populate_v8_migration_fixture(&conn);
     schema::apply_migrations(&mut conn, 8, None).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(schema::user_version(&conn).unwrap(), 10);
 
     let workspace: (String, String) = conn
         .query_row(
@@ -1030,6 +1041,63 @@ fn v8_to_v9_backfills_memberships_and_preserves_identity_history_and_credentials
         )
         .unwrap();
     assert_eq!(secret, vec![9, 8, 7]);
+
+    let assets: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT r.internal_uuid, a.kind, a.name
+             FROM network_assets a
+             JOIN routers r ON r.id = a.router_id
+             ORDER BY r.id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        assets,
+        vec![
+            ("device/managed".into(), "router".into(), "Edge".into()),
+            (
+                "device/pending".into(),
+                "router".into(),
+                "192.0.2.13".into()
+            ),
+        ]
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM network_assets a
+             JOIN routers r ON r.id = a.router_id
+             WHERE r.internal_uuid IN ('device/history','device/deleted')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        0
+    );
+    let ports: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT a.name, p.label FROM asset_ports p
+             JOIN network_assets a ON a.id = p.asset_id
+             JOIN router_interfaces i ON i.id = p.interface_id
+             ORDER BY i.id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ports, vec![("Edge".into(), "ether1".into())]);
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM topology_layouts WHERE view_key = 'default'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
             row.get::<_, i64>(0)
@@ -1039,8 +1107,8 @@ fn v8_to_v9_backfills_memberships_and_preserves_identity_history_and_credentials
     );
 
     // Reopening the migrated file at the current version is a no-op.
-    schema::apply_migrations(&mut conn, 9, None).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    schema::apply_migrations(&mut conn, 10, None).unwrap();
+    assert_eq!(schema::user_version(&conn).unwrap(), 10);
     assert_eq!(membership_count_raw(&conn), 2);
 }
 

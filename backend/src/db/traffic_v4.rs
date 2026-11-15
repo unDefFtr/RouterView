@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension, Rows, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use super::topology::{self, TopologyError};
 use super::types::{DatabaseError, DatabaseResult};
 use super::TrafficDb;
 
@@ -512,7 +513,8 @@ impl TrafficDb {
                  name = excluded.name,
                  kind = excluded.kind,
                  hardware_id = COALESCE(excluded.hardware_id, router_interfaces.hardware_id),
-                 last_seen_at_ms = excluded.last_seen_at_ms",
+                 last_seen_at_ms = excluded.last_seen_at_ms,
+                 retired_at_ms = NULL",
             params![
                 router_id,
                 interface_key,
@@ -2037,7 +2039,7 @@ fn validate_gap(gap: &TrafficGapInput<'_>) -> DatabaseResult<()> {
 /// Lifecycle fence shared by every managed observation write. A write may only
 /// land while its captured binding still names a live managed row at the same
 /// runtime generation; tombstones and generation advances invalidate it.
-fn require_managed_binding(
+pub(crate) fn require_managed_binding(
     conn: &rusqlite::Connection,
     binding: ManagedRouterBinding,
 ) -> DatabaseResult<()> {
@@ -2067,9 +2069,10 @@ fn cleanup_tombstoned_device(
     device_id: &str,
 ) -> DatabaseResult<()> {
     // The caller updates `management_state = 'deleted'` before this function,
-    // so the v9 membership delete guard permits removing the live scope.
-    // RV-020 inserts managed-asset and topology cleanup between the state
-    // update and this membership delete.
+    // so both the v10 asset delete guard and the v9 membership guard permit
+    // removing live scope. The asset goes first because its presence blocks
+    // deleting the membership; its cascades remove ports, links and positions.
+    let asset_ids = topology::delete_managed_assets(tx, router_id).map_err(topology_to_database)?;
     tx.execute(
         "DELETE FROM workspace_devices WHERE router_id = ?1",
         [router_id],
@@ -2090,12 +2093,20 @@ fn cleanup_tombstoned_device(
         "DELETE FROM counter_checkpoints WHERE router_id = ?1",
         [router_id],
     )?;
-    cleanup_tombstone_postcondition(tx, router_id)
+    cleanup_tombstone_postcondition(tx, router_id, &asset_ids)
+}
+
+fn topology_to_database(error: TopologyError) -> DatabaseError {
+    match error {
+        TopologyError::Database(error) => DatabaseError::Sqlite(error),
+        other => DatabaseError::Verification(other.to_string()),
+    }
 }
 
 fn cleanup_tombstone_postcondition(
     tx: &rusqlite::Transaction<'_>,
     router_id: i64,
+    asset_ids: &[i64],
 ) -> DatabaseResult<()> {
     let state: Option<String> = tx
         .query_row(
@@ -2115,7 +2126,8 @@ fn cleanup_tombstone_postcondition(
              (state={state:?}, memberships={memberships})"
         )));
     }
-    Ok(())
+    topology::verify_no_device_topology_scope(tx, router_id, asset_ids)
+        .map_err(topology_to_database)
 }
 
 fn ensure_interface_owner(

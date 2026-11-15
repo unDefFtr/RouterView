@@ -170,10 +170,17 @@ impl From<crate::db::WorkspaceError> for AppError {
                 code: "revision_conflict",
                 message: "the workspace revision does not match".into(),
             },
-            Workspace::NotEmpty { devices } => AppError::InvalidRequest {
+            Workspace::NotEmpty { devices, assets } => AppError::InvalidRequest {
                 status: StatusCode::CONFLICT,
                 code: "workspace_not_empty",
-                message: format!("the workspace still has {devices} member devices"),
+                message: format!(
+                    "the workspace still has {devices} member devices and {assets} unmanaged assets"
+                ),
+            },
+            Workspace::DeviceHasLinks => AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "device_has_links",
+                message: "the device's asset has topology links".into(),
             },
             Workspace::LimitReached { limit } => AppError::InvalidRequest {
                 status: StatusCode::CONFLICT,
@@ -400,9 +407,17 @@ mod tests {
                 "revision_conflict",
             ),
             (
-                Workspace::NotEmpty { devices: 3 },
+                Workspace::NotEmpty {
+                    devices: 3,
+                    assets: 2,
+                },
                 StatusCode::CONFLICT,
                 "workspace_not_empty",
+            ),
+            (
+                Workspace::DeviceHasLinks,
+                StatusCode::CONFLICT,
+                "device_has_links",
             ),
             (
                 Workspace::LimitReached { limit: 64 },

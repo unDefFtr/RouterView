@@ -878,6 +878,12 @@ fn persist_exact_traffic(
 ) -> Result<ExactPersistenceResult, DatabaseError> {
     let router_id = binding.router_id;
     let observed_at_ms = data.counter_sample_time.unix_ms;
+    let active_interface_keys = data
+        .interfaces
+        .iter()
+        .map(durable_interface_key)
+        .collect::<HashSet<_>>();
+    let mut interface_resolution_failed = false;
     let aggregate_interface = traffic_db.upsert_router_interface(
         binding,
         AGGREGATE_INTERFACE_KEY,
@@ -901,6 +907,7 @@ fn persist_exact_traffic(
             .find(|interface| interface.name == *wan_name)
         else {
             aggregate_complete = false;
+            interface_resolution_failed = true;
             errors.push(format!(
                 "WAN interface {wan_name} disappeared during sampling"
             ));
@@ -922,6 +929,7 @@ fn persist_exact_traffic(
             Err(error @ DatabaseError::FenceRejected { .. }) => return Err(error),
             Err(error) => {
                 aggregate_complete = false;
+                interface_resolution_failed = true;
                 errors.push(format!(
                     "failed to resolve WAN interface {}: {error}",
                     interface.name
@@ -931,6 +939,23 @@ fn persist_exact_traffic(
         };
         active_interface_ids.insert(record.id);
         aggregate_members.push(record.id);
+        if let Err(error) = traffic_db.project_observed_port(
+            binding,
+            record.id,
+            &interface.name,
+            &interface_key,
+            observed_at_ms,
+        ) {
+            match error {
+                DatabaseError::FenceRejected { .. } => return Err(error),
+                error => warn!(
+                    router_id,
+                    interface_id = record.id,
+                    %error,
+                    "Observed port projection failed; continuing the poll"
+                ),
+            }
+        }
 
         let (Some(rx_counter), Some(tx_counter)) = (interface.rx_byte, interface.tx_byte) else {
             aggregate_complete = false;
@@ -1014,6 +1039,21 @@ fn persist_exact_traffic(
     }
 
     baselines.retain(|interface_id, _| active_interface_ids.contains(interface_id));
+    if !interface_resolution_failed {
+        let active_interface_keys = active_interface_keys.into_iter().collect::<Vec<_>>();
+        if let Err(error) =
+            traffic_db.retire_absent_interfaces(binding, &active_interface_keys, observed_at_ms)
+        {
+            match error {
+                DatabaseError::FenceRejected { .. } => return Err(error),
+                error => warn!(
+                    router_id,
+                    %error,
+                    "Interface retirement failed; it will be retried on the next poll"
+                ),
+            }
+        }
+    }
     Ok(ExactPersistenceResult {
         router_id,
         aggregate_interface_id: aggregate_interface.id,
@@ -1903,5 +1943,181 @@ mod tests {
         assert_eq!(after.rx_counter, before.rx_counter);
         assert_eq!(after.tx_counter, before.tx_counter);
         assert_eq!(after.observed_at_ms, before.observed_at_ms);
+    }
+
+    fn attach_managed_asset(db: &TrafficDb, router_id: i64) {
+        let conn = db.test_connection();
+        let workspace: i64 = conn
+            .query_row(
+                "SELECT id FROM workspaces WHERE name = 'Default'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_devices(router_id, workspace_id, added_at_ms)
+             VALUES(?1, ?2, 1)",
+            rusqlite::params![router_id, workspace],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO network_assets(asset_id, router_id, kind, name, revision,
+                 created_at_ms, updated_at_ms)
+             VALUES(?1, ?2, 'router', 'test-router', 0, 1, 1)",
+            rusqlite::params![format!("asset-{router_id}"), router_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_port_projection_does_not_fail_traffic_persistence() {
+        let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
+        let router = db
+            .create_test_router(Some("serial-1"), "192.0.2.1", 1_000)
+            .unwrap();
+        attach_managed_asset(&db, router.id);
+        db.test_connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_port_projection BEFORE INSERT ON asset_ports
+                 BEGIN SELECT RAISE(ABORT, 'forced projection failure'); END;",
+            )
+            .unwrap();
+        let mut baselines = HashMap::new();
+        let started = Instant::now();
+        let first = router_data(1_000, started, Some(100), (100, 100), (100, 100));
+        persist_exact_traffic(
+            &db,
+            &mut baselines,
+            test_binding(router.id),
+            &first,
+            &crate::poller::transform::wan_interface_names(&first),
+        )
+        .unwrap();
+        let second = router_data(
+            6_000,
+            started + Duration::from_secs(5),
+            Some(105),
+            (200, 200),
+            (200, 200),
+        );
+        persist_exact_traffic(
+            &db,
+            &mut baselines,
+            test_binding(router.id),
+            &second,
+            &crate::poller::transform::wan_interface_names(&second),
+        )
+        .unwrap();
+
+        let conn = db.test_connection();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM asset_ports", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM traffic_samples WHERE router_id = ?1",
+                [router.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0,
+            "traffic samples must survive a failed port projection"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM counter_checkpoints WHERE router_id = ?1",
+                [router.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn interface_retirement_marks_absent_interfaces_and_clears_on_reappearance() {
+        let db = TrafficDb::open(&PathBuf::from(":memory:")).unwrap();
+        let router = db.create_test_router(None, "192.0.2.1", 1_000).unwrap();
+        let binding = test_binding(router.id);
+        let mut baselines = HashMap::new();
+        let started = Instant::now();
+        let first = router_data(1_000, started, Some(100), (100, 100), (100, 100));
+        persist_exact_traffic(
+            &db,
+            &mut baselines,
+            binding,
+            &first,
+            &crate::poller::transform::wan_interface_names(&first),
+        )
+        .unwrap();
+
+        let mut second = router_data(
+            6_000,
+            started + Duration::from_secs(5),
+            Some(105),
+            (200, 200),
+            (200, 200),
+        );
+        second
+            .interfaces
+            .retain(|interface| interface.name == "wan-a");
+        second.routes.retain(|route| route.interface == "wan-a");
+        persist_exact_traffic(
+            &db,
+            &mut baselines,
+            binding,
+            &second,
+            &crate::poller::transform::wan_interface_names(&second),
+        )
+        .unwrap();
+
+        let retired: Vec<(String, Option<i64>)> = db
+            .test_connection()
+            .prepare(
+                "SELECT interface_key, retired_at_ms FROM router_interfaces
+                 WHERE router_id = ?1 ORDER BY interface_key",
+            )
+            .unwrap()
+            .query_map([router.id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            retired,
+            vec![
+                ("__aggregate__".into(), None),
+                ("routeros:1".into(), None),
+                ("routeros:2".into(), Some(6_000)),
+            ]
+        );
+
+        let third = router_data(
+            11_000,
+            started + Duration::from_secs(10),
+            Some(110),
+            (300, 300),
+            (300, 300),
+        );
+        persist_exact_traffic(
+            &db,
+            &mut baselines,
+            binding,
+            &third,
+            &crate::poller::transform::wan_interface_names(&third),
+        )
+        .unwrap();
+        let retired: Option<i64> = db
+            .test_connection()
+            .query_row(
+                "SELECT retired_at_ms FROM router_interfaces
+                 WHERE router_id = ?1 AND interface_key = 'routeros:2'",
+                [router.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, None);
     }
 }

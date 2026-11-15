@@ -1897,7 +1897,7 @@ mod tests {
         let backup_dir = directory.join("backups");
 
         let report = migrate_database(&database, Some(&backup_dir)).unwrap();
-        assert_eq!(report.to_version, 9);
+        assert_eq!(report.to_version, CURRENT_SCHEMA_VERSION);
         let backup = report.backup.unwrap();
         let backup_conn = Connection::open(&backup.path).unwrap();
         assert_eq!(schema::user_version(&backup_conn).unwrap(), 0);

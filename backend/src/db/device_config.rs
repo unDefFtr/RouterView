@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use super::topology;
 use super::workspaces::{self, WorkspaceError, WorkspaceResult};
 use super::{managed_registry, ManagedRouterBinding, TrafficDb};
 use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
@@ -50,6 +51,9 @@ pub struct ManagedDeviceRow {
     /// Owning workspace from the v9 membership row. The tombstone removes the
     /// membership, so a deleted identity reports `None`.
     pub workspace_id: Option<String>,
+    /// The managed asset created by registration or the v10 backfill. The
+    /// tombstone removes it, so a deleted identity reports `None`.
+    pub asset_id: Option<String>,
 }
 
 /// Admission result for a device-scoped realtime subscription: the integer
@@ -72,6 +76,7 @@ pub struct ManagedRuntimeDevice {
 pub struct ManagedRegistration {
     pub router_id: i64,
     pub device_id: String,
+    pub asset_id: String,
     pub revision: u64,
     pub runtime_generation: i64,
 }
@@ -96,6 +101,14 @@ fn trimmed_display_name(value: Option<&str>) -> Result<Option<String>, rusqlite:
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(Some(value.to_string()))
+}
+
+fn map_topology_registration_error(error: topology::TopologyError) -> WorkspaceError {
+    match error {
+        topology::TopologyError::Database(error) => WorkspaceError::Database(error),
+        topology::TopologyError::Verification(message) => WorkspaceError::Verification(message),
+        other => WorkspaceError::Verification(other.to_string()),
+    }
 }
 
 /// Shared connection limits for registration and configuration writes.
@@ -151,12 +164,13 @@ fn load_config_row(
 const MANAGED_ROW_COLUMNS: &str =
     "r.id,r.internal_uuid,r.display_name,r.hardware_identity,r.management_state,
      r.deleted_at_ms,c.revision,c.poll_interval_secs,c.onboarding_state,c.host,c.username,
-     w.workspace_id";
+     w.workspace_id,a.asset_id";
 
 const MANAGED_ROW_SOURCE: &str = "FROM routers r
      LEFT JOIN managed_device_config c ON c.router_id=r.id
      LEFT JOIN workspace_devices wd ON wd.router_id=r.id
-     LEFT JOIN workspaces w ON w.id=wd.workspace_id";
+     LEFT JOIN workspaces w ON w.id=wd.workspace_id
+     LEFT JOIN network_assets a ON a.router_id=r.id";
 
 const LIVE_MANAGED_ROW: &str = "r.management_state='managed' AND r.deleted_at_ms IS NULL";
 
@@ -179,6 +193,7 @@ fn map_managed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedDeviceRow> 
         username: r.get(10)?,
         password_set: false,
         workspace_id: r.get(11)?,
+        asset_id: r.get(12)?,
     })
 }
 
@@ -408,10 +423,17 @@ impl TrafficDb {
             now_ms,
         )?;
         workspaces::verify_membership(&tx, binding.router_id, resolved_workspace)?;
+        let asset_name =
+            topology::normalize_asset_name(display_name.as_deref(), &connection.host, device_id);
+        topology::insert_managed_asset(&tx, binding.router_id, &asset_name, now_ms)
+            .map_err(map_topology_registration_error)?;
+        let asset_id = topology::verify_managed_asset(&tx, binding.router_id)
+            .map_err(map_topology_registration_error)?;
         tx.commit()?;
         Ok(ManagedRegistration {
             router_id: binding.router_id,
             device_id: device_id.to_string(),
+            asset_id,
             revision: 0,
             runtime_generation: binding.runtime_generation,
         })

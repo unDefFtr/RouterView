@@ -73,16 +73,34 @@ fn assert_no_plaintext_credential(text: &str) {
     );
 }
 fn rows(c: &Connection, table: &str) -> Vec<Vec<Value>> {
+    let n = c
+        .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+        .unwrap()
+        .column_count();
+    let order = (1..=n)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut stmt = c
-        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))
         .unwrap();
-    let n = stmt.column_count();
     stmt.query_map([], |r| {
         (0..n).map(|i| r.get(i)).collect::<Result<Vec<_>, _>>()
     })
     .unwrap()
     .collect::<Result<_, _>>()
     .unwrap()
+}
+/// Migration-preservation comparisons ignore the nullable column v10 adds to
+/// `router_interfaces`; every original column must still match exactly.
+fn preserved_rows(c: &Connection, table: &str) -> Vec<Vec<Value>> {
+    let mut rows = rows(c, table);
+    if table == "router_interfaces" {
+        for row in &mut rows {
+            row.truncate(8);
+        }
+    }
+    rows
 }
 fn snapshot(c: &Connection) -> Vec<(String, Vec<Vec<Value>>)> {
     let names = c
@@ -114,15 +132,18 @@ fn atomic_import_preserves_all_traffic_and_binds_config_secret_mac_once() {
         "traffic_gaps",
         "counter_checkpoints",
     ];
-    let before: Vec<_> = tables.iter().map(|t| rows(&c, t)).collect();
+    let before: Vec<_> = tables.iter().map(|t| preserved_rows(&c, t)).collect();
     let cipher = SecretCipher::from_bytes([7; 32]);
     let mut env = Config::test_defaults();
     env.router_username = "env-user".into();
     env.router_password = "env-password".into();
     migrate(&mut c, &env, &cipher).unwrap();
-    assert_eq!(schema::user_version(&c).unwrap(), 9);
+    assert_eq!(schema::user_version(&c).unwrap(), 10);
     assert_eq!(
-        tables.iter().map(|t| rows(&c, t)).collect::<Vec<_>>(),
+        tables
+            .iter()
+            .map(|t| preserved_rows(&c, t))
+            .collect::<Vec<_>>(),
         before
     );
     // The importer binds the managed router before v9 runs, so the backfill
@@ -532,7 +553,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
             "counter_checkpoints",
         ]
         .iter()
-        .map(|table| rows(&conn, table))
+        .map(|table| preserved_rows(&conn, table))
         .collect()
     };
     let upgrade = directory.join("upgrade.db");
@@ -551,7 +572,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
         &cipher,
     )
     .unwrap();
-    assert_eq!((report.from_version, report.to_version), (7, 9));
+    assert_eq!((report.from_version, report.to_version), (7, 10));
     assert!(
         report
             .backup
@@ -562,7 +583,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
     assert_eq!(preserved(&upgrade), before_migration);
 
     let conn = Connection::open(&upgrade).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(schema::user_version(&conn).unwrap(), 10);
     assert_eq!(
         conn.query_row("SELECT router_id FROM managed_import_completion", [], |r| r
             .get::<_, i64>(0))
@@ -643,7 +664,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
         &cipher,
     )
     .unwrap();
-    assert_eq!(rerun.from_version, 9);
+    assert_eq!(rerun.from_version, 10);
     assert!(rerun.backup.is_none());
     assert_eq!(check_database(&upgrade).unwrap().table_counts, counts);
 
@@ -744,8 +765,8 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
         &cipher,
     )
     .unwrap();
-    assert_eq!(retried.to_version, 9);
-    assert_eq!(check_database(&failed).unwrap().user_version, 9);
+    assert_eq!(retried.to_version, 10);
+    assert_eq!(check_database(&failed).unwrap().user_version, 10);
 
     // 10. No artifact on disk carries the plaintext credential.
     for path in [&pre_upgrade, &upgrade, &failed] {
@@ -830,13 +851,13 @@ fn v8_to_v9_with_matching_key_backfills_workspace_and_preserves_credentials() {
         &key_a,
     )
     .unwrap();
-    assert_eq!((report.from_version, report.to_version), (8, 9));
+    assert_eq!((report.from_version, report.to_version), (8, 10));
     let backup = report.backup.as_ref().expect("pre-migration backup");
     assert!(backup.path.exists());
     assert_eq!(backup.user_version, 8);
 
     let conn = Connection::open(&database).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(schema::user_version(&conn).unwrap(), 10);
     assert_eq!(stored_secret(&conn, &slot), secret_before);
     let encrypted = EncryptedSecret {
         ciphertext: secret_before.0.clone(),
@@ -882,7 +903,7 @@ fn v8_to_v9_with_matching_key_backfills_workspace_and_preserves_credentials() {
             row.get::<_, i64>(0)
         })
         .unwrap(),
-        9
+        10
     );
     assert_eq!(
         conn.query_row(
@@ -903,7 +924,7 @@ fn v8_to_v9_with_matching_key_backfills_workspace_and_preserves_credentials() {
 }
 
 #[test]
-fn current_v9_requires_matching_key_and_is_a_noop() {
+fn current_schema_requires_matching_key_and_is_a_noop() {
     let directory = TestDirectory::new("v9-key-verification");
     let database = directory.join("routerview.db");
     let key_a = SecretCipher::from_bytes([7; 32]);
@@ -930,7 +951,7 @@ fn current_v9_requires_matching_key_and_is_a_noop() {
         matches!(&error, DatabaseError::Verification(_)),
         "unexpected error: {error}"
     );
-    assert_eq!(check_database(&database).unwrap().user_version, 9);
+    assert_eq!(check_database(&database).unwrap().user_version, 10);
     assert!(snapshot(&Connection::open(&database).unwrap()) == before);
 
     let report = migrate_database(
@@ -940,7 +961,7 @@ fn current_v9_requires_matching_key_and_is_a_noop() {
         &key_a,
     )
     .unwrap();
-    assert_eq!((report.from_version, report.to_version), (9, 9));
+    assert_eq!((report.from_version, report.to_version), (10, 10));
     assert!(report.backup.is_none());
     assert!(snapshot(&Connection::open(&database).unwrap()) == before);
 }
@@ -970,9 +991,9 @@ fn already_imported_database_without_credentials_upgrades_under_any_key() {
         &SecretCipher::from_bytes([8; 32]),
     )
     .unwrap();
-    assert_eq!((report.from_version, report.to_version), (8, 9));
+    assert_eq!((report.from_version, report.to_version), (8, 10));
     let conn = Connection::open(&database).unwrap();
-    assert_eq!(schema::user_version(&conn).unwrap(), 9);
+    assert_eq!(schema::user_version(&conn).unwrap(), 10);
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM workspace_devices", [], |row| {
             row.get::<_, i64>(0)

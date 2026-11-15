@@ -69,16 +69,17 @@ fn workspace_path_id(raw: &str) -> Result<&str, AppError> {
     Ok(raw)
 }
 
-/// Workspace summary/detail payload. `asset_count` stays zero until the v10
-/// schema adds `network_assets`; v9 has no asset table to count.
-fn workspace_body(workspace: &Workspace, device_count: u64) -> Value {
+/// Workspace summary/detail payload. `asset_count` is the effective total:
+/// managed assets through their membership plus unmanaged assets stored on the
+/// workspace row.
+fn workspace_body(workspace: &Workspace, device_count: u64, asset_count: u64) -> Value {
     json!({
         "workspace_id": workspace.workspace_id,
         "name": workspace.name,
         "description": workspace.description,
         "revision": workspace.revision,
         "device_count": device_count,
-        "asset_count": 0,
+        "asset_count": asset_count,
         "created_at_ms": workspace.created_at_ms,
         "updated_at_ms": workspace.updated_at_ms,
     })
@@ -94,7 +95,13 @@ pub async fn list_workspaces(State(state): State<Arc<AppState>>) -> Result<Json<
     Ok(Json(Value::Array(
         summaries
             .iter()
-            .map(|summary| workspace_body(&summary.workspace, summary.device_count))
+            .map(|summary| {
+                workspace_body(
+                    &summary.workspace,
+                    summary.device_count,
+                    summary.asset_count,
+                )
+            })
             .collect(),
     )))
 }
@@ -116,7 +123,7 @@ pub async fn create_workspace(
         state
             .traffic_db
             .create_workspace(&body.name, body.description.as_deref(), now_ms())?;
-    Ok((StatusCode::CREATED, Json(workspace_body(&workspace, 0))))
+    Ok((StatusCode::CREATED, Json(workspace_body(&workspace, 0, 0))))
 }
 
 /// GET /api/workspaces/{workspace_id}
@@ -130,7 +137,8 @@ pub async fn get_workspace(
         .get_workspace(workspace_id)?
         .ok_or_else(|| missing_workspace(workspace_id))?;
     let device_count = state.traffic_db.workspace_device_count(workspace_id)?;
-    Ok(Json(workspace_body(&workspace, device_count)))
+    let asset_count = state.traffic_db.workspace_asset_count(workspace_id)?;
+    Ok(Json(workspace_body(&workspace, device_count, asset_count)))
 }
 
 /// Distinguishes an omitted field (`None`) from an explicit null
@@ -181,7 +189,8 @@ pub async fn update_workspace(
         now_ms(),
     )?;
     let device_count = state.traffic_db.workspace_device_count(workspace_id)?;
-    Ok(Json(workspace_body(&workspace, device_count)))
+    let asset_count = state.traffic_db.workspace_asset_count(workspace_id)?;
+    Ok(Json(workspace_body(&workspace, device_count, asset_count)))
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use super::topology::{normalize_asset_name, normalize_observed_port_label};
 use super::types::{BackupArtifact, DatabaseError, DatabaseResult, CURRENT_SCHEMA_VERSION};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -181,6 +182,17 @@ pub(crate) fn apply_migrations_with_import(
                 before,
             )?;
         }
+        if original_version < 10 {
+            migrate_v10_network_topology(&tx)?;
+            record_migration(
+                &tx,
+                10,
+                "network_assets_and_topology",
+                original_version,
+                backup,
+                before,
+            )?;
+        }
 
         let after = legacy_counts(&tx)?;
         if before != after {
@@ -240,6 +252,14 @@ pub(super) fn create_v8_fixture(conn: &Connection) -> DatabaseResult<()> {
     create_pre_registry_fixture(conn, 7)?;
     migrate_v8_managed_registry(conn)?;
     conn.pragma_update(None, "user_version", 8)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn create_v9_fixture(conn: &Connection) -> DatabaseResult<()> {
+    create_v8_fixture(conn)?;
+    migrate_v9_workspaces(conn)?;
+    conn.pragma_update(None, "user_version", 9)?;
     Ok(())
 }
 
@@ -597,6 +617,466 @@ fn verify_v9_workspaces(conn: &Connection) -> DatabaseResult<()> {
         return Err(DatabaseError::Verification(format!(
             "workspace backfill invariant failed: workspaces={workspaces}, defaults={defaults}, \
              managed={managed}, memberships={memberships}, missing={missing}, invalid={invalid}"
+        )));
+    }
+    Ok(())
+}
+
+fn migrate_v10_network_topology(conn: &Connection) -> DatabaseResult<()> {
+    conn.execute_batch(
+        "ALTER TABLE router_interfaces ADD COLUMN retired_at_ms INTEGER;
+
+         CREATE TABLE network_assets (
+             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+             asset_id           TEXT NOT NULL UNIQUE,
+             router_id          INTEGER UNIQUE,
+             workspace_id       INTEGER,
+             kind               TEXT NOT NULL
+                 CHECK (kind IN ('router','switch','access_point','server','host','unknown')),
+             name               TEXT NOT NULL
+                 CHECK (length(trim(name)) BETWEEN 1 AND 128 AND name = trim(name)),
+             description        TEXT CHECK (description IS NULL OR length(description) <= 500),
+             vendor             TEXT CHECK (vendor IS NULL OR length(vendor) <= 128),
+             model              TEXT CHECK (model IS NULL OR length(model) <= 128),
+             serial             TEXT CHECK (serial IS NULL OR length(serial) <= 128),
+             management_address TEXT
+                 CHECK (management_address IS NULL OR length(management_address) <= 253),
+             revision           INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+             created_at_ms      INTEGER NOT NULL,
+             updated_at_ms      INTEGER NOT NULL,
+             CHECK ((router_id IS NULL) <> (workspace_id IS NULL)),
+             CHECK (router_id IS NULL OR kind = 'router'),
+             FOREIGN KEY(router_id) REFERENCES routers(id) ON DELETE RESTRICT,
+             FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE RESTRICT
+         );
+         CREATE INDEX idx_network_assets_workspace ON network_assets(workspace_id);
+
+         CREATE TRIGGER network_assets_managed_membership_insert
+         BEFORE INSERT ON network_assets
+         WHEN NEW.router_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM workspace_devices wd
+                          WHERE wd.router_id = NEW.router_id)
+         BEGIN SELECT RAISE(ABORT, 'managed asset requires workspace membership'); END;
+
+         CREATE TRIGGER network_assets_router_immutable_update
+         BEFORE UPDATE OF router_id ON network_assets
+         WHEN NEW.router_id IS NOT OLD.router_id
+         BEGIN SELECT RAISE(ABORT, 'asset device link is immutable'); END;
+
+         CREATE TRIGGER network_assets_workspace_immutable_update
+         BEFORE UPDATE OF workspace_id ON network_assets
+         WHEN NEW.workspace_id IS NOT OLD.workspace_id
+         BEGIN SELECT RAISE(ABORT, 'asset workspace is immutable'); END;
+
+         CREATE TRIGGER network_assets_managed_delete
+         BEFORE DELETE ON network_assets
+         WHEN OLD.router_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM routers
+                      WHERE id = OLD.router_id AND management_state = 'managed')
+         BEGIN SELECT RAISE(ABORT, 'managed asset is removed with its device'); END;
+
+         CREATE TRIGGER workspace_devices_keep_assets
+         BEFORE DELETE ON workspace_devices
+         WHEN EXISTS (SELECT 1 FROM network_assets WHERE router_id = OLD.router_id)
+         BEGIN SELECT RAISE(ABORT, 'delete the managed asset before its workspace membership'); END;
+
+         CREATE TABLE asset_ports (
+             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+             port_id       TEXT NOT NULL UNIQUE,
+             asset_id      INTEGER NOT NULL,
+             interface_id  INTEGER UNIQUE,
+             label         TEXT NOT NULL
+                 CHECK (length(label) BETWEEN 1 AND 128 AND label = trim(label)),
+             medium        TEXT NOT NULL DEFAULT 'unknown'
+                 CHECK (medium IN ('copper','fiber','wireless','virtual','unknown')),
+             notes         TEXT CHECK (notes IS NULL OR length(notes) <= 500),
+             revision      INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+             created_at_ms INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             FOREIGN KEY(asset_id) REFERENCES network_assets(id) ON DELETE CASCADE,
+             FOREIGN KEY(interface_id) REFERENCES router_interfaces(id) ON DELETE CASCADE
+         );
+         CREATE INDEX idx_asset_ports_asset ON asset_ports(asset_id, id);
+
+         CREATE TRIGGER asset_ports_interface_owner_insert
+         BEFORE INSERT ON asset_ports
+         WHEN NEW.interface_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM network_assets a
+              JOIN router_interfaces i ON i.router_id = a.router_id
+              WHERE a.id = NEW.asset_id AND i.id = NEW.interface_id)
+         BEGIN SELECT RAISE(ABORT, 'port interface belongs to another asset'); END;
+
+         CREATE TRIGGER asset_ports_interface_owner_update
+         BEFORE UPDATE OF asset_id, interface_id ON asset_ports
+         WHEN NEW.interface_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM network_assets a
+              JOIN router_interfaces i ON i.router_id = a.router_id
+              WHERE a.id = NEW.asset_id AND i.id = NEW.interface_id)
+         BEGIN SELECT RAISE(ABORT, 'port interface belongs to another asset'); END;
+
+         CREATE TRIGGER asset_ports_asset_immutable_update
+         BEFORE UPDATE OF asset_id ON asset_ports
+         WHEN NEW.asset_id <> OLD.asset_id
+         BEGIN SELECT RAISE(ABORT, 'port asset is immutable'); END;
+
+         CREATE TABLE topology_links (
+             id               INTEGER PRIMARY KEY AUTOINCREMENT,
+             link_id          TEXT NOT NULL UNIQUE,
+             workspace_id     INTEGER NOT NULL,
+             source_asset_id  INTEGER NOT NULL,
+             target_asset_id  INTEGER NOT NULL,
+             source_port_id   INTEGER,
+             target_port_id   INTEGER,
+             relation         TEXT NOT NULL
+                 CHECK (relation IN ('physical','wireless','lag','vlan_trunk','tunnel',
+                                     'logical','unknown')),
+             layer            TEXT NOT NULL DEFAULT 'physical'
+                 CHECK (layer IN ('physical','logical')),
+             provenance       TEXT NOT NULL DEFAULT 'manual'
+                 CHECK (provenance IN ('manual','observed','inferred')),
+             confidence       REAL
+                 CHECK (confidence IS NULL OR (confidence >= 0.0 AND confidence <= 1.0)),
+             evidence         TEXT CHECK (evidence IS NULL OR length(evidence) <= 256),
+             label            TEXT CHECK (label IS NULL OR length(label) <= 128),
+             notes            TEXT CHECK (notes IS NULL OR length(notes) <= 500),
+             first_seen_at_ms INTEGER,
+             last_seen_at_ms  INTEGER,
+             revision         INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+             created_at_ms    INTEGER NOT NULL,
+             updated_at_ms    INTEGER NOT NULL,
+             CHECK (source_asset_id <> target_asset_id),
+             CHECK (provenance <> 'manual' OR
+                    (confidence IS NULL AND evidence IS NULL
+                     AND first_seen_at_ms IS NULL AND last_seen_at_ms IS NULL)),
+             CHECK (provenance = 'manual' OR
+                    (first_seen_at_ms IS NOT NULL AND last_seen_at_ms IS NOT NULL)),
+             FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE RESTRICT,
+             FOREIGN KEY(source_asset_id) REFERENCES network_assets(id) ON DELETE CASCADE,
+             FOREIGN KEY(target_asset_id) REFERENCES network_assets(id) ON DELETE CASCADE,
+             FOREIGN KEY(source_port_id) REFERENCES asset_ports(id) ON DELETE SET NULL,
+             FOREIGN KEY(target_port_id) REFERENCES asset_ports(id) ON DELETE SET NULL
+         );
+         CREATE INDEX idx_topology_links_workspace ON topology_links(workspace_id, id);
+         CREATE INDEX idx_topology_links_source_asset ON topology_links(source_asset_id);
+         CREATE INDEX idx_topology_links_target_asset ON topology_links(target_asset_id);
+
+         CREATE TRIGGER topology_links_endpoints_scope_insert
+         BEFORE INSERT ON topology_links
+         WHEN NOT EXISTS (
+              SELECT 1 FROM network_assets a
+              LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+              WHERE a.id = NEW.source_asset_id
+                AND COALESCE(a.workspace_id, wd.workspace_id) = NEW.workspace_id)
+           OR NOT EXISTS (
+              SELECT 1 FROM network_assets a
+              LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+              WHERE a.id = NEW.target_asset_id
+                AND COALESCE(a.workspace_id, wd.workspace_id) = NEW.workspace_id)
+         BEGIN SELECT RAISE(ABORT, 'topology link endpoints must belong to the link workspace'); END;
+
+         CREATE TRIGGER topology_links_endpoints_scope_update
+         BEFORE UPDATE OF workspace_id, source_asset_id, target_asset_id ON topology_links
+         WHEN NOT EXISTS (
+              SELECT 1 FROM network_assets a
+              LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+              WHERE a.id = NEW.source_asset_id
+                AND COALESCE(a.workspace_id, wd.workspace_id) = NEW.workspace_id)
+           OR NOT EXISTS (
+              SELECT 1 FROM network_assets a
+              LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+              WHERE a.id = NEW.target_asset_id
+                AND COALESCE(a.workspace_id, wd.workspace_id) = NEW.workspace_id)
+         BEGIN SELECT RAISE(ABORT, 'topology link endpoints must belong to the link workspace'); END;
+
+         CREATE TRIGGER topology_links_port_owner_insert
+         BEFORE INSERT ON topology_links
+         WHEN (NEW.source_port_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM asset_ports
+                   WHERE id = NEW.source_port_id AND asset_id = NEW.source_asset_id))
+           OR (NEW.target_port_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM asset_ports
+                   WHERE id = NEW.target_port_id AND asset_id = NEW.target_asset_id))
+         BEGIN SELECT RAISE(ABORT, 'link port does not belong to its endpoint asset'); END;
+
+         CREATE TRIGGER topology_links_port_owner_update
+         BEFORE UPDATE OF workspace_id, source_asset_id, target_asset_id,
+                          source_port_id, target_port_id ON topology_links
+         WHEN (NEW.source_port_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM asset_ports
+                   WHERE id = NEW.source_port_id AND asset_id = NEW.source_asset_id))
+           OR (NEW.target_port_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM asset_ports
+                   WHERE id = NEW.target_port_id AND asset_id = NEW.target_asset_id))
+         BEGIN SELECT RAISE(ABORT, 'link port does not belong to its endpoint asset'); END;
+
+         CREATE TRIGGER workspace_devices_links_block_move
+         BEFORE UPDATE OF workspace_id ON workspace_devices
+         WHEN NEW.workspace_id <> OLD.workspace_id
+          AND EXISTS (
+              SELECT 1 FROM network_assets a
+              WHERE a.router_id = OLD.router_id
+                AND (EXISTS (SELECT 1 FROM topology_links l
+                             WHERE l.source_asset_id = a.id)
+                     OR EXISTS (SELECT 1 FROM topology_links l
+                                WHERE l.target_asset_id = a.id)))
+         BEGIN SELECT RAISE(ABORT, 'device asset has topology links'); END;
+
+         CREATE TABLE topology_layouts (
+             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+             layout_id     TEXT NOT NULL UNIQUE,
+             workspace_id  INTEGER NOT NULL,
+             view_key      TEXT NOT NULL DEFAULT 'default',
+             revision      INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+             viewport_x    REAL NOT NULL DEFAULT 0
+                 CHECK (viewport_x BETWEEN -10000000 AND 10000000),
+             viewport_y    REAL NOT NULL DEFAULT 0
+                 CHECK (viewport_y BETWEEN -10000000 AND 10000000),
+             viewport_zoom REAL NOT NULL DEFAULT 1
+                 CHECK (viewport_zoom >= 0.1 AND viewport_zoom <= 8.0),
+             updated_at_ms INTEGER NOT NULL,
+             UNIQUE(workspace_id, view_key),
+             FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+         );
+
+         CREATE TABLE topology_layout_nodes (
+             layout_id INTEGER NOT NULL,
+             asset_id  INTEGER NOT NULL,
+             x         REAL NOT NULL CHECK (x BETWEEN -10000000 AND 10000000),
+             y         REAL NOT NULL CHECK (y BETWEEN -10000000 AND 10000000),
+             PRIMARY KEY(layout_id, asset_id),
+             FOREIGN KEY(layout_id) REFERENCES topology_layouts(id) ON DELETE CASCADE,
+             FOREIGN KEY(asset_id) REFERENCES network_assets(id) ON DELETE CASCADE
+         ) WITHOUT ROWID;
+         CREATE INDEX idx_topology_layout_nodes_asset
+             ON topology_layout_nodes(asset_id);
+
+         CREATE TRIGGER topology_layout_nodes_scope_insert
+         BEFORE INSERT ON topology_layout_nodes
+         WHEN NOT EXISTS (
+              SELECT 1 FROM topology_layouts l
+              JOIN network_assets a ON a.id = NEW.asset_id
+              LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+              WHERE l.id = NEW.layout_id
+                AND COALESCE(a.workspace_id, wd.workspace_id) = l.workspace_id)
+         BEGIN SELECT RAISE(ABORT, 'layout node asset is not in the layout workspace'); END;
+
+         CREATE TRIGGER topology_layout_nodes_scope_update
+         BEFORE UPDATE OF layout_id, asset_id ON topology_layout_nodes
+         WHEN NOT EXISTS (
+              SELECT 1 FROM topology_layouts l
+              JOIN network_assets a ON a.id = NEW.asset_id
+              LEFT JOIN workspace_devices wd ON wd.router_id = a.router_id
+              WHERE l.id = NEW.layout_id
+                AND COALESCE(a.workspace_id, wd.workspace_id) = l.workspace_id)
+         BEGIN SELECT RAISE(ABORT, 'layout node asset is not in the layout workspace'); END;
+
+         CREATE TRIGGER topology_layouts_workspace_immutable_update
+         BEFORE UPDATE OF workspace_id ON topology_layouts
+         WHEN NEW.workspace_id <> OLD.workspace_id
+         BEGIN SELECT RAISE(ABORT, 'topology layout workspace is immutable'); END;",
+    )?;
+
+    let now_ms = migration_now_ms();
+    let managed_routers: Vec<(i64, String, Option<String>, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT id, internal_uuid, display_name, fallback_target FROM routers
+             WHERE management_state = 'managed' AND deleted_at_ms IS NULL
+             ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    {
+        let mut insert_asset = conn.prepare(
+            "INSERT INTO network_assets(
+                 asset_id, router_id, workspace_id, kind, name, description, vendor, model,
+                 serial, management_address, revision, created_at_ms, updated_at_ms
+             ) VALUES(?1, ?2, NULL, 'router', ?3, NULL, NULL, NULL, NULL, NULL, 0, ?4, ?4)",
+        )?;
+        for (router_id, internal_uuid, display_name, fallback_target) in &managed_routers {
+            let name =
+                normalize_asset_name(display_name.as_deref(), fallback_target, internal_uuid);
+            insert_asset.execute(params![
+                uuid::Uuid::new_v4().to_string(),
+                router_id,
+                name,
+                now_ms
+            ])?;
+        }
+    }
+
+    {
+        let workspace_ids: Vec<i64> = {
+            let mut statement = conn.prepare("SELECT id FROM workspaces ORDER BY id")?;
+            let rows = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut insert_layout = conn.prepare(
+            "INSERT INTO topology_layouts(
+                 layout_id, workspace_id, view_key, revision, viewport_x, viewport_y,
+                 viewport_zoom, updated_at_ms
+             ) VALUES(?1, ?2, 'default', 0, 0, 0, 1, ?3)",
+        )?;
+        for workspace_id in workspace_ids {
+            insert_layout.execute(params![
+                uuid::Uuid::new_v4().to_string(),
+                workspace_id,
+                now_ms
+            ])?;
+        }
+    }
+
+    {
+        let ports: Vec<(i64, i64, String, String)> = {
+            let mut statement = conn.prepare(
+                "SELECT a.id, i.id, i.name, i.interface_key
+                 FROM router_interfaces i
+                 JOIN network_assets a ON a.router_id = i.router_id
+                 WHERE i.interface_key <> '__aggregate__'
+                 ORDER BY i.id",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut insert_port = conn.prepare(
+            "INSERT INTO asset_ports(
+                 port_id, asset_id, interface_id, label, medium, notes, revision,
+                 created_at_ms, updated_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, 'unknown', NULL, 0, ?5, ?5)",
+        )?;
+        for (asset_id, interface_id, name, interface_key) in ports {
+            let label = normalize_observed_port_label(&name, &interface_key);
+            insert_port.execute(params![
+                uuid::Uuid::new_v4().to_string(),
+                asset_id,
+                interface_id,
+                label,
+                now_ms
+            ])?;
+        }
+    }
+
+    verify_v10_topology(conn)
+}
+
+fn verify_v10_topology(conn: &Connection) -> DatabaseResult<()> {
+    let managed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routers
+         WHERE management_state = 'managed' AND deleted_at_ms IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let managed_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM network_assets WHERE router_id IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let missing_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routers r
+         LEFT JOIN network_assets a ON a.router_id = r.id
+         WHERE r.management_state = 'managed' AND r.deleted_at_ms IS NULL
+           AND a.id IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let foreign_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM network_assets a
+         JOIN routers r ON r.id = a.router_id
+         WHERE a.router_id IS NOT NULL
+           AND (r.management_state <> 'managed' OR r.deleted_at_ms IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    let invalid_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM network_assets
+         WHERE (router_id IS NULL) = (workspace_id IS NULL)
+            OR (router_id IS NOT NULL AND kind <> 'router')",
+        [],
+        |row| row.get(0),
+    )?;
+    let missing_memberships: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routers r
+         LEFT JOIN workspace_devices wd ON wd.router_id = r.id
+         WHERE r.management_state = 'managed' AND r.deleted_at_ms IS NULL
+           AND wd.router_id IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let expected_ports: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM router_interfaces i
+         JOIN network_assets a ON a.router_id = i.router_id
+         WHERE i.interface_key <> '__aggregate__'",
+        [],
+        |row| row.get(0),
+    )?;
+    let ports: i64 = conn.query_row("SELECT COUNT(*) FROM asset_ports", [], |row| row.get(0))?;
+    let missing_ports: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM router_interfaces i
+         JOIN network_assets a ON a.router_id = i.router_id
+         LEFT JOIN asset_ports p ON p.interface_id = i.id
+         WHERE i.interface_key <> '__aggregate__' AND p.id IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let invalid_ports: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM asset_ports p
+         LEFT JOIN router_interfaces i ON i.id = p.interface_id
+         WHERE p.interface_id IS NOT NULL
+           AND (i.id IS NULL
+                OR i.interface_key = '__aggregate__'
+                OR i.router_id IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM network_assets a
+                    WHERE a.id = p.asset_id AND a.router_id = i.router_id))",
+        [],
+        |row| row.get(0),
+    )?;
+    let workspaces: i64 =
+        conn.query_row("SELECT COUNT(*) FROM workspaces", [], |row| row.get(0))?;
+    let default_layouts: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM topology_layouts WHERE view_key = 'default'",
+        [],
+        |row| row.get(0),
+    )?;
+    let missing_layouts: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM workspaces w
+         LEFT JOIN topology_layouts l ON l.workspace_id = w.id AND l.view_key = 'default'
+         WHERE l.id IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    if managed != managed_assets
+        || missing_assets != 0
+        || foreign_assets != 0
+        || invalid_assets != 0
+        || missing_memberships != 0
+        || expected_ports != ports
+        || missing_ports != 0
+        || invalid_ports != 0
+        || default_layouts != workspaces
+        || missing_layouts != 0
+    {
+        return Err(DatabaseError::Verification(format!(
+            "topology backfill invariant failed: managed={managed}, \
+             managed_assets={managed_assets}, missing_assets={missing_assets}, \
+             foreign_assets={foreign_assets}, invalid_assets={invalid_assets}, \
+             missing_memberships={missing_memberships}, expected_ports={expected_ports}, \
+             ports={ports}, missing_ports={missing_ports}, invalid_ports={invalid_ports}, \
+             workspaces={workspaces}, default_layouts={default_layouts}, \
+             missing_layouts={missing_layouts}"
         )));
     }
     Ok(())

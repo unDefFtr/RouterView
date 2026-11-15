@@ -279,9 +279,13 @@ Rules:
   link, port, workspace-device or layout set. Pages use keyed ordering plus
   `LIMIT`; each page reads only the rows needed for its own scope, and workspace
   member pages additionally resolve their public-id order inside that
-  workspace's membership set rather than scanning the global device table. Every
-  page reports whether it is complete (see the API section). A workspace whose
-  totals exceed one page is never represented as a complete graph.
+  workspace's membership set rather than scanning the global device table. Asset
+  pages resolve candidate ids through the membership index for managed assets
+  and the stored-workspace index for unmanaged assets before ordering and
+  pagination, so an empty or small workspace never walks unrelated global
+  inventory. Every page reports whether it is complete (see the API section). A
+  workspace whose totals exceed one page is never represented as a complete
+  graph.
 - **No silent layout loss.** Layout is presentation state. When the workspace
   exceeds `MAX_LAYOUT_ASSETS`, the layout write is refused with
   `layout_capacity_exceeded` instead of accepting a partial replacement that
@@ -361,10 +365,13 @@ revision, timestamps)`.
   persistence, counter checkpoints, readiness or the poll itself. The next poll
   retries naturally. Observed ports are read-only through the API (409
   `observed_port_immutable`); renames are followed automatically.
-- Observed label normalization is deterministic: trim Unicode whitespace, keep
-  at most 128 Unicode code points (the `asset_ports.label` CHECK uses SQLite
-  `length()`), and use the trimmed `interface_key` when the trimmed name is
-  empty. `router_interfaces.name` itself is unchanged and remains unbounded
+- Observed label normalization is deterministic: remove NUL code points, trim
+  Unicode whitespace, keep at most 128 Unicode code points (the
+  `asset_ports.label` CHECK uses SQLite `length()`), trim any whitespace
+  exposed at the truncation boundary, and use the trimmed `interface_key` when
+  the trimmed name is empty. NUL removal is required because SQLite `length()`
+  stops at the first NUL, so `"\0ether1"` would otherwise fail the label
+  CHECK. `router_interfaces.name` itself is unchanged and remains unbounded
   ([db/schema.rs](../../backend/src/db/schema.rs) line 485), so projection must
   never assume the name already satisfies the port CHECK.
 - Manual port: `interface_id IS NULL`, operator label/medium/notes, full CRUD,
@@ -697,11 +704,14 @@ BEGIN SELECT RAISE(ABORT, 'link port does not belong to its endpoint asset'); EN
 
 CREATE TRIGGER workspace_devices_links_block_move
 BEFORE UPDATE OF workspace_id ON workspace_devices
-WHEN NEW.workspace_id <> OLD.workspace_id
+ WHEN NEW.workspace_id <> OLD.workspace_id
  AND EXISTS (
-   SELECT 1 FROM topology_links l
-   JOIN network_assets a ON a.router_id = OLD.router_id
-   WHERE a.id IN (l.source_asset_id, l.target_asset_id))
+   SELECT 1 FROM network_assets a
+   WHERE a.router_id = OLD.router_id
+     AND (EXISTS (SELECT 1 FROM topology_links l
+                  WHERE l.source_asset_id = a.id)
+          OR EXISTS (SELECT 1 FROM topology_links l
+                     WHERE l.target_asset_id = a.id)))
 BEGIN SELECT RAISE(ABORT, 'device asset has topology links'); END;
 
 CREATE TABLE topology_layouts (
@@ -768,21 +778,31 @@ evaluated. The same helper is used by registration for a new managed asset:
 
 1. Candidate list, in order: `display_name` when non-NULL, `fallback_target`,
    and finally `device-<internal_uuid>` when the id is non-empty. Select the
-   first candidate whose Unicode-trimmed value is non-empty. Registration uses
-   the same list with the connection host in place of `fallback_target`.
-2. Trim Unicode whitespace from the selected candidate. Legacy values may be
-   padded or empty; `fallback_target` is stored by insertion paths that do not
-   trim ([db/managed_registry.rs](../../backend/src/db/managed_registry.rs),
+   first candidate whose value is non-empty after NUL removal and Unicode
+   trimming. Registration uses the same list with the connection host in place
+   of `fallback_target`.
+2. Remove embedded NUL code points, then trim Unicode whitespace from the
+   selected candidate. NUL removal is mandatory because SQLite `length()`
+   stops at the first NUL: `"\0Edge"` has text length 0 for the CHECK even
+   though it is non-empty in Rust, so the v10 constraint would reject an
+   otherwise eligible legacy row. It applies only to derived asset names and
+   port labels; `routers.internal_uuid`, `display_name`, `fallback_target`,
+   `router_interfaces.name` and `router_interfaces.interface_key` stay
+   byte-for-byte unchanged. Legacy values may be padded or empty;
+   `fallback_target` is stored by insertion paths that do not trim
+   ([db/managed_registry.rs](../../backend/src/db/managed_registry.rs),
    `create_router`), so trimming is mandatory. Normalization runs in Rust
    because SQLite `trim()` strips only spaces, while legacy values may contain
    tabs or newlines; the result is still validated by the SQLite CHECK. A
-   whitespace-only `display_name` therefore falls through to a usable fallback
-   instead of producing an empty asset name.
+   whitespace-only or NUL-only `display_name` therefore falls through to a
+   usable fallback instead of producing an empty asset name.
 3. If no candidate yields a non-empty trimmed value, use `device`. This
    fallback is deterministic and needs no network or filesystem access.
 4. Truncate to 128 Unicode code points with `chars().take(128)`, never by byte
    slicing, so a multibyte candidate cannot produce invalid UTF-8 and the
-   SQLite `length()` CHECK cannot fail.
+   SQLite `length()` CHECK cannot fail. Then trim trailing whitespace exposed at
+   the truncation boundary so the persisted name still satisfies
+   `name = trim(name)`.
 5. Never modify `routers.internal_uuid`, `display_name`, `fallback_target` or
    any other router field; only the new asset's `name` is normalized.
 
@@ -1422,7 +1442,8 @@ State contracts:
   - Fixture B (asset names): `display_name` NULL with `fallback_target`
     `"  core-router  "`; whitespace-only `display_name` with padded fallback;
     empty `fallback_target`; a 300-code-point ASCII value; a multibyte value
-    longer than 128 code points; and an id whose name must fall back to
+    longer than 128 code points; an overlong value whose truncation boundary
+    exposes trailing whitespace; and an id whose name must fall back to
     `device-<device_id>`. Assert every asset name satisfies the CHECK
     (`trim(name) = name`, 1..128 code points), the router fields are unchanged,
     and the migration commits.

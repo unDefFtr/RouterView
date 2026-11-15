@@ -21,6 +21,10 @@ pub(crate) mod managed_registry;
 mod schema;
 #[cfg(test)]
 mod scoped_config_tests;
+#[allow(dead_code)] // RV-021 exposes the asset, port, link and layout operations.
+pub(crate) mod topology;
+#[cfg(test)]
+mod topology_tests;
 mod traffic_v4;
 mod types;
 #[cfg(test)]

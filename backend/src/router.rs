@@ -3350,7 +3350,9 @@ mod tests {
             .find(|entry| entry["workspace_id"] == branch_id.as_str())
             .unwrap();
         assert_eq!(default_summary["device_count"], 3);
+        assert_eq!(default_summary["asset_count"], 3);
         assert_eq!(branch_summary["device_count"], 0);
+        assert_eq!(branch_summary["asset_count"], 0);
         assert_eq!(page["page"]["has_more"], false);
         assert!(page["page"]["cursor"].is_null());
         assert!(page["page"]["next_cursor"].is_null());
@@ -3367,7 +3369,7 @@ mod tests {
             expected.iter().map(String::as_str).collect::<Vec<_>>()
         );
         assert_eq!(devices[0]["workspace_id"], default_id.as_str());
-        assert!(devices[0]["asset_id"].is_null());
+        assert!(devices[0]["asset_id"].is_string());
         assert!(devices[0]["added_at_ms"].is_number());
         assert_eq!(devices[0]["lifecycle"], "managed");
         assert_eq!(devices[0]["config_revision"], 0);

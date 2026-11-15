@@ -304,8 +304,9 @@ pub(crate) fn detail_body(
         // The v9 membership row is the only workspace source; a tombstoned
         // device has none.
         "workspace_id": row.workspace_id,
-        // The managed asset arrives with the v10 schema (RV-020).
-        "asset_id": Value::Null,
+        // The v10 asset is created with registration and removed by the
+        // tombstone, so a deleted identity reports null.
+        "asset_id": row.asset_id,
         "readiness": if row.management_state == "deleted" {
             Value::Null
         } else {
