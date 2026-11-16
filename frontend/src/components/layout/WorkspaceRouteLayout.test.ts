@@ -17,6 +17,7 @@ async function mountLayout(path = '/workspaces/a/devices') {
     routes: [
       { path: '/workspaces', name: 'workspaces', component: { template: '<p>Directory</p>' } },
       { path: '/workspaces/:workspaceId', component: WorkspaceRouteLayout, children: [
+        { path: 'topology', name: 'workspace-topology', component: { template: '<p>topology child</p>' } },
         { path: 'devices', name: 'workspace-devices', component: { template: '<p>device child</p>' } },
         { path: 'settings', name: 'workspace-settings', component: { template: '<p>settings child</p>' } },
       ] },
@@ -39,10 +40,17 @@ describe('WorkspaceRouteLayout', () => {
     expect(wrapper.text()).toContain('Identifying workspace');
     expect(wrapper.text()).toContain('Workspace description');
     expect(wrapper.text()).toContain('3 台受管设备');
+    expect(wrapper.get('nav[aria-label="工作区导航"]').text()).toContain('拓扑');
     expect(wrapper.get('nav[aria-label="工作区导航"]').text()).toContain('设备');
     expect(wrapper.get('nav[aria-label="工作区导航"]').text()).toContain('设置');
     expect(wrapper.get('a.active').text()).toContain('设备');
     expect(wrapper.text()).toContain('device child');
+  });
+
+  it('marks the topology tab active on the topology route', async () => {
+    const { wrapper } = await mountLayout('/workspaces/a/topology');
+    expect(wrapper.get('a.active').text()).toContain('拓扑');
+    expect(wrapper.text()).toContain('topology child');
   });
 
   it('renders unknown and deleted workspace states', async () => {

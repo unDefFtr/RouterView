@@ -100,6 +100,14 @@ onMounted(() => {
     <nav class="workspace-tabs" aria-label="工作区导航">
       <RouterLink
         class="workspace-tab"
+        :class="{ active: route.name === 'workspace-topology' }"
+        :to="{ name: 'workspace-topology', params: { workspaceId: workspace.workspace_id } }"
+      >
+        <FeatherIcon name="layers" :size="15" />
+        <span>拓扑</span>
+      </RouterLink>
+      <RouterLink
+        class="workspace-tab"
         :class="{ active: route.name === 'workspace-devices' }"
         :to="{ name: 'workspace-devices', params: { workspaceId: workspace.workspace_id } }"
       >

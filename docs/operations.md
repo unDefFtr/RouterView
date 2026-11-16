@@ -1050,13 +1050,29 @@ endpoint-index lookups, so an empty or small Workspace never walks unrelated
 global inventory.
 
 The typed frontend client for these routes ships with this milestone in
-`frontend/src/api/index.ts`; it does not add a canvas, inspector, overview view
-or any other RV-022+ UI.
+`frontend/src/api/index.ts`.
 
-Not implemented in this milestone: the topology canvas, inspectors, overview
-view, realtime graph subscriptions, consolidated Workspace navigation,
-per-workspace authorization, automatic discovery, and any change to
-managed-device identity or monitoring.
+RV-022 adds the Workspace-scoped topology canvas at
+`/workspaces/{workspace_id}/topology`, which is now the default Workspace
+destination. It is frontend-only: no route, schema, persistence or protocol
+contract changed. The canvas renders one bounded RV-021 page, reports
+`graph_complete`, `links_complete` and `N of M` totals explicitly, labels
+off-page `asset_refs` without treating them as inventory, and replaces rather
+than accumulates pages. It consumes the existing device identity and layout
+revision; it does not add a second device registry or a WebSocket subscription.
+
+Layout editing is administrator-only, limited to the first page and to
+Workspaces with at most 500 assets, and is a debounced full replacement with
+`expected_revision`. A 409 `revision_conflict` is never overwritten
+automatically: the canvas keeps the optimistic positions, stops writing, and
+offers an explicit snapshot reload. A 404/410 disables further writes. Failed
+saves leave the displayed graph intact. Workspace switching, route changes,
+logout and unmount release the captured workspace record and drop late
+responses. Above 500 assets the canvas is read-only with a visible notice.
+
+Not implemented in RV-022: inspectors, overview view, realtime graph
+subscriptions, consolidated Workspace navigation, per-workspace authorization,
+automatic discovery, and any change to managed-device identity or monitoring.
 
 Multi-device operation is unchanged: managed-device CRUD and deletion, one
 worker per managed device, device-scoped traffic history and terminals, and
@@ -1066,8 +1082,8 @@ are additive, so the R0/R1/R2 rollback rules above still apply, and an older
 binary must never open a v9 or v10 database. Workspace and topology contracts
 are specified in [the RV-016 ADR](architecture/workspace-topology-adr.md); v9
 Workspace persistence, membership and HTTP APIs, v10 asset, port, link and
-layout persistence, and the RV-021 graph, layout and overview HTTP APIs are
-implemented.
+layout persistence, the RV-021 graph, layout and overview HTTP APIs, and the
+RV-022 topology canvas are implemented.
 
 Do not manually advance `user_version`, edit the completion record, insert
 device config rows, or insert or delete `workspace_devices` rows outside the

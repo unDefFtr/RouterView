@@ -135,7 +135,51 @@ Per-chunk effect of the two changes:
   156.55 kB gzip, unchanged.
 - Login, device directory, and device settings closures do not contain
   `trafficScope-*.js`. Dashboard and traffic history closures do.
-- The chunk count is unchanged at 19 JavaScript files.
+- The chunk count was unchanged at 19 JavaScript files at that baseline.
+
+## Measured result (RV-022 topology canvas)
+
+The RV-022 canvas is a lazy route chunk and adds no graph or canvas
+dependency. The measurement below is the production build after the canvas:
+
+| Measurement | Value | Budget |
+|---|---:|---:|
+| Aggregate JS (25 files) | 899,033 B / 310,000 B gzip | 900,000 B / 310,000 B |
+| Aggregate CSS (20 files) | 357,803 B / 136,264 B gzip | 375,000 B / 160,000 B |
+| Entry `index-*.js` | 108,544 B / 31,880 B gzip | - |
+| Topology route `WorkspaceTopologyView-*.js` | 26,268 B / 9,453 B gzip | - |
+| Topology route `WorkspaceTopologyView-*.css` | 5,386 B / 1,259 B gzip | - |
+
+The entry grew by about 4.97 kB raw / 1.30 kB gzip because using the RV-021
+snapshot, layout and save calls pulls their typed parsers out of the
+tree-shaken client into the shared API chunk. The route chunk contains the
+canvas, store and layout utilities. Aggregate JS headroom is now 967 B raw and
+0 B gzip; further production additions require a new measurement and a
+targeted reduction rather than a silent budget change.
+
+The RV-022S interaction remediation added distinguishable link option names,
+concentric loop geometry for coincident endpoints and a loading guard for user
+viewport mutations without raising either budget. It also removed redundant
+topology bookkeeping: the per-workspace epoch map was never needed after release
+because the live record and its generation already fence stale responses, and
+the queued-save set duplicated the post-save `localRevision` check. Two
+consecutive production builds measured exactly 899,033 B / 310,000 B gzip JS, so
+the gzip budget has no remaining headroom.
+
+The RV-022R interaction remediation kept the route chunk smaller than the
+original canvas by moving node-kind colors and link styling to CSS, replacing
+the resize observer with a live rect read for zoom anchors, and using a
+materialized position map instead of recomputing fallback placement. The
+accessible link list is one native `<select>` rather than one tab stop per
+link.
+
+The CSS total fell from 374.48 kB / 148.78 kB gzip to 357.80 kB / 136.26 kB
+gzip despite the new canvas styles. `frontend/src/assets/styles/fonts.css`
+now imports the Latin-only `latin-400.css` and `latin-600.css` JetBrains Mono
+subsets instead of the full per-script files. The MiSans CJK and Latin stacks
+are unchanged. Non-Latin monospace text falls back through the existing
+`--font-mono` stack. This was a targeted raw-CSS reduction required by the
+canvas, not a general budget increase.
 
 ## Limit of this optimization
 

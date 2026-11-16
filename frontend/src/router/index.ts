@@ -112,9 +112,15 @@ const routes: RouteRecordRaw[] = [
       {
         path: '',
         redirect: to => ({
-          name: 'workspace-devices',
+          name: 'workspace-topology',
           params: { workspaceId: to.params.workspaceId },
         }),
+      },
+      {
+        path: 'topology',
+        name: 'workspace-topology',
+        component: () => import('@/views/WorkspaceTopologyView.vue'),
+        meta: { title: '工作区拓扑' },
       },
       {
         path: 'devices',

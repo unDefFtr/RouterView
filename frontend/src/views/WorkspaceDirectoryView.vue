@@ -132,7 +132,7 @@ async function submitCreate(): Promise<void> {
     // Creation is an explicit selection: enter the new workspace rather than
     // guessing whether the user wants the directory or a different workspace.
     await router.push({
-      name: 'workspace-devices',
+      name: 'workspace-topology',
       params: { workspaceId: created.workspace.workspace_id },
     });
   } catch (error: unknown) {
@@ -310,7 +310,7 @@ onUnmounted(() => {
           <div class="workspace-main">
             <RouterLink
               class="workspace-name"
-              :to="{ name: 'workspace-devices', params: { workspaceId: workspace.workspace_id } }"
+              :to="{ name: 'workspace-topology', params: { workspaceId: workspace.workspace_id } }"
             >{{ workspace.name }}</RouterLink>
             <p class="workspace-description">
               {{ workspace.description || '未填写描述' }}
@@ -323,7 +323,7 @@ onUnmounted(() => {
           <div class="workspace-actions">
             <RouterLink
               class="btn-primary"
-              :to="{ name: 'workspace-devices', params: { workspaceId: workspace.workspace_id } }"
+              :to="{ name: 'workspace-topology', params: { workspaceId: workspace.workspace_id } }"
             >进入</RouterLink>
             <RouterLink
               class="btn-secondary"

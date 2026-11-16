@@ -1664,7 +1664,8 @@ replace rather than accumulate; layout persistence is disabled with a notice
 above `MAX_LAYOUT_ASSETS`; workspace switch isolation; deleting an asset removes
 its node; keyboard access; no network-fact writes from layout; bundle budget
 measured and raised in the same commit with the measured delta if required.
-Risks: budget headroom (~0.16 kB), rendering at the page budget. Rollback:
+Risks: zero gzip budget headroom (899,033 B / 310,000 B), rendering at the page
+budget. Rollback:
 frontend-only; revert the commit and the budget change together.
 
 ### RV-023 - Contextual Inspectors and Device Integration

@@ -218,7 +218,7 @@ describe('directory creation and cancelled departures', () => {
     const { router, wrapper, registry } = await mountAt('/workspaces?directory=1');
     await beginCreate(wrapper);
 
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces/created/devices');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces/created/topology');
     expect(registry.knownIds.has('created')).toBe(true);
   });
 
@@ -367,14 +367,24 @@ describe('directory session isolation', () => {
 });
 
 describe('workspace guards', () => {
-  it('resolves direct device links and redirects a bare workspace URL to devices', async () => {
+  it('resolves direct device links and redirects a bare workspace URL to topology', async () => {
     authenticate(); apiMocks.listWorkspaces.mockResolvedValue([workspace('a')]);
     const router = createTestRouter(); const registry = useWorkspaceRegistryStore();
     await router.push('/workspaces/a/devices');
     expect(router.currentRoute.value.name).toBe('workspace-devices');
     expect(registry.routeWorkspaceId).toBe('a'); expect(registry.routeWorkspaceState).toBe('selected');
     await router.push('/workspaces/a');
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces/a/devices');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces/a/topology');
+  });
+
+  it('resolves a direct topology route and preserves its asset query', async () => {
+    authenticate();
+    apiMocks.listWorkspaces.mockResolvedValue([workspace('a')]);
+    const router = createTestRouter();
+    await router.push('/workspaces/a/topology?asset=asset-1');
+    expect(router.currentRoute.value.name).toBe('workspace-topology');
+    expect(router.currentRoute.value.query.asset).toBe('asset-1');
+    expect(useWorkspaceRegistryStore().routeWorkspaceState).toBe('selected');
   });
 
   it('does not substitute another workspace for unknown or deleted route ids', async () => {

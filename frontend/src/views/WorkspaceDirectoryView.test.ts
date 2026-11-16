@@ -62,7 +62,7 @@ describe('WorkspaceDirectoryView', () => {
     await wrapper.get('#workspace-create-description').setValue('');
     await wrapper.get('form').trigger('submit'); await flushPromises();
     expect(mocks.createWorkspace).toHaveBeenCalledWith({ name: 'South', description: null });
-    expect(mocks.routerPush).toHaveBeenCalledWith({ name: 'workspace-devices', params: { workspaceId: 'workspace-b' } });
+    expect(mocks.routerPush).toHaveBeenCalledWith({ name: 'workspace-topology', params: { workspaceId: 'workspace-b' } });
   });
 
   it('accepts Unicode code-point boundaries and rejects overlong names and descriptions', async () => {

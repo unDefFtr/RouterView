@@ -12,6 +12,6 @@
 @import 'misans/lib/Latin/MiSansLatin-Regular.min.css';
 @import 'misans/lib/Latin/MiSansLatin-Medium.min.css';
 
-/* ── JetBrains Mono — Regular + Semi-bold ───────────────────────── */
-@import '@fontsource/jetbrains-mono/400.css';
-@import '@fontsource/jetbrains-mono/600.css';
+/* ── JetBrains Mono — Regular + Semi-bold (Latin, the only mono text) ── */
+@import '@fontsource/jetbrains-mono/latin-400.css';
+@import '@fontsource/jetbrains-mono/latin-600.css';

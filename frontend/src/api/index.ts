@@ -2545,12 +2545,13 @@ export async function fetchWorkspaceLayout(
 export async function saveWorkspaceLayout(
   workspaceId: string,
   request: WorkspaceLayoutWriteRequest,
+  signal?: AbortSignal,
 ): Promise<WorkspaceLayout> {
   requireRevision(request.expected_revision);
   return apiRequest(
     `/workspaces/${encodeURIComponent(workspaceId)}/layout`,
     parseWorkspaceLayout,
-    { method: 'PUT', body: request },
+    { method: 'PUT', body: request, signal },
   );
 }
 
