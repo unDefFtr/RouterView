@@ -155,18 +155,12 @@
               rustToolchain
               pkgs.nodejs_24
               pkgs.pnpm_10
+              pkgs.just
               pkgs.openssl
               pkgs.curl
               pkgs.sqlite
               pkgs.git
             ];
-            shellHook = ''
-              export PUBLIC_ORIGIN="''${PUBLIC_ORIGIN:-http://localhost:5173}"
-              export SERVER_PORT="''${SERVER_PORT:-3001}"
-              export SETUP_PORT="''${SETUP_PORT:-3002}"
-              export RUST_LOG="''${RUST_LOG:-info,routerview_backend=debug}"
-              export ROUTERVIEW_MASTER_KEY_FILE="''${ROUTERVIEW_MASTER_KEY_FILE:-$PWD/secrets/routerview-dev-master-key}"
-            '';
           };
         }
       );
