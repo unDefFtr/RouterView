@@ -2073,8 +2073,9 @@ async fn manual_names_and_port_labels_reject_nul_without_partial_writes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_topology_read_returns_503_and_releases_its_permit() {
-    let (_client, server, _admin) = start().await;
-    let state = with_topology_query_limit(&server.state, 1);
+    let mut state = AppState::for_test(ServiceConfig::test_defaults(), offline_connector());
+    state.topology_query_limit = Arc::new(tokio::sync::Semaphore::new(1));
+    let state = Arc::new(state);
     let started = Arc::new(tokio::sync::Notify::new());
     let started_in_query = started.clone();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

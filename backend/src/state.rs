@@ -53,3 +53,56 @@ pub struct AppState {
     /// independently of request count.
     pub topology_query_limit: Arc<Semaphore>,
 }
+
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn for_test(
+        config: ServiceConfig,
+        connector: crate::poller::worker::BackendConnector,
+    ) -> Self {
+        use crate::poller::coordinator::{CoordinatorOptions, DeviceCoordinator};
+        use crate::ws::limits::{
+            MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION, MAX_CONNECTIONS_PER_SOURCE,
+        };
+
+        let traffic_db = Arc::new(TrafficDb::open(std::path::Path::new(":memory:")).unwrap());
+        let instance_id = traffic_db.instance_id().unwrap();
+        let config = Arc::new(RwLock::new(config));
+        let last_snapshot = SnapshotCache::new();
+        let probe_targets = Arc::new(RwLock::new(Vec::new()));
+        let coordinator = DeviceCoordinator::new_with_connector(
+            config.clone(),
+            last_snapshot.clone(),
+            traffic_db.clone(),
+            probe_targets.clone(),
+            connector,
+            CoordinatorOptions::default(),
+        );
+        Self {
+            config,
+            ws_connections: Arc::new(WsConnectionLimiter::new(
+                MAX_CONNECTIONS_GLOBAL,
+                MAX_CONNECTIONS_PER_SESSION,
+                MAX_CONNECTIONS_PER_SOURCE,
+            )),
+            ws_sessions: Arc::new(WsSessionTracker::new()),
+            last_snapshot,
+            traffic_db,
+            probe_targets,
+            secret_cipher: Arc::new(SecretCipher::from_bytes([7; 32])),
+            instance_id,
+            public_origin: "https://routerview.test".into(),
+            auth_security: Arc::new(AuthSecurity::new(Vec::new()).unwrap()),
+            oidc: Arc::new(OidcManager::new(None).unwrap()),
+            setup_token_path: std::env::temp_dir()
+                .join(format!("routerview-test-{}", uuid::Uuid::new_v4()))
+                .join("setup-token"),
+            setup_token_lock: Mutex::new(()),
+            setup_shutdown_tx: watch::channel(false).0,
+            device_coordinator: coordinator.control(),
+            shutdown_tx: watch::channel(false).0,
+            traffic_query_limit: Arc::new(Semaphore::new(2)),
+            topology_query_limit: Arc::new(Semaphore::new(2)),
+        }
+    }
+}

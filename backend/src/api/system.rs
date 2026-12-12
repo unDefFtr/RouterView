@@ -186,61 +186,10 @@ mod tests {
     }
 
     fn test_state(config: ServiceConfig) -> Arc<AppState> {
-        use crate::auth::AuthSecurity;
-        use crate::db::TrafficDb;
-        use crate::oidc::OidcManager;
-        use crate::poller::coordinator::{CoordinatorOptions, DeviceCoordinator};
-        use crate::poller::snapshot_cache::SnapshotCache;
-        use crate::secrets::SecretCipher;
-        use crate::ws::limits::{
-            WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
-            MAX_CONNECTIONS_PER_SOURCE,
-        };
-        use crate::ws::tracker::WsSessionTracker;
-
-        let db = Arc::new(TrafficDb::open(std::path::Path::new(":memory:")).unwrap());
-        let instance_id = db.instance_id().unwrap();
-        let config = Arc::new(tokio::sync::RwLock::new(config));
-        let last_snapshot = SnapshotCache::new();
-        let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-        let connector: crate::poller::worker::BackendConnector =
-            Arc::new(|_| Box::pin(async { Err(AppError::RouterUnreachable) }));
-        let coordinator = DeviceCoordinator::new_with_connector(
-            config.clone(),
-            last_snapshot.clone(),
-            db.clone(),
-            probe_targets.clone(),
-            connector,
-            CoordinatorOptions::default(),
-        );
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let (setup_shutdown_tx, _) = tokio::sync::watch::channel(false);
-        Arc::new(AppState {
+        Arc::new(AppState::for_test(
             config,
-            ws_connections: Arc::new(WsConnectionLimiter::new(
-                MAX_CONNECTIONS_GLOBAL,
-                MAX_CONNECTIONS_PER_SESSION,
-                MAX_CONNECTIONS_PER_SOURCE,
-            )),
-            ws_sessions: Arc::new(WsSessionTracker::new()),
-            last_snapshot,
-            traffic_db: db,
-            probe_targets,
-            secret_cipher: Arc::new(SecretCipher::from_bytes([7; 32])),
-            instance_id,
-            public_origin: "https://routerview.test".into(),
-            auth_security: Arc::new(AuthSecurity::new(Vec::new()).unwrap()),
-            oidc: Arc::new(OidcManager::new(None).unwrap()),
-            setup_token_path: std::env::temp_dir()
-                .join(format!("routerview-rv007-{}", uuid::Uuid::new_v4()))
-                .join("setup-token"),
-            setup_token_lock: std::sync::Mutex::new(()),
-            setup_shutdown_tx,
-            device_coordinator: coordinator.control(),
-            shutdown_tx,
-            traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
-            topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
-        })
+            Arc::new(|_| Box::pin(async { Err(AppError::RouterUnreachable) })),
+        ))
     }
 
     #[tokio::test]

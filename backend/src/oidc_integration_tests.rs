@@ -3,7 +3,6 @@ use super::*;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock as StdRwLock,
@@ -30,21 +29,7 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
-use crate::{
-    auth::AuthSecurity,
-    config_store::ServiceConfig,
-    db::TrafficDb,
-    poller::coordinator::{CoordinatorOptions, DeviceCoordinator},
-    secrets::SecretCipher,
-    state::AppState,
-    ws::{
-        limits::{
-            WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
-            MAX_CONNECTIONS_PER_SOURCE,
-        },
-        tracker::WsSessionTracker,
-    },
-};
+use crate::{config_store::ServiceConfig, poller::worker::routeros_connector, state::AppState};
 
 type TestIdToken = IdToken<
     DynamicClaims,
@@ -505,63 +490,14 @@ fn form_fields(request: &RecordedRequest) -> HashMap<String, String> {
         .collect()
 }
 
-fn test_merged_config() -> ServiceConfig {
-    ServiceConfig {
-        revision: 0,
-        probe_interval_secs: 60,
-        server_port: 3001,
-        db_raw_retention_days: 7,
-        db_total_retention_days: 90,
-        theme: "system".into(),
-        latency_good_ms: 30,
-        latency_poor_ms: 100,
-        allow_insecure_router_http: false,
-    }
-}
-
-async fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
-    let traffic_db = Arc::new(TrafficDb::open(&PathBuf::from(":memory:")).unwrap());
-    traffic_db
+fn test_app_state(oidc: Arc<OidcManager>) -> Arc<AppState> {
+    let mut state = AppState::for_test(ServiceConfig::test_defaults(), routeros_connector());
+    state
+        .traffic_db
         .create_admin("local-admin", "unused-test-password-hash")
         .unwrap();
-    let instance_id = traffic_db.instance_id().unwrap();
-    let config = Arc::new(tokio::sync::RwLock::new(test_merged_config()));
-    let last_snapshot = crate::poller::snapshot_cache::SnapshotCache::new();
-    let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-    let coordinator = DeviceCoordinator::new(
-        config.clone(),
-        last_snapshot.clone(),
-        traffic_db.clone(),
-        probe_targets.clone(),
-        CoordinatorOptions::default(),
-    );
-    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-    let (setup_shutdown_tx, _) = tokio::sync::watch::channel(false);
-
-    Arc::new(AppState {
-        config,
-        ws_connections: Arc::new(WsConnectionLimiter::new(
-            MAX_CONNECTIONS_GLOBAL,
-            MAX_CONNECTIONS_PER_SESSION,
-            MAX_CONNECTIONS_PER_SOURCE,
-        )),
-        ws_sessions: Arc::new(WsSessionTracker::new()),
-        last_snapshot,
-        traffic_db,
-        probe_targets,
-        secret_cipher: Arc::new(SecretCipher::from_bytes([7; 32])),
-        instance_id,
-        public_origin: "https://routerview.test".into(),
-        auth_security: Arc::new(AuthSecurity::new(Vec::new()).unwrap()),
-        oidc,
-        setup_token_path: PathBuf::from("/tmp/routerview-unused-setup-token"),
-        setup_token_lock: std::sync::Mutex::new(()),
-        setup_shutdown_tx,
-        device_coordinator: coordinator.control(),
-        shutdown_tx,
-        traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
-        topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
-    })
+    state.oidc = oidc;
+    Arc::new(state)
 }
 
 async fn call_callback(
@@ -1215,7 +1151,7 @@ async fn callback_rejects_invalid_expired_cross_source_and_polluted_state_before
     let server =
         MockOidcServer::start(TokenAuthMethod::Basic, vec![keys.primary_jwks.clone()]).await;
     let manager = Arc::new(discovered_manager(&server).await);
-    let app_state = test_app_state(manager.clone()).await;
+    let app_state = test_app_state(manager.clone());
     server.state.clear_requests();
     let source = "192.0.2.20".parse().unwrap();
     let other_source = "192.0.2.21".parse().unwrap();
@@ -1329,7 +1265,7 @@ async fn successful_callback_persists_oidc_session_rejects_replay_and_redacts_pr
     let server =
         MockOidcServer::start(TokenAuthMethod::Basic, vec![keys.primary_jwks.clone()]).await;
     let manager = Arc::new(discovered_manager(&server).await);
-    let app_state = test_app_state(manager.clone()).await;
+    let app_state = test_app_state(manager.clone());
     server.state.clear_requests();
     let source = "192.0.2.22".parse().unwrap();
 

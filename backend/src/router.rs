@@ -180,18 +180,8 @@ mod tests {
     use crate::{
         auth::{self, AuthSecurity, CSRF_COOKIE, SESSION_COOKIE},
         config_store::ServiceConfig,
-        db::TrafficDb,
-        oidc::OidcManager,
-        poller::coordinator::{CoordinatorOptions, DeviceCoordinator},
-        secrets::SecretCipher,
         state::AppState,
-        ws::{
-            limits::{
-                WsConnectionLimiter, MAX_CONNECTIONS_GLOBAL, MAX_CONNECTIONS_PER_SESSION,
-                MAX_CONNECTIONS_PER_SOURCE,
-            },
-            tracker::WsSessionTracker,
-        },
+        ws::limits::MAX_CONNECTIONS_PER_SESSION,
     };
 
     const PUBLIC_ORIGIN: &str = "https://routerview.test";
@@ -213,93 +203,6 @@ mod tests {
         }
     }
 
-    fn test_merged_config() -> ServiceConfig {
-        ServiceConfig {
-            revision: 0,
-            probe_interval_secs: 60,
-            server_port: 3001,
-            db_raw_retention_days: 7,
-            db_total_retention_days: 90,
-            theme: "system".into(),
-            latency_good_ms: 30,
-            latency_poor_ms: 100,
-            allow_insecure_router_http: false,
-        }
-    }
-
-    async fn test_app_state_with_connector(
-        directory: &std::path::Path,
-        connector: crate::poller::worker::BackendConnector,
-    ) -> Arc<AppState> {
-        let traffic_db = Arc::new(TrafficDb::open(&PathBuf::from(":memory:")).unwrap());
-        let instance_id = traffic_db.instance_id().unwrap();
-        let config = Arc::new(tokio::sync::RwLock::new(test_merged_config()));
-        let last_snapshot = crate::poller::snapshot_cache::SnapshotCache::new();
-        let probe_targets = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-        let coordinator = DeviceCoordinator::new_with_connector(
-            config.clone(),
-            last_snapshot.clone(),
-            traffic_db.clone(),
-            probe_targets.clone(),
-            connector,
-            CoordinatorOptions::default(),
-        );
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let (setup_shutdown_tx, _) = tokio::sync::watch::channel(false);
-
-        Arc::new(AppState {
-            config,
-            ws_connections: Arc::new(WsConnectionLimiter::new(
-                MAX_CONNECTIONS_GLOBAL,
-                MAX_CONNECTIONS_PER_SESSION,
-                MAX_CONNECTIONS_PER_SOURCE,
-            )),
-            ws_sessions: Arc::new(WsSessionTracker::new()),
-            last_snapshot,
-            traffic_db,
-            probe_targets,
-            secret_cipher: Arc::new(SecretCipher::from_bytes([7; 32])),
-            instance_id,
-            public_origin: PUBLIC_ORIGIN.into(),
-            auth_security: Arc::new(
-                AuthSecurity::new(vec!["127.0.0.1/32".parse().unwrap()]).unwrap(),
-            ),
-            oidc: Arc::new(OidcManager::new(None).unwrap()),
-            setup_token_path: directory.join("setup-token"),
-            setup_token_lock: std::sync::Mutex::new(()),
-            setup_shutdown_tx,
-            device_coordinator: coordinator.control(),
-            shutdown_tx,
-            traffic_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
-            topology_query_limit: Arc::new(tokio::sync::Semaphore::new(2)),
-        })
-    }
-
-    /// Reuses every shared runtime handle of `state` but replaces the topology
-    /// admission semaphore so tests can observe 429s and permit recovery.
-    fn with_topology_query_limit(state: &Arc<AppState>, permits: usize) -> Arc<AppState> {
-        Arc::new(AppState {
-            config: state.config.clone(),
-            ws_connections: state.ws_connections.clone(),
-            ws_sessions: state.ws_sessions.clone(),
-            last_snapshot: state.last_snapshot.clone(),
-            traffic_db: state.traffic_db.clone(),
-            probe_targets: state.probe_targets.clone(),
-            secret_cipher: state.secret_cipher.clone(),
-            instance_id: state.instance_id.clone(),
-            public_origin: state.public_origin.clone(),
-            auth_security: state.auth_security.clone(),
-            oidc: state.oidc.clone(),
-            setup_token_path: state.setup_token_path.clone(),
-            setup_token_lock: std::sync::Mutex::new(()),
-            setup_shutdown_tx: state.setup_shutdown_tx.clone(),
-            device_coordinator: state.device_coordinator.clone(),
-            shutdown_tx: state.shutdown_tx.clone(),
-            traffic_query_limit: state.traffic_query_limit.clone(),
-            topology_query_limit: Arc::new(tokio::sync::Semaphore::new(permits)),
-        })
-    }
-
     async fn start_setup_server() -> (TestSetupServer, String) {
         start_setup_server_with_connector(crate::poller::worker::routeros_connector()).await
     }
@@ -307,13 +210,12 @@ mod tests {
     async fn start_setup_server_with_connector(
         connector: crate::poller::worker::BackendConnector,
     ) -> (TestSetupServer, String) {
-        let directory = std::env::temp_dir().join(format!(
-            "routerview-setup-router-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let mut state = AppState::for_test(ServiceConfig::test_defaults(), connector);
+        state.auth_security =
+            Arc::new(AuthSecurity::new(vec!["127.0.0.1/32".parse().unwrap()]).unwrap());
+        let directory = state.setup_token_path.parent().unwrap().to_owned();
         std::fs::create_dir_all(&directory).unwrap();
-        let state = test_app_state_with_connector(&directory, connector).await;
-        start_server(state, directory).await
+        start_server(Arc::new(state), directory).await
     }
 
     fn offline_connector() -> crate::poller::worker::BackendConnector {
