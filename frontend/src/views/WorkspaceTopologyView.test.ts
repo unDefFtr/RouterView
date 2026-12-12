@@ -182,6 +182,25 @@ describe('WorkspaceTopologyView states', () => {
     expect(wrapper.findAll('[role="alert"]')).toHaveLength(0);
   });
 
+  it('retries the failed page and keeps the previous snapshot locked until recovery', async () => {
+    const first = snapshot([asset('a')], [], { page: page({ has_more: true, next_cursor: 'wa1:next' }) });
+    const second = snapshot([asset('b')], [], { page: page({ cursor: 'wa1:next' }) });
+    const { wrapper, store } = await mountView({ snap: first });
+    for (const [action, result] of [['下一页', second], ['刷新', second], ['第一页', first]] as const) {
+      mocks.fetchWorkspaceTopology.mockRejectedValueOnce(new DOMException('Interrupted', 'AbortError'));
+      await button(wrapper, action).trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('无法加载拓扑');
+      expect(wrapper.text()).not.toContain('编辑布局');
+      mocks.fetchWorkspaceTopology.mockResolvedValueOnce(result);
+      await button(wrapper, '重试').trigger('click');
+      await flushPromises();
+      expect(mocks.fetchWorkspaceTopology.mock.lastCall![1].cursor ?? null).toBe(result.page.cursor);
+      expect(store.recordFor('ws-a')!.loadState).toBe('ready');
+      expect(store.isLayoutEditable('ws-a')).toBe(result === first);
+    }
+  });
+
   it('hides layout editing for viewers and marks the layout read-only', async () => {
     const { wrapper } = await mountView({ viewer: true });
     expect(wrapper.text()).not.toContain('编辑布局');
@@ -221,12 +240,18 @@ describe('WorkspaceTopologyView layout and selection', () => {
     await button(wrapper, '保存布局').trigger('click');
     await flushPromises();
 
-    expect(wrapper.get('[data-layout-conflict]').text()).toContain('其他会话');
+    const notice = wrapper.get('[data-layout-conflict]').text();
+    expect(notice).toContain('布局版本冲突');
+    expect(notice).toContain('服务器布局替换本地调整');
+    expect(notice).not.toMatch(/其他会话|未写入/);
     expect(wrapper.text()).not.toContain('重试保存');
     mocks.fetchWorkspaceTopology.mockRejectedValueOnce(new Error('offline'));
     await button(wrapper, '重新加载布局').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('offline');
+    expect(wrapper.get('[data-layout-conflict]').text()).toContain('布局版本冲突');
+    expect(store.recordFor('ws-a')).toMatchObject({ dirty: true, layoutRevision: 2, positions: { a: { x: 40 } } });
+    expect(store.canSaveLayout('ws-a')).toBe(false);
     expect(wrapper.findAll('button').some(item => item.text() === '重试')).toBe(false);
     mocks.fetchWorkspaceTopology.mockResolvedValueOnce(snapshot(
       [asset('a'), asset('b')],
@@ -288,6 +313,22 @@ describe('WorkspaceTopologyView layout and selection', () => {
     expect(store.recordFor('ws-a')!.positions.a.x).toBe(10);
     expect(wrapper.text()).not.toContain('编辑布局');
     expect(button(wrapper, '刷新').attributes('disabled')).toBeUndefined();
+  });
+
+  it('requires explicit retry even when finishing edits after an interrupted save', async () => {
+    const { wrapper, store } = await mountView();
+    await button(wrapper, '编辑布局').trigger('click');
+    store.setAssetPosition('ws-a', 'a', 40, 40);
+    mocks.saveWorkspaceLayout.mockRejectedValueOnce(new DOMException('Interrupted', 'AbortError'));
+    await store.saveLayout('ws-a');
+    store.setAssetPosition('ws-a', 'a', 50, 50);
+    await button(wrapper, '完成编辑').trigger('click');
+    expect(wrapper.text()).toContain('保存结果尚未确认');
+    expect(mocks.saveWorkspaceLayout).toHaveBeenCalledTimes(1);
+    await button(wrapper, '重试保存').trigger('click');
+    await flushPromises();
+    expect(mocks.saveWorkspaceLayout).toHaveBeenCalledTimes(2);
+    expect(mocks.saveWorkspaceLayout.mock.lastCall![1].positions[0].x).toBe(50);
   });
 
   it('retries only a writable workspace and preserves its revision across navigation', async () => {

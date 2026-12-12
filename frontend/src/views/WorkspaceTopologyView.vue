@@ -135,11 +135,8 @@ function refresh(): void {
 }
 
 function retryLoad(): void {
-  if (record.value?.page === null || record.value?.page === undefined) {
-    void topology.load(workspaceId.value);
-  } else {
-    void topology.refresh(workspaceId.value);
-  }
+  const options = record.value?.failedLoad;
+  if (options) void topology.load(workspaceId.value, options);
 }
 
 function firstPage(): void {
@@ -156,7 +153,7 @@ function nextPage(): void {
 function toggleEditing(): void {
   if (!layoutEditable.value) return;
   editing.value = !editing.value;
-  if (!editing.value) void topology.saveLayout(workspaceId.value);
+  if (!editing.value && !record.value?.saveError) void topology.saveLayout(workspaceId.value);
 }
 
 function saveLayout(): void {
@@ -276,8 +273,8 @@ onUnmounted(() => {
         </button>
         <button v-else type="button" class="btn" :disabled="isLoading" @click="reloadLayout">重新加载布局</button>
       </p>
-      <p v-else-if="record.dirty && !record.saving && !auth.can('configure')" class="notice danger" role="alert">
-        <span>当前权限无法保存本地调整，重新加载将恢复服务器布局。</span>
+      <p v-else-if="record.dirty && !record.saving && !layoutEditable" class="notice danger" role="alert">
+        <span>当前无法保存本地调整，重新加载将恢复服务器布局。</span>
         <button type="button" class="btn" :disabled="isLoading" @click="reloadLayout">重新加载布局</button>
       </p>
 

@@ -178,6 +178,35 @@ describe('central API client', () => {
     await rejection;
   });
 
+  it.each(['headers', 'body'])('uses the signal reason when %s reject with a generic AbortError', async phase => {
+    vi.useFakeTimers();
+    const started = deferred<void>();
+    vi.stubGlobal('fetch', vi.fn((_path: string, init: RequestInit) => {
+      const pending = deferred<never>();
+      const interrupt = () => {
+        init.signal!.addEventListener('abort', () => pending.reject(new DOMException('Aborted', 'AbortError')));
+        started.resolve();
+        return pending.promise;
+      };
+      return phase === 'headers' ? interrupt() : Promise.resolve({ status: 200, text: interrupt });
+    }));
+    const caller = new AbortController();
+    const rejection = expect(fetchDeviceOverrides('device-a', caller.signal)).rejects.toMatchObject({ name: 'TimeoutError' });
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(15_000);
+    await rejection;
+    expect(caller.signal.aborted).toBe(false);
+  });
+
+  it.each(['headers', 'body'])('reports an unsolicited AbortError during %s as a transport failure', async phase => {
+    const cause = new DOMException('Interrupted', 'AbortError');
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (phase === 'headers') throw cause;
+      return new Response(new ReadableStream({ start(controller) { controller.error(cause); } }));
+    }));
+    await expect(fetchHealth()).rejects.toMatchObject({ name: 'TypeError', cause });
+  });
+
   it('reads only the exact CSRF cookie name for mutations', async () => {
     document.cookie = 'prefix__Host-routerview_csrf=wrong; Secure; Path=/';
     document.cookie = '__Host-routerview_csrf=correct-token; Secure; Path=/';

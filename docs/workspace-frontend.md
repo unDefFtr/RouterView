@@ -168,8 +168,12 @@ positions are dirty, and a refresh response cannot overwrite positions entered
 while it was in flight. Saves are full replacements, debounced, and
 revision-checked. A 409 `revision_conflict` never overwrites the newer layout:
 the canvas keeps the optimistic positions, stops saving, and offers an explicit
-snapshot reload. Network and temporary server failures allow retry with the
-same revision while the user can still configure the layout. A 404/410 stops
+snapshot reload. If a request times out, the connection drops, or a successful
+response cannot be decoded, the save may already have reached the server.
+The canvas keeps the latest edits and pauses autosave until an authorized user
+explicitly retries with the original revision. A failed snapshot read can be
+retried on the requested page. A failed conflict reload keeps local changes
+and the write block until a server snapshot is adopted. A 404/410 stops
 writes and offers the Workspace Directory. A 403 keeps the layout read-only
 until the session is refreshed by reloading the page. Capacity and validation
 errors offer a fresh snapshot without resubmitting the rejected layout.
@@ -208,14 +212,14 @@ and unmounting all therefore keep the active graph isolated. The canvas uses no
 second device identity, WebSocket subscription, store, icon library, or styling
 system.
 
-The production budget is hard: the topology route chunk is 26,268 B raw /
-9,453 B gzip, with 5,386 B / 1,259 B scoped CSS. Aggregate JS is 899,033 B /
-310,000 B gzip and CSS is 357,803 B / 136,264 B gzip. The gzip budget has no
-remaining headroom; further production additions need a measured targeted
-reduction. The canvas contributes no new CSS variable or dependency; the
+At the historical RV-022S baseline, the topology route chunk measured 26,268 B
+raw / 9,453 B gzip, with 5,386 B / 1,259 B scoped CSS. Aggregate JS measured
+899,033 B / 310,000 B gzip and CSS measured 357,803 B / 136,264 B gzip. That
+build used the full JS gzip allowance. For subsequent measurements, see the
+[budget baseline](frontend-bundle.md#budget-baseline).
+The canvas contributes no new CSS variable or dependency. The
 JetBrains Mono imports were narrowed to the Latin subsets to keep raw CSS
-headroom while preserving the MiSans CJK stack. See
-[frontend-bundle.md](frontend-bundle.md).
+headroom while preserving the MiSans CJK stack.
 
 ## Device compatibility and asynchronous isolation
 

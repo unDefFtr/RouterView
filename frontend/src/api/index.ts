@@ -216,8 +216,10 @@ async function apiRequest<T>(
     controller.abort(new DOMException('API request timed out', 'TimeoutError'));
   }, timeoutMs);
 
+  let response: Response;
+  let text: string;
   try {
-    const response = await fetch(`${API_BASE}${path}`, {
+    response = await fetch(`${API_BASE}${path}`, {
       ...fetchOptions,
       method,
       headers,
@@ -226,36 +228,43 @@ async function apiRequest<T>(
       signal: controller.signal,
     });
 
-    let payload: unknown = undefined;
-    if (response.status !== 204) {
-      const text = await response.text();
-      if (text.length > 0) {
-        try {
-          payload = JSON.parse(text) as unknown;
-        } catch {
-          if (response.ok) throw new ApiSchemaError('API response is not valid JSON');
-        }
-      }
+    text = response.status === 204 ? '' : await response.text();
+  } catch (cause) {
+    // Body readers can report AbortError even when our deadline fired.
+    // The linked signal retains the first abort reason across both awaits.
+    controller.signal.throwIfAborted();
+    if (typeof cause === 'object' && cause !== null && 'name' in cause && cause.name === 'AbortError') {
+      throw new TypeError('API connection interrupted', { cause });
     }
-
-    if (!response.ok) {
-      const detail = parseErrorDetail(payload) ?? {
-        code: 'http_error',
-        message: `Request failed with HTTP ${response.status}`,
-        fields: {},
-        request_id: '',
-      };
-      if (response.status === 401 && invalidateSessionOnUnauthorized) {
-        emitUnauthorized(detail, authenticationGenerationAtStart);
-      }
-      throw new ApiError(response.status, detail);
-    }
-
-    return parser(payload, 'response');
+    throw cause;
   } finally {
     clearTimeout(timeout);
     callerSignal?.removeEventListener('abort', abortFromCaller);
   }
+
+  let payload: unknown;
+  if (text.length > 0) {
+    try {
+      payload = JSON.parse(text) as unknown;
+    } catch {
+      if (response.ok) throw new ApiSchemaError('API response is not valid JSON');
+    }
+  }
+
+  if (!response.ok) {
+    const detail = parseErrorDetail(payload) ?? {
+      code: 'http_error',
+      message: `Request failed with HTTP ${response.status}`,
+      fields: {},
+      request_id: '',
+    };
+    if (response.status === 401 && invalidateSessionOnUnauthorized) {
+      emitUnauthorized(detail, authenticationGenerationAtStart);
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  return parser(payload, 'response');
 }
 
 function parseVoid(value: unknown): void {

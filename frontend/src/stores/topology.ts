@@ -45,6 +45,7 @@ export interface TopologyWorkspaceState {
   linksComplete: boolean;
   loadState: TopologyLoadState;
   error: string | null;
+  failedLoad: LoadOptions | null;
   selectedAssetId: string | null;
   selectedLinkId: string | null;
   selectionEpoch: number;
@@ -79,10 +80,11 @@ function createRecord(workspaceId: string): TopologyWorkspaceState {
     linksComplete: false,
     loadState: 'idle',
     error: null,
+    failedLoad: null,
     selectedAssetId: null,
     selectedLinkId: null,
     selectionEpoch: 0,
-    writable: true,
+    writable: false,
     layoutRevision: 0,
     positions: {},
     viewport: { x: 0, y: 0, zoom: 1 },
@@ -93,17 +95,10 @@ function createRecord(workspaceId: string): TopologyWorkspaceState {
   };
 }
 
-function isAbort(caught: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted === true) return true;
-  return caught instanceof DOMException
-    ? caught.name === 'AbortError'
-    : caught instanceof Error && caught.name === 'AbortError';
-}
-
 const ERROR_MESSAGES: Record<string, string> = {
   not_found: '工作区不存在或已被删除。',
   forbidden: '该操作需要管理员权限。',
-  revision_conflict: '布局已在其他会话中更新，本地调整未写入。',
+  revision_conflict: '布局版本冲突，已暂停保存。重新加载将用服务器布局替换本地调整。',
   layout_capacity_exceeded: `资产数量超过布局编辑上限（${TOPOLOGY_LAYOUT_LIMIT}）。`,
 };
 
@@ -125,7 +120,7 @@ function layoutSaveError(caught: unknown): LayoutSaveError {
       return { kind: 'reload', message };
     }
   }
-  return { kind: 'retry', message };
+  return { kind: 'retry', message: '布局保存结果尚未确认。已保留本地调整，自动保存已暂停。' };
 }
 
 function positionsFrom(rows: readonly LayoutPosition[]): Record<string, LayoutPosition> {
@@ -194,7 +189,7 @@ export const useTopologyStore = defineStore('topology', () => {
       && auth.authenticated && auth.can('configure')
       && record.writable
       && record.saveError?.kind !== 'conflict'
-      && record.loadState !== 'loading'
+      && record.loadState === 'ready'
       && record.totals.asset_count <= TOPOLOGY_LAYOUT_LIMIT;
   }
 
@@ -206,7 +201,6 @@ export const useTopologyStore = defineStore('topology', () => {
   function markDirty(record: TopologyWorkspaceState): void {
     record.localRevision++;
     record.dirty = true;
-    record.saveError = null;
   }
 
   /** Replaces a page, never appending, while retaining scroll/viewport state. */
@@ -236,6 +230,7 @@ export const useTopologyStore = defineStore('topology', () => {
 
     record.loadState = 'loading';
     record.error = null;
+    record.failedLoad = null;
     try {
       const snapshot = await fetchWorkspaceTopology(workspaceId, {
         limit: TOPOLOGY_PAGE_LIMIT,
@@ -291,8 +286,11 @@ export const useTopologyStore = defineStore('topology', () => {
         record.selectionEpoch++;
       }
     } catch (caught: unknown) {
-      if (!isCurrent() || isAbort(caught, controller.signal)) return;
-      record.error = describeError(caught, LOAD_ERROR);
+      if (!isCurrent()) return;
+      record.failedLoad = options;
+      record.error = caught instanceof DOMException && caught.name === 'TimeoutError'
+        ? '读取拓扑超时，请重试。'
+        : describeError(caught, LOAD_ERROR);
       record.loadState = 'error';
     } finally {
       if (loadControllers.get(workspaceId) === controller) {
@@ -433,7 +431,7 @@ export const useTopologyStore = defineStore('topology', () => {
         record.dirty = true;
       }
     } catch (caught: unknown) {
-      if (!isCurrent() || isAbort(caught, controller.signal)) return;
+      if (!isCurrent()) return;
       // A newer edit may have armed a debounce timer during this request.
       clearTimer(workspaceId);
       record.saveError = layoutSaveError(caught);
@@ -463,6 +461,7 @@ export const useTopologyStore = defineStore('topology', () => {
     if (
       record === undefined
       || !record.dirty
+      || record.saveError !== null
       || !isLayoutEditable(workspaceId)
     ) {
       return;

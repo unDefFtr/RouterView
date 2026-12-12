@@ -353,7 +353,7 @@ describe('topology store layout writes', () => {
 
     await store.saveLayout('ws-a');
     const record = store.recordFor('ws-a')!;
-    expect(record.saveError).toEqual({ kind: 'retry', message: 'offline' });
+    expect(record.saveError).toEqual({ kind: 'retry', message: expect.stringContaining('保存结果尚未确认') });
     expect(store.canSaveLayout('ws-a')).toBe(true);
     expect(record.dirty).toBe(true);
     expect(record.positions.a).toEqual({ asset_id: 'a', x: 50, y: 60 });
