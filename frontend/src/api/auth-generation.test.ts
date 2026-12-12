@@ -6,9 +6,8 @@ import { useAuthStore } from '@/stores/auth';
 import { useWorkspaceRegistryStore } from '@/stores/workspaceRegistry';
 import { deferred } from '@/test/deferred';
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-}
+import { jsonResponse as json } from '@/test/apiResponses';
+
 function user(username: string): AuthUser {
   return { username, display_name: username, role: 'admin', session_kind: 'standard',
     auth_method: 'password', provider_name: null,

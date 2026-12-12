@@ -516,7 +516,7 @@ export interface TrafficRouterMetadata {
   identity_source: string;
   first_seen_at_ms: number;
   last_seen_at_ms: number;
-  lifecycle: 'managed' | 'deleted' | 'history_only';
+  lifecycle: ManagedDeviceLifecycle;
   deleted_at_ms: number | null;
 }
 
@@ -609,10 +609,6 @@ function asDecimalString(value: unknown, path: string): string {
 
 function parseTrafficRouter(value: unknown, path: string): TrafficRouterMetadata {
   const record = asRecord(value, path);
-  const lifecycle = asString(record.lifecycle, `${path}.lifecycle`);
-  if (!['managed', 'deleted', 'history_only'].includes(lifecycle)) {
-    return schemaError(`${path}.lifecycle`, 'known lifecycle');
-  }
   return {
     id: asString(record.id, `${path}.id`),
     hardware_identity: asNullableString(record.hardware_identity, `${path}.hardware_identity`),
@@ -620,7 +616,7 @@ function parseTrafficRouter(value: unknown, path: string): TrafficRouterMetadata
     identity_source: asString(record.identity_source, `${path}.identity_source`),
     first_seen_at_ms: asInteger(record.first_seen_at_ms, `${path}.first_seen_at_ms`),
     last_seen_at_ms: asInteger(record.last_seen_at_ms, `${path}.last_seen_at_ms`),
-    lifecycle: lifecycle as TrafficRouterMetadata['lifecycle'],
+    lifecycle: asEnum(record.lifecycle, DEVICE_LIFECYCLES, `${path}.lifecycle`, 'known lifecycle'),
     deleted_at_ms: record.deleted_at_ms === null
       ? null
       : asInteger(record.deleted_at_ms, `${path}.deleted_at_ms`),
@@ -974,8 +970,10 @@ export interface ConnectionTestResult {
   error?: string;
 }
 
-export type ManagedDeviceLifecycle = 'managed' | 'deleted' | 'history_only';
-export type ManagedReadinessState = 'starting' | 'ready' | 'degraded' | 'stopped';
+const DEVICE_LIFECYCLES = ['managed', 'deleted', 'history_only'] as const;
+const READINESS_STATES = ['starting', 'ready', 'degraded', 'stopped'] as const;
+export type ManagedDeviceLifecycle = typeof DEVICE_LIFECYCLES[number];
+export type ManagedReadinessState = typeof READINESS_STATES[number];
 
 export interface ManagedDeviceReadiness {
   state: ManagedReadinessState;
@@ -1073,12 +1071,8 @@ function parseManagedReadiness(
 ): ManagedDeviceReadiness | null {
   if (value === null) return null;
   const record = asRecord(value, path);
-  const readinessState = asString(record.state, `${path}.state`);
-  if (!['starting', 'ready', 'degraded', 'stopped'].includes(readinessState)) {
-    return schemaError(`${path}.state`, 'known readiness state');
-  }
   return {
-    state: readinessState as ManagedReadinessState,
+    state: asEnum(record.state, READINESS_STATES, `${path}.state`, 'known readiness state'),
     reason: asString(record.reason, `${path}.reason`),
     fresh: asBoolean(record.fresh, `${path}.fresh`),
     router_connected: asBoolean(record.router_connected, `${path}.router_connected`),
@@ -1094,14 +1088,10 @@ function parseManagedReadiness(
 
 function parseManagedDeviceSummary(value: unknown, path = 'response'): ManagedDeviceSummary {
   const record = asRecord(value, path);
-  const lifecycle = asString(record.lifecycle, `${path}.lifecycle`);
-  if (!['managed', 'deleted', 'history_only'].includes(lifecycle)) {
-    return schemaError(`${path}.lifecycle`, 'known lifecycle');
-  }
   return {
     device_id: asString(record.device_id, `${path}.device_id`),
     display_name: asNullableString(record.display_name, `${path}.display_name`),
-    lifecycle: lifecycle as ManagedDeviceLifecycle,
+    lifecycle: asEnum(record.lifecycle, DEVICE_LIFECYCLES, `${path}.lifecycle`, 'known lifecycle'),
     hardware_identity: asNullableString(record.hardware_identity, `${path}.hardware_identity`),
     configured: asBoolean(record.configured, `${path}.configured`),
     onboarding_complete: asBoolean(record.onboarding_complete, `${path}.onboarding_complete`),
@@ -1151,23 +1141,6 @@ function parseManagedDeviceConfig(value: unknown): ManagedDeviceConfigView {
   };
 }
 
-interface ManagedDeviceConfigState {
-  revision: number | null;
-  mutationEpoch: number;
-  queue: Promise<void>;
-}
-
-let latestServiceRevision: number | null = null;
-let serviceMutationQueue: Promise<void> = Promise.resolve();
-let serviceMutationEpoch = 0;
-
-// Configuration state is bounded by the managed registry and by the
-// authenticated session. A tombstone prevents a late response from recreating
-// state for a device that was deleted while a request was in flight.
-const managedDeviceConfigStates = new Map<string, ManagedDeviceConfigState>();
-const invalidatedManagedDeviceConfigIds = new Set<string>();
-let configSessionEpoch = 0;
-
 function staleMutationError(): ApiError {
   return new ApiError(409, {
     code: 'stale_config_mutation',
@@ -1186,95 +1159,88 @@ function invalidatedDeviceConfigError(): ApiError {
   });
 }
 
-function requireManagedDeviceConfigState(deviceId: string): ManagedDeviceConfigState {
-  if (invalidatedManagedDeviceConfigIds.has(deviceId)) throw invalidatedDeviceConfigError();
-  const existing = managedDeviceConfigStates.get(deviceId);
-  if (existing) return existing;
-  const created: ManagedDeviceConfigState = {
-    revision: null,
-    mutationEpoch: 0,
-    queue: Promise.resolve(),
-  };
-  managedDeviceConfigStates.set(deviceId, created);
+/** One queue per resource. Closing a queue detaches its in-flight results and
+ * prevents queued edits or conflict refreshes from crossing into a new session. */
+class ConfigQueue<T extends { revision: number }> {
+  private revision: number | null = null;
+  private pending: Promise<void> = Promise.resolve();
+  private epoch: number | null = 0;
+
+  constructor(private readonly path: string, private readonly parse: Parser<T>) {}
+
+  advance(revision: number): void {
+    if (this.revision === null || revision > this.revision) this.revision = revision;
+  }
+
+  cancelPending(): void {
+    if (this.epoch !== null) this.epoch++;
+  }
+
+  close(): void {
+    this.epoch = null;
+  }
+
+  async read(signal?: AbortSignal): Promise<T> {
+    const config = await apiRequest(this.path, this.parse, { signal });
+    if (!signal?.aborted) this.advance(config.revision);
+    return config;
+  }
+
+  update(patch: object): Promise<ConfigUpdateResult> {
+    const epoch = this.epoch;
+    const operation = this.pending.then(async () => {
+      if (epoch !== this.epoch) throw staleMutationError();
+      if (this.revision === null) {
+        await this.read();
+        if (epoch !== this.epoch) throw staleMutationError();
+      }
+      try {
+        const result = await apiRequest(this.path, parseConfigUpdate, {
+          method: 'PUT',
+          body: { ...patch, expected_revision: this.revision },
+        });
+        this.advance(result.revision);
+        return result;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409 && this.epoch !== null) {
+          this.cancelPending();
+          // Refresh the revision without replaying the rejected edit.
+          await this.read().catch(() => undefined);
+        }
+        throw error;
+      }
+    });
+    this.pending = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+}
+
+let serviceConfig = new ConfigQueue('/config', parseServiceConfig);
+// A null entry is a deletion tombstone until the registry admits the ID again.
+let deviceConfigs = new Map<string, ConfigQueue<ManagedDeviceConfigView> | null>();
+
+function deviceConfig(deviceId: string): ConfigQueue<ManagedDeviceConfigView> {
+  const queue = deviceConfigs.get(deviceId);
+  if (queue === null) throw invalidatedDeviceConfigError();
+  if (queue) return queue;
+  const created = new ConfigQueue(
+    `/managed-devices/${encodeURIComponent(deviceId)}/config`,
+    parseManagedDeviceConfig,
+  );
+  deviceConfigs.set(deviceId, created);
   return created;
 }
 
-function isCurrentManagedDeviceConfigState(
-  deviceId: string,
-  state: ManagedDeviceConfigState,
-  sessionEpoch: number,
-): boolean {
-  return sessionEpoch === configSessionEpoch
-    && !invalidatedManagedDeviceConfigIds.has(deviceId)
-    && managedDeviceConfigStates.get(deviceId) === state;
+export function fetchServiceConfig(signal?: AbortSignal): Promise<ServiceConfig> {
+  return serviceConfig.read(signal);
 }
 
-/** Reads may repeat a revision but never lower a known one. */
-function advanceRevision(state: ManagedDeviceConfigState, revision: number): void {
-  if (state.revision === null || revision > state.revision) state.revision = revision;
-}
-
-function advanceServiceRevision(revision: number): void {
-  if (latestServiceRevision === null || revision > latestServiceRevision) {
-    latestServiceRevision = revision;
-  }
-}
-
-export async function fetchServiceConfig(signal?: AbortSignal): Promise<ServiceConfig> {
-  const sessionEpoch = configSessionEpoch;
-  const config = await apiRequest('/config', parseServiceConfig, { signal });
-  if (sessionEpoch === configSessionEpoch && !signal?.aborted) {
-    advanceServiceRevision(config.revision);
-  }
-  return config;
-}
-
-export async function updateServiceConfig(
-  patch: Record<string, unknown>,
-): Promise<ConfigUpdateResult> {
-  const sessionEpoch = configSessionEpoch;
-  const operationEpoch = serviceMutationEpoch;
-  const requireCurrent = () => {
-    if (sessionEpoch !== configSessionEpoch || operationEpoch !== serviceMutationEpoch) {
-      throw staleMutationError();
-    }
-  };
-  const operation = serviceMutationQueue.then(async () => {
-    requireCurrent();
-    if (latestServiceRevision === null) {
-      await fetchServiceConfig();
-      requireCurrent();
-    }
-    const expectedRevision = latestServiceRevision;
-    if (expectedRevision === null) throw new ApiSchemaError('Configuration revision is unavailable');
-
-    try {
-      const result = await apiRequest('/config', parseConfigUpdate, {
-        method: 'PUT',
-        body: { ...patch, expected_revision: expectedRevision },
-      });
-      if (sessionEpoch === configSessionEpoch) advanceServiceRevision(result.revision);
-      return result;
-    } catch (error) {
-      if (
-        error instanceof ApiError
-        && error.status === 409
-        && sessionEpoch === configSessionEpoch
-      ) {
-        serviceMutationEpoch++;
-        await fetchServiceConfig().catch(() => undefined);
-      }
-      throw error;
-    }
-  });
-  serviceMutationQueue = operation.then(() => undefined, () => undefined);
-  return operation;
+export function updateServiceConfig(patch: Record<string, unknown>): Promise<ConfigUpdateResult> {
+  return serviceConfig.update(patch);
 }
 
 export async function listManagedDevices(signal?: AbortSignal): Promise<ManagedDeviceSummary[]> {
-  return apiRequest('/managed-devices', (value) => {
-    return arrayOf(value, 'response', parseManagedDeviceSummary);
-  }, { signal });
+  return apiRequest('/managed-devices', (value, path) => arrayOf(value, path, parseManagedDeviceSummary), { signal });
 }
 
 /** Detail for one managed or already-deleted device; history-only rows are 409. */
@@ -1284,7 +1250,7 @@ export async function fetchManagedDevice(
 ): Promise<ManagedDeviceSummary> {
   return apiRequest(
     `/managed-devices/${encodeURIComponent(deviceId)}`,
-    value => parseManagedDeviceSummary(value),
+    parseManagedDeviceSummary,
     { signal },
   );
 }
@@ -1302,46 +1268,24 @@ export async function fetchManagedDeviceConfig(
   deviceId: string,
   signal?: AbortSignal,
 ): Promise<ManagedDeviceConfigView> {
-  const sessionEpoch = configSessionEpoch;
-  const state = requireManagedDeviceConfigState(deviceId);
-  const config = await apiRequest(
-    `/managed-devices/${encodeURIComponent(deviceId)}/config`,
-    parseManagedDeviceConfig,
-    { signal },
-  );
-  if (!signal?.aborted && isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)) {
-    advanceRevision(state, config.revision);
-  }
-  return config;
+  return deviceConfig(deviceId).read(signal);
 }
 
 export async function registerManagedDevice(
   payload: RegisterManagedDeviceRequest,
 ): Promise<ManagedDeviceSummary> {
-  const sessionEpoch = configSessionEpoch;
-  const summary = await apiRequest('/managed-devices', (value) => {
-    return parseManagedDeviceSummary(value);
-  }, { method: 'POST', body: payload });
+  const session = deviceConfigs;
+  const summary = await apiRequest('/managed-devices', parseManagedDeviceSummary, {
+    method: 'POST', body: payload,
+  });
   if (
     typeof payload.workspace_id === 'string'
     && summary.workspace_id !== payload.workspace_id
   ) {
     throw new ApiSchemaError('Registration response does not match the requested workspace');
   }
-  if (
-    sessionEpoch === configSessionEpoch
-    && !invalidatedManagedDeviceConfigIds.has(summary.device_id)
-  ) {
-    const revision = summary.config_revision ?? 0;
-    const state = managedDeviceConfigStates.get(summary.device_id);
-    if (state) advanceRevision(state, revision);
-    else {
-      managedDeviceConfigStates.set(summary.device_id, {
-        revision,
-        mutationEpoch: 0,
-        queue: Promise.resolve(),
-      });
-    }
+  if (session === deviceConfigs && session.get(summary.device_id) !== null) {
+    deviceConfig(summary.device_id).advance(summary.config_revision ?? 0);
   }
   return summary;
 }
@@ -1350,95 +1294,36 @@ export async function updateManagedDeviceConfig(
   deviceId: string,
   patch: ManagedDeviceConfigPatch,
 ): Promise<ConfigUpdateResult> {
-  const state = requireManagedDeviceConfigState(deviceId);
-  const sessionEpoch = configSessionEpoch;
-  const operationEpoch = state.mutationEpoch;
-  const requireCurrent = () => {
-    if (
-      !isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)
-      || state.mutationEpoch !== operationEpoch
-    ) {
-      throw staleMutationError();
-    }
-  };
-  const operation = state.queue.then(async () => {
-    requireCurrent();
-    if (state.revision === null) {
-      await fetchManagedDeviceConfig(deviceId);
-      requireCurrent();
-    }
-    const expectedRevision = state.revision;
-    if (expectedRevision === null) {
-      throw new ApiSchemaError(`Managed device ${deviceId} revision is unavailable`);
-    }
-    try {
-      const result = await apiRequest(
-        `/managed-devices/${encodeURIComponent(deviceId)}/config`,
-        parseConfigUpdate,
-        { method: 'PUT', body: { ...patch, expected_revision: expectedRevision } },
-      );
-      if (isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)) {
-        advanceRevision(state, result.revision);
-      }
-      return result;
-    } catch (error) {
-      if (
-        error instanceof ApiError
-        && error.status === 409
-        && isCurrentManagedDeviceConfigState(deviceId, state, sessionEpoch)
-      ) {
-        state.mutationEpoch++;
-        await fetchManagedDeviceConfig(deviceId).catch(() => undefined);
-      }
-      throw error;
-    }
-  });
-  const settled = operation.then(() => undefined, () => undefined);
-  // A deleted or reset device must not receive a resurrected queue.
-  if (managedDeviceConfigStates.get(deviceId) === state) state.queue = settled;
-  return operation;
+  return deviceConfig(deviceId).update(patch);
 }
 
-/**
- * Ends an editing session without discarding the device's revision: already
- * sent work may finish, unsent queued work is rejected.
- */
+/** Ending an edit keeps the current revision and lets already sent work finish. */
 export function invalidateQueuedManagedDeviceConfig(deviceId: string): void {
-  const state = managedDeviceConfigStates.get(deviceId);
-  if (state) state.mutationEpoch++;
+  deviceConfigs.get(deviceId)?.cancelPending();
 }
 
-/**
- * Deletes a device's configuration state. New reads and mutations reject
- * without a request, and late responses cannot recreate the entry.
- */
 export function invalidateManagedDeviceConfig(deviceId: string): void {
-  const state = managedDeviceConfigStates.get(deviceId);
-  if (state) state.mutationEpoch++;
-  managedDeviceConfigStates.delete(deviceId);
-  invalidatedManagedDeviceConfigIds.add(deviceId);
+  deviceConfigs.get(deviceId)?.close();
+  deviceConfigs.set(deviceId, null);
 }
 
-/** Bounds configuration state by the current managed registry. */
 export function retainManagedDeviceConfig(deviceIds: readonly string[]): void {
   const allowed = new Set(deviceIds);
-  for (const deviceId of allowed) invalidatedManagedDeviceConfigIds.delete(deviceId);
-  for (const [deviceId, state] of managedDeviceConfigStates) {
-    if (allowed.has(deviceId)) continue;
-    state.mutationEpoch++;
-    managedDeviceConfigStates.delete(deviceId);
+  for (const [id, queue] of deviceConfigs) {
+    if (queue === null) {
+      if (allowed.has(id)) deviceConfigs.delete(id);
+    } else if (!allowed.has(id)) {
+      queue.close();
+      deviceConfigs.delete(id);
+    }
   }
 }
 
-/** Logout and session expiry boundary for every configuration revision. */
 export function resetConfigState(): void {
-  configSessionEpoch++;
-  latestServiceRevision = null;
-  serviceMutationEpoch = 0;
-  serviceMutationQueue = Promise.resolve();
-  for (const state of managedDeviceConfigStates.values()) state.mutationEpoch++;
-  managedDeviceConfigStates.clear();
-  invalidatedManagedDeviceConfigIds.clear();
+  serviceConfig.close();
+  serviceConfig = new ConfigQueue('/config', parseServiceConfig);
+  for (const queue of deviceConfigs.values()) queue?.close();
+  deviceConfigs = new Map();
 }
 
 export async function testManagedDeviceDraft(
@@ -1514,10 +1399,18 @@ export interface WorkspaceMembershipPage {
   page: PageInfo;
 }
 
-export interface WorkspaceMemberPageOptions {
+interface PageOptions {
   limit?: number;
-  /** Opaque `wm1:` cursor. It is forwarded unchanged and never constructed here. */
+  /** Cursors are opaque and belong to the endpoint that issued them. */
   cursor?: string | null;
+}
+
+function pageSuffix({ limit, cursor }: PageOptions, linkLimit?: number): string {
+  const query = new URLSearchParams();
+  if (limit !== undefined) query.set('limit', String(limit));
+  if (linkLimit !== undefined) query.set('link_limit', String(linkLimit));
+  if (cursor != null) query.set('cursor', cursor);
+  return query.size === 0 ? '' : `?${query}`;
 }
 
 export interface WorkspaceDeviceMove {
@@ -1636,9 +1529,7 @@ export async function updateWorkspace(
   workspaceId: string,
   request: WorkspaceUpdateRequest,
 ): Promise<WorkspaceDetail> {
-  if (!Number.isSafeInteger(request.expected_revision) || request.expected_revision < 0) {
-    throw new RangeError('expected_revision must be a non-negative safe integer');
-  }
+  requireRevision(request.expected_revision);
   return apiRequest(
     `/workspaces/${encodeURIComponent(workspaceId)}`,
     value => parseWorkspace(value, 'response', workspaceId),
@@ -1650,28 +1541,15 @@ export async function deleteWorkspace(
   workspaceId: string,
   expectedRevision: number,
 ): Promise<void> {
-  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-    throw new RangeError('expected_revision must be a non-negative safe integer');
-  }
-  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
-  return apiRequest(
-    `/workspaces/${encodeURIComponent(workspaceId)}?${query.toString()}`,
-    parseVoid,
-    { method: 'DELETE' },
-  );
+  return deleteWithRevision(`/workspaces/${encodeURIComponent(workspaceId)}`, expectedRevision);
 }
 
 export async function listWorkspaceDevices(
   workspaceId: string,
-  options: WorkspaceMemberPageOptions = {},
+  options: PageOptions = {},
   signal?: AbortSignal,
 ): Promise<WorkspaceMembershipPage> {
-  const query = new URLSearchParams();
-  if (options.limit !== undefined) query.set('limit', String(options.limit));
-  if (options.cursor !== undefined && options.cursor !== null) {
-    query.set('cursor', options.cursor);
-  }
-  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  const suffix = pageSuffix(options);
   return apiRequest(
     `/workspaces/${encodeURIComponent(workspaceId)}/devices${suffix}`,
     value => parseWorkspaceMembershipPage(value, workspaceId),
@@ -1697,58 +1575,19 @@ export async function moveWorkspaceDevice(
 
 // Workspace topology
 
-export type AssetKind =
-  | 'router'
-  | 'switch'
-  | 'access_point'
-  | 'server'
-  | 'host'
-  | 'unknown';
-export type PortMedium = 'copper' | 'fiber' | 'wireless' | 'virtual' | 'unknown';
-export type LinkRelation =
-  | 'physical'
-  | 'wireless'
-  | 'lag'
-  | 'vlan_trunk'
-  | 'tunnel'
-  | 'logical'
-  | 'unknown';
-export type LinkLayer = 'physical' | 'logical';
-export type LinkProvenance = 'manual' | 'observed' | 'inferred';
+const ASSET_KIND_VALUES = ['router', 'switch', 'access_point', 'server', 'host', 'unknown'] as const;
+const PORT_MEDIUM_VALUES = ['copper', 'fiber', 'wireless', 'virtual', 'unknown'] as const;
+const LINK_RELATION_VALUES = [
+  'physical', 'wireless', 'lag', 'vlan_trunk', 'tunnel', 'logical', 'unknown',
+] as const;
+const LINK_LAYER_VALUES = ['physical', 'logical'] as const;
+const LINK_PROVENANCE_VALUES = ['manual', 'observed', 'inferred'] as const;
 
-const ASSET_KIND_VALUES: Record<AssetKind, true> = {
-  router: true,
-  switch: true,
-  access_point: true,
-  server: true,
-  host: true,
-  unknown: true,
-};
-const PORT_MEDIUM_VALUES: Record<PortMedium, true> = {
-  copper: true,
-  fiber: true,
-  wireless: true,
-  virtual: true,
-  unknown: true,
-};
-const LINK_RELATION_VALUES: Record<LinkRelation, true> = {
-  physical: true,
-  wireless: true,
-  lag: true,
-  vlan_trunk: true,
-  tunnel: true,
-  logical: true,
-  unknown: true,
-};
-const LINK_LAYER_VALUES: Record<LinkLayer, true> = {
-  physical: true,
-  logical: true,
-};
-const LINK_PROVENANCE_VALUES: Record<LinkProvenance, true> = {
-  manual: true,
-  observed: true,
-  inferred: true,
-};
+export type AssetKind = typeof ASSET_KIND_VALUES[number];
+export type PortMedium = typeof PORT_MEDIUM_VALUES[number];
+export type LinkRelation = typeof LINK_RELATION_VALUES[number];
+export type LinkLayer = typeof LINK_LAYER_VALUES[number];
+export type LinkProvenance = typeof LINK_PROVENANCE_VALUES[number];
 
 export interface WorkspaceAsset {
   asset_id: string;
@@ -1865,50 +1704,16 @@ export interface WorkspacePortPage {
   page: PageInfo;
 }
 
-export interface WorkspaceAssetPageOptions {
-  limit?: number;
-  cursor?: string | null;
-}
-
-export interface WorkspacePortPageOptions {
-  limit?: number;
-  cursor?: string | null;
-}
-
-export interface TopologySnapshotOptions {
-  limit?: number;
-  cursor?: string | null;
+export interface TopologySnapshotOptions extends PageOptions {
   link_limit?: number;
-}
-
-export interface AssetCounts {
-  router: number;
-  switch: number;
-  access_point: number;
-  server: number;
-  host: number;
-  unknown: number;
-}
-
-export interface ManagedDeviceCounts {
-  ready: number;
-  degraded: number;
-  starting: number;
-  stopped: number;
-}
-
-export interface LinkCounts {
-  manual: number;
-  observed: number;
-  inferred: number;
 }
 
 export interface WorkspaceOverview {
   workspace_id: string;
-  asset_counts: AssetCounts;
-  managed_device_counts: ManagedDeviceCounts;
+  asset_counts: Record<AssetKind, number>;
+  managed_device_counts: Record<ManagedReadinessState, number>;
   unmonitored_asset_count: number;
-  link_counts: LinkCounts;
+  link_counts: Record<LinkProvenance, number>;
 }
 
 export interface WorkspaceAssetCreateRequest {
@@ -1973,24 +1778,21 @@ export interface WorkspaceLayoutWriteRequest {
 
 function asEnum<T extends string>(
   value: unknown,
-  allowed: Record<T, true>,
+  allowed: readonly T[],
   path: string,
   label: string,
 ): T {
   const candidate = asString(value, path);
-  if (!Object.prototype.hasOwnProperty.call(allowed, candidate)) {
-    return schemaError(path, label);
-  }
-  return candidate as T;
+  return allowed.find(item => item === candidate) ?? schemaError(path, label);
 }
 
-function asIntegerRecord(
+function asIntegerRecord<T extends string>(
   value: unknown,
-  keys: readonly string[],
+  keys: readonly T[],
   path: string,
-): Record<string, number> {
+): Record<T, number> {
   const record = asRecord(value, path);
-  const parsed: Record<string, number> = {};
+  const parsed = {} as Record<T, number>;
   for (const key of keys) {
     parsed[key] = asInteger(record[key], `${path}.${key}`);
   }
@@ -2250,46 +2052,17 @@ function parseWorkspaceOverview(value: unknown, workspaceId: string): WorkspaceO
   if (record.workspace_id !== workspaceId) {
     schemaError('response.workspace_id', `the workspace ${workspaceId}`);
   }
-  const assetCounts = asIntegerRecord(
-    record.asset_counts,
-    ['router', 'switch', 'access_point', 'server', 'host', 'unknown'],
-    'response.asset_counts',
-  );
-  const managedCounts = asIntegerRecord(
-    record.managed_device_counts,
-    ['ready', 'degraded', 'starting', 'stopped'],
-    'response.managed_device_counts',
-  );
-  const linkCounts = asIntegerRecord(
-    record.link_counts,
-    ['manual', 'observed', 'inferred'],
-    'response.link_counts',
-  );
   return {
     workspace_id: workspaceId,
-    asset_counts: {
-      router: assetCounts.router,
-      switch: assetCounts.switch,
-      access_point: assetCounts.access_point,
-      server: assetCounts.server,
-      host: assetCounts.host,
-      unknown: assetCounts.unknown,
-    },
-    managed_device_counts: {
-      ready: managedCounts.ready,
-      degraded: managedCounts.degraded,
-      starting: managedCounts.starting,
-      stopped: managedCounts.stopped,
-    },
+    asset_counts: asIntegerRecord(record.asset_counts, ASSET_KIND_VALUES, 'response.asset_counts'),
+    managed_device_counts: asIntegerRecord(
+      record.managed_device_counts, READINESS_STATES, 'response.managed_device_counts',
+    ),
     unmonitored_asset_count: asInteger(
       record.unmonitored_asset_count,
       'response.unmonitored_asset_count',
     ),
-    link_counts: {
-      manual: linkCounts.manual,
-      observed: linkCounts.observed,
-      inferred: linkCounts.inferred,
-    },
+    link_counts: asIntegerRecord(record.link_counts, LINK_PROVENANCE_VALUES, 'response.link_counts'),
   };
 }
 
@@ -2303,17 +2076,17 @@ function requireRevision(revision: number): void {
   }
 }
 
+function deleteWithRevision(path: string, revision: number): Promise<void> {
+  requireRevision(revision);
+  return apiRequest(`${path}?expected_revision=${revision}`, parseVoid, { method: 'DELETE' });
+}
+
 export async function listWorkspaceAssets(
   workspaceId: string,
-  options: WorkspaceAssetPageOptions = {},
+  options: PageOptions = {},
   signal?: AbortSignal,
 ): Promise<WorkspaceAssetPage> {
-  const query = new URLSearchParams();
-  if (options.limit !== undefined) query.set('limit', String(options.limit));
-  if (options.cursor !== undefined && options.cursor !== null) {
-    query.set('cursor', options.cursor);
-  }
-  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  const suffix = pageSuffix(options);
   return apiRequest(
     `${workspaceAssetPath(workspaceId)}${suffix}`,
     value => parseWorkspaceAssetPage(value, workspaceId),
@@ -2375,13 +2148,7 @@ export async function deleteWorkspaceAsset(
   assetId: string,
   expectedRevision: number,
 ): Promise<void> {
-  requireRevision(expectedRevision);
-  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
-  return apiRequest(
-    `${workspaceAssetPath(workspaceId, `/${encodeURIComponent(assetId)}`)}?${query.toString()}`,
-    parseVoid,
-    { method: 'DELETE' },
-  );
+  return deleteWithRevision(workspaceAssetPath(workspaceId, `/${encodeURIComponent(assetId)}`), expectedRevision);
 }
 
 function workspacePortPath(
@@ -2398,15 +2165,10 @@ function workspacePortPath(
 export async function listWorkspacePorts(
   workspaceId: string,
   assetId: string,
-  options: WorkspacePortPageOptions = {},
+  options: PageOptions = {},
   signal?: AbortSignal,
 ): Promise<WorkspacePortPage> {
-  const query = new URLSearchParams();
-  if (options.limit !== undefined) query.set('limit', String(options.limit));
-  if (options.cursor !== undefined && options.cursor !== null) {
-    query.set('cursor', options.cursor);
-  }
-  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  const suffix = pageSuffix(options);
   return apiRequest(
     `${workspacePortPath(workspaceId, assetId)}${suffix}`,
     value => parseWorkspacePortPage(value, assetId),
@@ -2455,16 +2217,9 @@ export async function deleteWorkspacePort(
   portId: string,
   expectedRevision: number,
 ): Promise<void> {
-  requireRevision(expectedRevision);
-  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
-  return apiRequest(
-    `${workspacePortPath(
-      workspaceId,
-      assetId,
-      `/${encodeURIComponent(portId)}`,
-    )}?${query.toString()}`,
-    parseVoid,
-    { method: 'DELETE' },
+  return deleteWithRevision(
+    workspacePortPath(workspaceId, assetId, `/${encodeURIComponent(portId)}`),
+    expectedRevision,
   );
 }
 
@@ -2510,13 +2265,7 @@ export async function deleteWorkspaceLink(
   linkId: string,
   expectedRevision: number,
 ): Promise<void> {
-  requireRevision(expectedRevision);
-  const query = new URLSearchParams({ expected_revision: String(expectedRevision) });
-  return apiRequest(
-    `${workspaceLinkPath(workspaceId, `/${encodeURIComponent(linkId)}`)}?${query.toString()}`,
-    parseVoid,
-    { method: 'DELETE' },
-  );
+  return deleteWithRevision(workspaceLinkPath(workspaceId, `/${encodeURIComponent(linkId)}`), expectedRevision);
 }
 
 export async function fetchWorkspaceTopology(
@@ -2524,15 +2273,7 @@ export async function fetchWorkspaceTopology(
   options: TopologySnapshotOptions = {},
   signal?: AbortSignal,
 ): Promise<TopologySnapshot> {
-  const query = new URLSearchParams();
-  if (options.limit !== undefined) query.set('limit', String(options.limit));
-  if (options.link_limit !== undefined) {
-    query.set('link_limit', String(options.link_limit));
-  }
-  if (options.cursor !== undefined && options.cursor !== null) {
-    query.set('cursor', options.cursor);
-  }
-  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  const suffix = pageSuffix(options, options.link_limit);
   return apiRequest(
     `/workspaces/${encodeURIComponent(workspaceId)}/topology${suffix}`,
     value => parseTopologySnapshot(value, workspaceId),

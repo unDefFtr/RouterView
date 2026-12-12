@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stubFetch } from '@/test/apiResponses';
 import {
   ApiSchemaError,
   __resetApiStateForTests,
@@ -142,27 +143,7 @@ function overviewRecord(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function jsonResponse(body: unknown, status = 200) {
-  if (status === 204) {
-    return new Response(null, { status });
-  }
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function stubFetch(body: unknown, status = 200) {
-  const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(body, status)));
-  vi.stubGlobal('fetch', fetchMock);
-  return fetchMock;
-}
-
-interface FetchCallRecorder {
-  mock: { calls: unknown[][] };
-}
-
-function firstRequest(fetchMock: FetchCallRecorder): [string, RequestInit] {
+function firstRequest(fetchMock: ReturnType<typeof stubFetch>): [string, RequestInit] {
   return fetchMock.mock.calls[0] as [string, RequestInit];
 }
 

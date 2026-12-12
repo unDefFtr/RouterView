@@ -30,6 +30,7 @@ import {
   updateServiceConfig,
 } from './index';
 import { deferred } from '@/test/deferred';
+import { errorResponse, jsonResponse } from '@/test/apiResponses';
 
 const configFixture = (revision: number) => ({
   revision,
@@ -82,15 +83,6 @@ const deviceConfigFixture = (deviceId: string, revision = 0) => ({
   wizard_completed: false,
   allow_insecure_router_http: false,
 });
-
-const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
-  status,
-  headers: { 'Content-Type': 'application/json' },
-});
-
-const errorResponse = (status: number, code: string) => jsonResponse({
-  error: { code, message: code, fields: {}, request_id: 'request-1' },
-}, status);
 
 beforeEach(() => {
   __resetApiStateForTests();
@@ -414,7 +406,7 @@ describe('configuration revisions', () => {
     expect('router_host' in firstBody).toBe(false);
   });
 
-  it('rejects a service payload that still carries device fields', async () => {
+  it('omits device fields from the service configuration', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
       ...configFixture(1),
       router_host: '192.168.88.1',
@@ -440,11 +432,10 @@ describe('configuration revisions', () => {
   });
 
   it('rejects mutations queued before a conflict without sending them', async () => {
-    let resolveConflict!: (response: Response) => void;
-    const conflict = new Promise<Response>((resolve) => { resolveConflict = resolve; });
+    const conflict = deferred<Response>();
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse(configFixture(8)))
-      .mockImplementationOnce(() => conflict)
+      .mockReturnValueOnce(conflict.promise)
       .mockResolvedValueOnce(jsonResponse(configFixture(9)));
     vi.stubGlobal('fetch', fetchMock);
     await fetchServiceConfig();
@@ -454,7 +445,7 @@ describe('configuration revisions', () => {
     await Promise.resolve();
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    resolveConflict(errorResponse(409, 'conflict'));
+    conflict.resolve(errorResponse(409, 'conflict'));
     await expect(first).rejects.toMatchObject({ status: 409 });
     await expect(queuedBeforeConflict).rejects.toMatchObject({
       status: 409,
@@ -1048,6 +1039,18 @@ describe('device configuration isolation', () => {
     const puts = putCalls(fetchMock);
     expect(puts).toHaveLength(2);
     expect(JSON.parse(String((puts[1][1] as RequestInit).body)).expected_revision).toBe(6);
+  });
+
+  it('does not dispatch an edit after its initial revision read crosses a session reset', async () => {
+    const initial = deferred<Response>();
+    const fetchMock = vi.fn().mockReturnValueOnce(initial.promise);
+    vi.stubGlobal('fetch', fetchMock);
+    const edit = updateServiceConfig({ theme: 'dark' });
+    await Promise.resolve();
+    resetConfigState();
+    initial.resolve(jsonResponse(configFixture(8)));
+    await expect(edit).rejects.toMatchObject({ detail: { code: 'stale_config_mutation' } });
+    expect(putCalls(fetchMock)).toHaveLength(0);
   });
 
   it('keeps service configuration revisions independent of device invalidation', async () => {

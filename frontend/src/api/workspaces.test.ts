@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { errorResponse, stubFetch } from '@/test/apiResponses';
 import {
   ApiError,
   ApiSchemaError,
@@ -58,25 +59,6 @@ function pageInfo(overrides: Record<string, unknown> = {}) {
     has_more: false,
     ...overrides,
   };
-}
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function errorResponse(status: number, code: string, message = code) {
-  return jsonResponse({
-    error: { code, message, fields: {}, request_id: 'request-1' },
-  }, status);
-}
-
-function stubFetch(body: unknown, status = 200) {
-  const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(body, status)));
-  vi.stubGlobal('fetch', fetchMock);
-  return fetchMock;
 }
 
 beforeEach(() => {
@@ -171,8 +153,7 @@ describe('workspace API client', () => {
   });
 
   it('deletes with the expected revision in the query string', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
-    vi.stubGlobal('fetch', fetchMock);
+    const fetchMock = stubFetch(null, 204);
 
     await deleteWorkspace(workspaceId, 7);
 
