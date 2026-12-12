@@ -100,8 +100,6 @@ impl Drop for BlockingJobPermit {
     fn drop(&mut self) {
         if self.tracker.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.tracker.idle.notify_waiters();
-            // Also store a permit for a waiter that has not polled yet.
-            self.tracker.idle.notify_one();
         }
     }
 }

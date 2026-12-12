@@ -174,8 +174,6 @@ pub(crate) struct DeviceWorker {
     reconnect_failures: u32,
     /// Earliest time another reconnect may be attempted.
     reconnect_not_before: Instant,
-    /// Consecutive fetch/poll failures exposed through readiness.
-    consecutive_poll_failures: u32,
     /// Short result-application and publication gate shared with the coordinator.
     lifecycle: Arc<DeviceLifecycle>,
     /// Tracks this worker's blocking observation jobs for the drain boundary.
@@ -219,7 +217,6 @@ impl DeviceWorker {
             wan_traffic_history: HashMap::new(),
             reconnect_failures: 0,
             reconnect_not_before: Instant::now(),
-            consecutive_poll_failures: 0,
             lifecycle,
             job_tracker,
             jobs: JoinSet::new(),
@@ -240,8 +237,7 @@ impl DeviceWorker {
         self.reconnect_not_before = Instant::now() + reconnect_delay(self.reconnect_failures);
     }
 
-    fn ready(&mut self) -> PollReadiness {
-        self.consecutive_poll_failures = 0;
+    fn ready() -> PollReadiness {
         PollReadiness {
             state: PollReadinessState::Ready,
             router_connected: true,
@@ -257,53 +253,27 @@ impl DeviceWorker {
         self.first_poll = true;
         self.clear_counter_baseline();
         self.schedule_reconnect();
-        self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
-        let previous = self.readiness_tx.borrow().clone();
-        PollReadiness {
-            state: PollReadinessState::Degraded,
-            router_connected: false,
-            consecutive_failures: self.consecutive_poll_failures,
-            last_successful_poll: previous.last_successful_poll,
-            last_successful_at: previous.last_successful_at,
-            last_error: Some(message),
-        }
+        self.degraded(message)
     }
 
-    fn storage_failure(&mut self, message: String) -> PollReadiness {
-        self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
-        let previous = self.readiness_tx.borrow().clone();
+    fn degraded(&self, message: String) -> PollReadiness {
+        let previous = self.readiness_tx.borrow();
         PollReadiness {
             state: PollReadinessState::Degraded,
-            router_connected: true,
-            consecutive_failures: self.consecutive_poll_failures,
-            last_successful_poll: previous.last_successful_poll,
-            last_successful_at: previous.last_successful_at,
-            last_error: Some(message),
-        }
-    }
-
-    fn connection_failure(&mut self, message: String) -> PollReadiness {
-        self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
-        let previous = self.readiness_tx.borrow().clone();
-        PollReadiness {
-            state: PollReadinessState::Degraded,
-            router_connected: false,
-            consecutive_failures: self.consecutive_poll_failures,
-            last_successful_poll: previous.last_successful_poll,
+            // Storage failures retain the client. Poll failures discard it first.
+            router_connected: self.client.is_some(),
+            consecutive_failures: previous.consecutive_failures.saturating_add(1),
+            last_successful_poll: previous.last_successful_poll.clone(),
             last_successful_at: previous.last_successful_at,
             last_error: Some(message),
         }
     }
 
     fn stopped(&self) -> PollReadiness {
-        let previous = self.readiness_tx.borrow().clone();
         PollReadiness {
             state: PollReadinessState::Stopped,
             router_connected: false,
-            consecutive_failures: previous.consecutive_failures,
-            last_successful_poll: previous.last_successful_poll,
-            last_successful_at: previous.last_successful_at,
-            last_error: previous.last_error,
+            ..self.readiness_tx.borrow().clone()
         }
     }
 
@@ -481,13 +451,12 @@ impl DeviceWorker {
                 return TickOutcome::Fenced;
             }
             Some(Ok(Err(ObservationFailure::Storage(message)))) => {
-                let readiness = self.storage_failure(message);
+                let readiness = self.degraded(message);
                 self.publish_readiness(readiness).await;
                 return TickOutcome::Continue;
             }
             Some(Err(error)) => {
-                let readiness =
-                    self.storage_failure(format!("traffic persistence task failed: {error}"));
+                let readiness = self.degraded(format!("traffic persistence task failed: {error}"));
                 self.publish_readiness(readiness).await;
                 return TickOutcome::Continue;
             }
@@ -515,7 +484,7 @@ impl DeviceWorker {
                 return TickOutcome::Fenced;
             }
             Err(error) => {
-                let readiness = self.storage_failure(format!("device fence check failed: {error}"));
+                let readiness = self.degraded(format!("device fence check failed: {error}"));
                 self.readiness_tx.send_replace(readiness);
                 return TickOutcome::Continue;
             }
@@ -600,9 +569,9 @@ impl DeviceWorker {
         self.prev_snapshot = Some(snapshot);
 
         let readiness = if observed.storage_errors.is_empty() {
-            self.ready()
+            Self::ready()
         } else {
-            self.storage_failure(observed.storage_errors.join("; "))
+            self.degraded(observed.storage_errors.join("; "))
         };
         self.readiness_tx.send_replace(readiness);
         TickOutcome::Continue
@@ -614,7 +583,7 @@ impl DeviceWorker {
             return true;
         }
         if self.spec.connection.password.is_empty() {
-            let readiness = self.connection_failure("router credentials are not configured".into());
+            let readiness = self.degraded("router credentials are not configured".into());
             self.publish_readiness(readiness).await;
             return false;
         }
@@ -668,7 +637,7 @@ impl DeviceWorker {
                     self.reconnect_not_before
                         .saturating_duration_since(Instant::now())
                 );
-                let readiness = self.connection_failure(error.to_string());
+                let readiness = self.degraded(error.to_string());
                 self.publish_readiness(readiness).await;
                 false
             }
