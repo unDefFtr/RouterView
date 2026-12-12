@@ -535,19 +535,11 @@ impl TrafficDb {
         Ok(())
     }
 
-    /// Apply service-config changes under one immediate transaction with an
-    /// optimistic revision check. `None` means the caller's revision is stale;
-    /// device keys are rejected so service writes never touch device state.
+    /// Persist only mutable service fields. The snapshot revision is the CAS precondition.
     pub fn save_service_config(
         &self,
-        values: &[(String, String)],
-        expected_revision: u64,
+        config: &crate::config_store::ServiceConfig,
     ) -> Result<Option<u64>, rusqlite::Error> {
-        if values.iter().any(|(key, _)| {
-            !crate::config_store::MUTABLE_SERVICE_CONFIG_KEYS.contains(&key.as_str())
-        }) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
         let mut conn = self
             .conn
             .lock()
@@ -562,23 +554,27 @@ impl TrafficDb {
             .optional()?
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        if current != expected_revision {
+        if current != config.revision {
             return Ok(None);
-        }
-        for (key, value) in values {
-            tx.execute(
-                "INSERT INTO config(key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )?;
         }
         let next = current
             .checked_add(1)
             .ok_or(rusqlite::Error::InvalidQuery)?;
         tx.execute(
-            "INSERT INTO config(key, value) VALUES ('config_revision', ?1)
+            "INSERT INTO config(key, value) VALUES
+                ('probe_interval_secs', ?1), ('db_raw_retention_days', ?2),
+                ('db_total_retention_days', ?3), ('latency_good_ms', ?4),
+                ('latency_poor_ms', ?5), ('theme', ?6), ('config_revision', ?7)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![next.to_string()],
+            params![
+                config.probe_interval_secs,
+                config.db_raw_retention_days,
+                config.db_total_retention_days,
+                config.latency_good_ms,
+                config.latency_poor_ms,
+                config.theme,
+                next.to_string(),
+            ],
         )?;
         tx.commit()?;
         Ok(Some(next))
@@ -2229,23 +2225,5 @@ mod security_tests {
             .unwrap()
             .exists([])
             .unwrap());
-    }
-
-    #[test]
-    fn config_revision_check_is_atomic() {
-        let db = memory_db();
-        assert_eq!(
-            db.save_service_config(&[("theme".into(), "dark".into())], 0)
-                .unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            db.save_service_config(&[("theme".into(), "light".into())], 0)
-                .unwrap(),
-            None
-        );
-        let config = db.get_all_config().unwrap();
-        assert_eq!(config.get("theme").map(String::as_str), Some("dark"));
-        assert_eq!(config.get("config_revision").map(String::as_str), Some("1"));
     }
 }

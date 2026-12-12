@@ -26,7 +26,7 @@ use tokio::sync::watch;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use crate::config::Config;
-use crate::config_store::ConfigStore;
+use crate::config_store::ServiceConfig;
 use crate::state::AppState;
 
 const WS_SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
 
     // Complete the atomic legacy import before loading any device runtime state.
-    let service_config = ConfigStore::load(&traffic_db, &env_config, &secret_cipher)?;
+    let service_config = ServiceConfig::load(&traffic_db, &env_config, &secret_cipher)?;
     let instance_id = traffic_db.instance_id()?;
     let runtime_devices =
         traffic_db.list_managed_runtime_devices(true, &instance_id, &secret_cipher)?;
@@ -574,7 +574,7 @@ async fn run_admin_cli() -> Result<bool, Box<dyn std::error::Error>> {
     let db_path = std::path::PathBuf::from(&env_config.db_path);
     let database = db::TrafficDb::open_for_bootstrap(&db_path)?;
     let secret_cipher = secrets::SecretCipher::from_file(&env_config.master_key_file)?;
-    ConfigStore::load(&database, &env_config, &secret_cipher)?;
+    ServiceConfig::load(&database, &env_config, &secret_cipher)?;
     auth::create_admin_from_cli(&database, username, &password, command == "reset-password")?;
     if let Err(error) =
         auth::remove_setup_token_file(std::path::Path::new(&env_config.setup_token_file))

@@ -71,17 +71,16 @@ pub async fn update_config(
     ApiJson(body): ApiJson<ConfigUpdateRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     let mut config_guard = state.config.write().await;
-    let current = config_guard.clone();
     let expected_revision = body.expected_revision.ok_or_else(|| {
         AppError::InvalidData("expected_revision is required for configuration updates".into())
     })?;
-    if expected_revision != current.revision {
+    if expected_revision != config_guard.revision {
         return Err(AppError::Conflict(format!(
             "configuration revision changed (expected {expected_revision}, current {})",
-            current.revision
+            config_guard.revision
         )));
     }
-    let mut next = current.clone();
+    let mut next = config_guard.clone();
     let mut saved = Vec::new();
 
     if let Some(value) = body.probe_interval_secs {
@@ -110,26 +109,9 @@ pub async fn update_config(
     }
     next.validate()?;
 
-    let service_values = [
-        ("probe_interval_secs", next.probe_interval_secs.to_string()),
-        (
-            "db_raw_retention_days",
-            next.db_raw_retention_days.to_string(),
-        ),
-        (
-            "db_total_retention_days",
-            next.db_total_retention_days.to_string(),
-        ),
-        ("latency_good_ms", next.latency_good_ms.to_string()),
-        ("latency_poor_ms", next.latency_poor_ms.to_string()),
-        ("theme", next.theme.clone()),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_string(), value))
-    .collect::<Vec<_>>();
     let revision = state
         .traffic_db
-        .save_service_config(&service_values, expected_revision)?
+        .save_service_config(&next)?
         .ok_or_else(|| {
             AppError::Conflict("configuration was modified by another request".into())
         })?;
@@ -137,7 +119,6 @@ pub async fn update_config(
     *config_guard = next;
 
     saved.sort_unstable();
-    saved.dedup();
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -155,14 +136,8 @@ mod tests {
     fn service_config() -> ServiceConfig {
         ServiceConfig {
             revision: 3,
-            probe_interval_secs: 60,
-            server_port: 3001,
-            db_raw_retention_days: 7,
-            db_total_retention_days: 90,
-            theme: "system".into(),
-            latency_good_ms: 30,
-            latency_poor_ms: 100,
             allow_insecure_router_http: true,
+            ..ServiceConfig::test_defaults()
         }
     }
 

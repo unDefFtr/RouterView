@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::Config;
-use crate::config_store::ConfigStore;
+use crate::config_store::ServiceConfig;
 use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
 use rusqlite::types::Value;
 
@@ -350,7 +350,7 @@ fn empty_import_and_override_placeholder_are_durable_without_env_inheritance() {
         env.router_password = "must-not-reload".into();
         env.router_host = "different".into();
         env.legacy_connection_intent = true;
-        let config = ConfigStore::load(&db, &env, &cipher).unwrap();
+        let config = ServiceConfig::load(&db, &env, &cipher).unwrap();
         // Deployment connection variables never become service configuration.
         assert_eq!(config.server_port, env.server_port);
         assert_eq!(config.probe_interval_secs, env.probe_interval_secs);
@@ -416,7 +416,7 @@ fn deletion_and_replay_never_restore_credentials_from_environment() {
     let mut env = Config::test_defaults();
     env.router_password = "must-not-reload".into();
     env.legacy_connection_intent = true;
-    let config = ConfigStore::load(&db, &env, &cipher).unwrap();
+    let config = ServiceConfig::load(&db, &env, &cipher).unwrap();
     assert_eq!(config.server_port, env.server_port);
     assert_eq!(
         db.conn
@@ -674,7 +674,7 @@ fn rv013_legacy_upgrade_backup_restore_and_failed_upgrade_rehearsal() {
     env.router_password = "deployment-secret-that-must-be-ignored".into();
     let db = TrafficDb::open_for_bootstrap(&upgrade).unwrap();
     db.instance_id().unwrap();
-    ConfigStore::load(&db, &env, &cipher).unwrap();
+    ServiceConfig::load(&db, &env, &cipher).unwrap();
     let first = db
         .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
         .unwrap();

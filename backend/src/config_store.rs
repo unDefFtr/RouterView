@@ -5,29 +5,6 @@ use crate::db::TrafficDb;
 use crate::error::AppError;
 use crate::secrets::SecretCipher;
 
-/// Deployment-level configuration keys, excluding the revision marker. Device
-/// connection, onboarding, and device polling state live in managed-device rows.
-pub(crate) const SERVICE_CONFIG_KEYS: &[&str] = &[
-    "probe_interval_secs",
-    "server_port",
-    "db_raw_retention_days",
-    "db_total_retention_days",
-    "theme",
-    "latency_good_ms",
-    "latency_poor_ms",
-];
-
-/// Service configuration mutable through `PUT /api/config`. `server_port` needs a
-/// restart and the insecure-HTTP policy is deployment-owned, so neither is here.
-pub(crate) const MUTABLE_SERVICE_CONFIG_KEYS: &[&str] = &[
-    "probe_interval_secs",
-    "db_raw_retention_days",
-    "db_total_retention_days",
-    "latency_good_ms",
-    "latency_poor_ms",
-    "theme",
-];
-
 /// Service-scoped configuration merged from environment defaults and database
 /// overrides. It never holds device connection fields or credentials.
 #[derive(Clone, Debug)]
@@ -44,6 +21,20 @@ pub struct ServiceConfig {
 }
 
 impl ServiceConfig {
+    /// Finish the one-time import before reading service overrides.
+    pub fn load(db: &TrafficDb, env: &Config, cipher: &SecretCipher) -> Result<Self, AppError> {
+        db.finish_migrations(env, cipher)
+            .map_err(|error| AppError::Internal(error.to_string()))?;
+        let config = Self::from_env_and_db(env, &db.get_all_config()?);
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_defaults() -> Self {
+        Self::from_env_and_db(&Config::test_defaults(), &HashMap::new())
+    }
+
     /// Build from env Config (defaults) and optional DB overrides.
     pub fn from_env_and_db(env: &Config, db_overrides: &HashMap<String, String>) -> Self {
         let get = |key: &str| -> Option<&str> { db_overrides.get(key).map(|s| s.as_str()) };
@@ -120,66 +111,30 @@ impl ServiceConfig {
     }
 }
 
-/// Persists runtime config overrides in the SQLite `config` table.
-pub struct ConfigStore;
-
-impl ConfigStore {
-    /// Finish the one-time import before exposing durable service configuration.
-    pub fn load(
-        db: &TrafficDb,
-        env: &Config,
-        cipher: &SecretCipher,
-    ) -> Result<ServiceConfig, AppError> {
-        db.finish_migrations(env, cipher)
-            .map_err(|error| AppError::Internal(error.to_string()))?;
-        let mut values = db.get_all_config()?;
-        let revision = values.remove("config_revision").unwrap_or_default();
-        values.retain(|key, _| SERVICE_CONFIG_KEYS.contains(&key.as_str()));
-        values.insert("config_revision".into(), revision);
-        let config = ServiceConfig::from_env_and_db(env, &values);
-        config.validate()?;
-        Ok(config)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn valid_config() -> ServiceConfig {
-        ServiceConfig {
-            revision: 0,
-            probe_interval_secs: 60,
-            server_port: 3001,
-            db_raw_retention_days: 7,
-            db_total_retention_days: 90,
-            theme: "system".into(),
-            latency_good_ms: 30,
-            latency_poor_ms: 100,
-            allow_insecure_router_http: false,
-        }
-    }
-
     #[test]
     fn rejects_out_of_range_service_and_latency_values() {
-        let mut config = valid_config();
+        let mut config = ServiceConfig::test_defaults();
         config.probe_interval_secs = 9;
         assert!(config.validate().is_err());
 
-        config = valid_config();
+        config = ServiceConfig::test_defaults();
         config.latency_good_ms = 501;
         assert!(config.validate().is_err());
 
-        config = valid_config();
+        config = ServiceConfig::test_defaults();
         config.latency_poor_ms = 2001;
         assert!(config.validate().is_err());
 
-        config = valid_config();
+        config = ServiceConfig::test_defaults();
         config.latency_good_ms = 100;
         config.latency_poor_ms = 100;
         assert!(config.validate().is_err());
 
-        config = valid_config();
+        config = ServiceConfig::test_defaults();
         config.theme = "solarized".into();
         assert!(config.validate().is_err());
     }
@@ -189,11 +144,11 @@ mod tests {
         let db = TrafficDb::open_for_bootstrap(std::path::Path::new(":memory:")).unwrap();
         let cipher = SecretCipher::from_bytes([19; 32]);
         let mut env = Config::test_defaults();
-        ConfigStore::load(&db, &env, &cipher).unwrap();
+        ServiceConfig::load(&db, &env, &cipher).unwrap();
         env.router_host = "env-router.example".into();
         env.router_password = "legacy-env-password".into();
         env.allow_insecure_router_http = true;
-        let loaded = ConfigStore::load(&db, &env, &cipher).unwrap();
+        let loaded = ServiceConfig::load(&db, &env, &cipher).unwrap();
         assert_eq!(loaded.probe_interval_secs, env.probe_interval_secs);
         assert_eq!(loaded.server_port, env.server_port);
         assert!(loaded.allow_insecure_router_http);

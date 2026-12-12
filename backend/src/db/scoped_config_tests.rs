@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::Config;
-use crate::config_store::ConfigStore;
+use crate::config_store::ServiceConfig;
 use crate::db::device_config::ManagedDeviceConnection;
 use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
 use std::sync::{Arc, Barrier};
@@ -213,7 +213,7 @@ fn interval_display_and_onboarding_keep_generation_but_clear_fences() {
     let mut env = Config::test_defaults();
     env.router_password = "must-not-reload".into();
     env.legacy_connection_intent = true;
-    let loaded = ConfigStore::load(&db, &env, &cipher).unwrap();
+    let loaded = ServiceConfig::load(&db, &env, &cipher).unwrap();
     assert_eq!(
         loaded.revision, 0,
         "device revisions are not service revision"
@@ -347,29 +347,12 @@ fn second_registration_keeps_scoped_secrets() {
 #[test]
 fn service_config_revision_is_independent_of_device_revisions() {
     let db = devices();
-    assert_eq!(
-        db.save_service_config(
-            &[
-                ("theme".into(), "dark".into()),
-                ("probe_interval_secs".into(), "120".into()),
-            ],
-            0
-        )
-        .unwrap(),
-        Some(1)
-    );
-    assert_eq!(
-        db.save_service_config(&[("theme".into(), "light".into())], 0)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        db.save_service_config(&[("router_host".into(), "x".into())], 1)
-            .unwrap_err()
-            .to_string(),
-        rusqlite::Error::InvalidQuery.to_string(),
-        "device keys are rejected by the service writer"
-    );
+    let mut config = ServiceConfig::test_defaults();
+    config.theme = "dark".into();
+    config.probe_interval_secs = 120;
+    assert_eq!(db.save_service_config(&config).unwrap(), Some(1));
+    config.theme = "light".into();
+    assert_eq!(db.save_service_config(&config).unwrap(), None);
     let cipher = SecretCipher::from_bytes([17; 32]);
     let secret = encrypt(&cipher, &db, "device/A", b"password-a");
     assert_eq!(
@@ -381,6 +364,10 @@ fn service_config_revision_is_independent_of_device_revisions() {
     let stored = db.get_all_config().unwrap();
     assert_eq!(stored.get("config_revision").map(String::as_str), Some("1"));
     assert_eq!(stored.get("theme").map(String::as_str), Some("dark"));
+    assert_eq!(stored["probe_interval_secs"], "120");
+    assert!(!stored.contains_key("server_port"));
+    assert!(!stored.contains_key("allow_insecure_router_http"));
+    assert!(!stored.contains_key("router_host"));
 }
 
 #[test]
@@ -594,7 +581,7 @@ fn restart_of_a_two_device_database_does_not_reimport_legacy_state() {
     env.legacy_connection_intent = true;
     env.router_host = "198.51.100.9".into();
     env.router_password = "must-not-reload".into();
-    ConfigStore::load(&db, &env, &cipher).unwrap();
+    ServiceConfig::load(&db, &env, &cipher).unwrap();
 
     let runtime = db
         .list_managed_runtime_devices(true, &db.instance_id().unwrap(), &cipher)
