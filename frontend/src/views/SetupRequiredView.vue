@@ -9,7 +9,8 @@ import { normalizeSetupUsername } from '@/utils/setupUsername';
 
 const auth = useAuthStore();
 const router = useRouter();
-const setupCommand = 'docker compose exec backend routerview-backend admin setup-token';
+const development = import.meta.env.DEV;
+const setupCommand = development ? 'just token' : 'sh deploy.sh token';
 const token = ref('');
 const username = ref('admin');
 const password = ref('');
@@ -92,7 +93,7 @@ onUnmounted(clearSecrets);
     icon="user-plus"
   >
     <div class="token-command">
-      <span>在部署主机执行</span>
+      <span>{{ development ? '在另一个开发终端执行' : '在部署主机的项目目录执行' }}</span>
       <div class="command-row">
         <code>{{ setupCommand }}</code>
         <button

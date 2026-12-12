@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import SetupRequiredView from './SetupRequiredView.vue';
@@ -69,9 +69,14 @@ describe('SetupRequiredView', () => {
     Object.assign(navigator, { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
   });
 
-  it('shows and copies the online Compose token command', async () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each([
+    [true, 'just token'],
+    [false, 'sh deploy.sh token'],
+  ] as const)('shows and copies the token command for DEV=%s', async (development, command) => {
+    vi.stubEnv('DEV', development);
     const wrapper = mountView();
-    const command = 'docker compose exec backend routerview-backend admin setup-token';
 
     expect(wrapper.text()).toContain(command);
     await wrapper.get('button[aria-label="复制令牌命令"]').trigger('click');
