@@ -460,14 +460,8 @@ async fn shutdown_websocket_sessions(
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
+    // A closed sender also ends the wait.
+    let _ = shutdown.wait_for(|stopping| *stopping).await;
 }
 
 async fn wait_for_either_shutdown(

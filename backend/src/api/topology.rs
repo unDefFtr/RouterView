@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::{extract::State, http::StatusCode, Json};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 
 use crate::api::managed_devices::readiness_state;
 use crate::api::workspaces::{
-    decode_cursor_with_prefix, encode_cursor_with_prefix, workspace_path_id,
+    decode_cursor_with_prefix, deserialize_nullable, encode_cursor_with_prefix, non_null_patch,
+    page_limit, uuid_path_id, workspace_path_id,
 };
 use crate::db::{
     AssetPage, AssetUpdate, GraphAssetRef, GraphSnapshot, LayoutPosition, LayoutUpdate,
@@ -23,10 +23,6 @@ use crate::error::{
 };
 use crate::state::AppState;
 
-/// Deadline shared by every bounded topology read. The wrapping HTTP handler
-/// races it and the database helper checks it between stages.
-const TOPOLOGY_QUERY_DEADLINE: Duration = Duration::from_secs(10);
-
 /// Cursor schemes. Distinct prefixes make another endpoint's cursor invalid
 /// instead of silently reinterpreted, matching the ADR's foreign-scheme rule.
 const ASSET_CURSOR_PREFIX: &str = "wa1:";
@@ -36,69 +32,16 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn uuid_path_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, AppError> {
-    if raw.len() > 64 || uuid::Uuid::parse_str(raw).is_err() {
-        return Err(AppError::InvalidRequest {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_path",
-            message: format!("{field} must be a UUID"),
-        });
-    }
-    Ok(raw)
-}
-
-fn page_limit(
-    raw: Option<usize>,
-    default: usize,
-    maximum: usize,
-    field: &str,
-) -> Result<usize, AppError> {
-    match raw {
-        None => Ok(default),
-        Some(limit) if (1..=maximum).contains(&limit) => Ok(limit),
-        Some(_) => Err(AppError::InvalidData(format!(
-            "{field} must be between 1 and {maximum}"
-        ))),
-    }
-}
-
-fn asset_cursor_cursor(raw: Option<String>) -> Result<Option<String>, AppError> {
-    raw.map(|raw| decode_cursor_with_prefix(ASSET_CURSOR_PREFIX, &raw))
+fn decode_cursor(prefix: &str, raw: Option<&str>) -> Result<Option<String>, AppError> {
+    raw.map(|cursor| decode_cursor_with_prefix(prefix, cursor))
         .transpose()
 }
 
-fn port_cursor_cursor(raw: Option<String>) -> Result<Option<String>, AppError> {
-    raw.map(|raw| decode_cursor_with_prefix(PORT_CURSOR_PREFIX, &raw))
-        .transpose()
-}
-
-/// Distinguishes an omitted field (`None`) from an explicit null
-/// (`Some(None)`); serde's own `Option` handling collapses both to `None`.
-fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-/// Presence-only capture for fields a manual link request must never carry.
-/// An explicit null still counts as carrying the field.
-fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Value::deserialize(deserializer).map(Some)
-}
-
-fn required_string(value: Option<Option<String>>, field: &str) -> Result<Option<String>, AppError> {
-    match value {
-        None => Ok(None),
-        Some(None) => Err(AppError::InvalidData(format!(
-            "{field} must not be null; omit it to keep the stored value"
-        ))),
-        Some(Some(value)) => Ok(Some(value)),
-    }
+/// A manual link cannot supply observed fields, even as explicit nulls.
+fn deserialize_present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<IgnoredAny>, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(Some)
 }
 
 fn optional_enum(value: Option<Option<String>>, field: &str) -> Result<Option<String>, AppError> {
@@ -109,20 +52,18 @@ fn optional_enum(value: Option<Option<String>>, field: &str) -> Result<Option<St
     }
 }
 
-fn reject_observed_link_fields(fields: &[(&str, &Option<Value>)]) -> Result<(), AppError> {
-    let present = fields
+fn reject_observed_link_fields(fields: &[(&str, &Option<IgnoredAny>)]) -> Result<(), AppError> {
+    let present: Vec<_> = fields
         .iter()
-        .filter(|(_, value)| value.is_some())
-        .map(|(field, _)| *field)
-        .collect::<Vec<_>>();
+        .filter_map(|(name, value)| value.map(|_| *name))
+        .collect();
     if present.is_empty() {
-        Ok(())
-    } else {
-        Err(AppError::InvalidData(format!(
-            "manual links cannot carry {}; provenance is always manual",
-            present.join(", ")
-        )))
+        return Ok(());
     }
+    Err(AppError::InvalidData(format!(
+        "manual links cannot carry {}; provenance is always manual",
+        present.join(", ")
+    )))
 }
 
 // ── Payloads ─────────────────────────────────────────────────────────
@@ -533,15 +474,15 @@ pub struct CreateLinkRequest {
     #[serde(default)]
     notes: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    provenance: Option<Value>,
+    provenance: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    confidence: Option<Value>,
+    confidence: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    evidence: Option<Value>,
+    evidence: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    first_seen_at_ms: Option<Value>,
+    first_seen_at_ms: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    last_seen_at_ms: Option<Value>,
+    last_seen_at_ms: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -560,15 +501,15 @@ pub struct UpdateLinkRequest {
     #[serde(default, deserialize_with = "deserialize_nullable")]
     notes: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    provenance: Option<Value>,
+    provenance: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    confidence: Option<Value>,
+    confidence: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    evidence: Option<Value>,
+    evidence: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    first_seen_at_ms: Option<Value>,
+    first_seen_at_ms: Option<IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    last_seen_at_ms: Option<Value>,
+    last_seen_at_ms: Option<IgnoredAny>,
     expected_revision: u64,
 }
 
@@ -598,51 +539,6 @@ pub struct LayoutWriteRequest {
 
 // ── Read control ─────────────────────────────────────────────────────
 
-struct CancellationGuard {
-    cancelled: Arc<AtomicBool>,
-    armed: bool,
-}
-
-impl CancellationGuard {
-    fn new(cancelled: Arc<AtomicBool>) -> Self {
-        Self {
-            cancelled,
-            armed: true,
-        }
-    }
-
-    fn cancel(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.armed = false;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancellationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-async fn wait_for_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-    }
-}
-
-/// Runs one bounded topology read under the dedicated semaphore and deadline.
-/// The blocking closure keeps its permit until the query actually stops, even
-/// when the HTTP waiter is cancelled, so permit accounting cannot leak.
 pub(crate) async fn run_topology_read<T, E, F>(
     state: &Arc<AppState>,
     operation: F,
@@ -652,44 +548,16 @@ where
     E: Into<AppError> + Send + 'static,
     F: FnOnce(TopologyQueryControl) -> Result<T, E> + Send + 'static,
 {
-    let permit = state
-        .topology_query_limit
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::RateLimited {
-            retry_after_secs: 1,
-        })?;
-    let cancellation = Arc::new(AtomicBool::new(false));
-    let query_cancellation = cancellation.clone();
-    let mut cancellation_guard = CancellationGuard::new(cancellation);
-    let deadline_at = Instant::now() + TOPOLOGY_QUERY_DEADLINE;
-    let shutdown_rx = state.shutdown_tx.subscribe();
-    let query_task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        operation(TopologyQueryControl::with_deadline(
-            query_cancellation,
-            deadline_at,
-        ))
-    });
-    tokio::pin!(query_task);
-    let query_deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline_at));
-    tokio::pin!(query_deadline);
-    let query_result = tokio::select! {
-        result = &mut query_task => result,
-        () = wait_for_shutdown(shutdown_rx) => {
-            cancellation_guard.cancel();
-            return Err(topology_query_cancelled());
-        }
-        () = &mut query_deadline => {
-            cancellation_guard.cancel();
-            return Err(topology_query_timeout());
-        }
-    };
-    cancellation_guard.disarm();
-    let value = query_result
-        .map_err(|error| AppError::Internal(format!("topology query task failed: {error}")))?
-        .map_err(Into::into)?;
-    Ok(value)
+    super::run_bounded_read(
+        &state.topology_query_limit,
+        state.shutdown_tx.subscribe(),
+        topology_query_cancelled,
+        topology_query_timeout,
+        move |flag, deadline| {
+            operation(TopologyQueryControl::with_deadline(flag, deadline)).map_err(Into::into)
+        },
+    )
+    .await
 }
 
 // ── Snapshot ─────────────────────────────────────────────────────────
@@ -713,7 +581,7 @@ pub async fn topology_snapshot(
         MAX_SNAPSHOT_LINKS_PAGE,
         "link_limit",
     )?;
-    let after_asset_id = asset_cursor_cursor(query.cursor.clone())?;
+    let after_asset_id = decode_cursor(ASSET_CURSOR_PREFIX, query.cursor.as_deref())?;
     let traffic_db = state.traffic_db.clone();
     let workspace = workspace_id.to_string();
     let snapshot = run_topology_read(&state, move |control| {
@@ -749,7 +617,7 @@ pub async fn list_assets(
         MAX_SNAPSHOT_ASSETS_PAGE,
         "limit",
     )?;
-    let after_asset_id = asset_cursor_cursor(query.cursor.clone())?;
+    let after_asset_id = decode_cursor(ASSET_CURSOR_PREFIX, query.cursor.as_deref())?;
     let traffic_db = state.traffic_db.clone();
     let workspace = workspace_id.to_string();
     let page: AssetPage = run_topology_read(&state, move |control| {
@@ -809,8 +677,8 @@ pub async fn update_asset(
 ) -> Result<Json<AssetPayload>, AppError> {
     let workspace_id = workspace_path_id(&workspace_id)?;
     let asset_id = uuid_path_id(&asset_id, "asset_id")?;
-    let kind = required_string(body.kind, "kind")?;
-    let name = required_string(body.name, "name")?;
+    let kind = non_null_patch(body.kind, "kind")?;
+    let name = non_null_patch(body.name, "name")?;
     let update = AssetUpdate {
         kind: kind.as_deref(),
         name: name.as_deref(),
@@ -858,7 +726,7 @@ pub async fn list_ports(
     let workspace_id = workspace_path_id(&workspace_id)?;
     let asset_id = uuid_path_id(&asset_id, "asset_id")?;
     let limit = page_limit(query.limit, DEFAULT_PORTS_PAGE, MAX_PORTS_PAGE, "limit")?;
-    let after_port_id = port_cursor_cursor(query.cursor.clone())?;
+    let after_port_id = decode_cursor(PORT_CURSOR_PREFIX, query.cursor.as_deref())?;
     let traffic_db = state.traffic_db.clone();
     let workspace = workspace_id.to_string();
     let asset = asset_id.to_string();
@@ -914,8 +782,8 @@ pub async fn update_port(
     let workspace_id = workspace_path_id(&workspace_id)?;
     let asset_id = uuid_path_id(&asset_id, "asset_id")?;
     let port_id = uuid_path_id(&port_id, "port_id")?;
-    let label = required_string(body.label, "label")?;
-    let medium = required_string(body.medium, "medium")?;
+    let label = non_null_patch(body.label, "label")?;
+    let medium = non_null_patch(body.medium, "medium")?;
     let update = PortUpdate {
         label: label.as_deref(),
         medium: medium.as_deref(),
@@ -953,19 +821,6 @@ fn endpoint_from_request(request: LinkEndpointRequest) -> LinkEndpoint {
     LinkEndpoint {
         asset_id: request.asset_id,
         port_id: request.port_id,
-    }
-}
-
-fn optional_endpoint(
-    value: Option<Option<LinkEndpointRequest>>,
-    field: &str,
-) -> Result<Option<LinkEndpoint>, AppError> {
-    match value {
-        None => Ok(None),
-        Some(None) => Err(AppError::InvalidData(format!(
-            "{field} must not be null; omit it to keep the stored value"
-        ))),
-        Some(Some(request)) => Ok(Some(endpoint_from_request(request))),
     }
 }
 
@@ -1016,10 +871,10 @@ pub async fn update_link(
         ("first_seen_at_ms", &body.first_seen_at_ms),
         ("last_seen_at_ms", &body.last_seen_at_ms),
     ])?;
-    let source = optional_endpoint(body.source, "source")?;
-    let target = optional_endpoint(body.target, "target")?;
-    let relation = required_string(body.relation, "relation")?;
-    let layer = required_string(body.layer, "layer")?;
+    let source = non_null_patch(body.source, "source")?.map(endpoint_from_request);
+    let target = non_null_patch(body.target, "target")?.map(endpoint_from_request);
+    let relation = non_null_patch(body.relation, "relation")?;
+    let layer = non_null_patch(body.layer, "layer")?;
     let update = LinkUpdate {
         source: source.as_ref(),
         target: target.as_ref(),

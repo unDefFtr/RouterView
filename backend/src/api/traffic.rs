@@ -1,8 +1,4 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
@@ -18,7 +14,6 @@ use crate::state::AppState;
 const DEFAULT_MAX_POINTS: usize = 1_200;
 const MAX_POINTS: usize = 5_000;
 const MAX_RANGE_MS: i64 = 90 * 86_400 * 1_000;
-const TRAFFIC_QUERY_DEADLINE: Duration = Duration::from_secs(10);
 
 fn default_max_points() -> usize {
     DEFAULT_MAX_POINTS
@@ -144,48 +139,14 @@ pub struct TrafficResponse {
 pub async fn list_traffic_routers(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TrafficRouterSourcesResponse>, AppError> {
-    let permit = state
-        .traffic_query_limit
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::RateLimited {
-            retry_after_secs: 1,
-        })?;
-    let traffic_db = state.traffic_db.clone();
-    let cancellation = Arc::new(AtomicBool::new(false));
-    let query_cancellation = cancellation.clone();
-    let mut cancellation_guard = TrafficQueryCancellationGuard::new(cancellation);
-    let query_deadline_at = Instant::now() + TRAFFIC_QUERY_DEADLINE;
-    let shutdown_rx = state.shutdown_tx.subscribe();
-    let query_task = spawn_blocking_with_permit(permit, move || {
-        traffic_db
-            .traffic_router_sources_cancellable(TrafficQueryControl::with_deadline(
-                query_cancellation,
-                query_deadline_at,
-            ))
+    let db = state.traffic_db.clone();
+    run_traffic_read(&state, move |control| {
+        db.traffic_router_sources_cancellable(control)
             .map(build_traffic_router_sources_response)
             .map_err(map_database_error)
-    });
-    tokio::pin!(query_task);
-    let query_deadline =
-        tokio::time::sleep_until(tokio::time::Instant::from_std(query_deadline_at));
-    tokio::pin!(query_deadline);
-    let query_result = tokio::select! {
-        result = &mut query_task => result,
-        () = wait_for_traffic_query_shutdown(shutdown_rx) => {
-            cancellation_guard.cancel();
-            return Err(traffic_query_unavailable());
-        }
-        () = &mut query_deadline => {
-            cancellation_guard.cancel();
-            return Err(traffic_query_timed_out());
-        }
-    };
-    cancellation_guard.disarm();
-    let response = query_result.map_err(|error| {
-        AppError::Internal(format!("traffic router query task failed: {error}"))
-    })??;
-    Ok(Json(response))
+    })
+    .await
+    .map(Json)
 }
 
 /// Query exact and estimated traffic history for one interface.
@@ -238,155 +199,78 @@ pub async fn query_traffic(
             message: "router_id must contain between 1 and 64 bytes".into(),
         });
     }
-    let router_id = router_id.to_string();
-
-    let permit = state
-        .traffic_query_limit
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::RateLimited {
-            retry_after_secs: 1,
-        })?;
     let traffic_db = state.traffic_db.clone();
-    let wan_name = wan_name.map(str::to_string);
-    let interface_id = interface_id.map(str::to_string);
-    let start = params.start;
-    let end = params.end;
-    let max_points = params.max_points;
-    let cancellation = Arc::new(AtomicBool::new(false));
-    let query_cancellation = cancellation.clone();
-    let mut cancellation_guard = TrafficQueryCancellationGuard::new(cancellation);
-    let query_deadline_at = Instant::now() + TRAFFIC_QUERY_DEADLINE;
-    let shutdown_rx = state.shutdown_tx.subscribe();
-    let query_task =
-        spawn_blocking_with_permit(permit, move || -> Result<TrafficResponse, AppError> {
-            let selector = match (interface_id.as_deref(), wan_name.as_deref()) {
-                (Some(interface_id), None) => TrafficInterfaceSelector::InterfaceKey(interface_id),
-                (None, Some(wan_name)) => TrafficInterfaceSelector::WanName(wan_name),
-                (None, None) => TrafficInterfaceSelector::Aggregate,
-                (Some(_), Some(_)) => unreachable!("selectors were validated before dispatch"),
-            };
-            match traffic_db
-                .query_traffic_history_cancellable(
-                    &TrafficHistoryRequest {
-                        router_id: &router_id,
-                        selector,
-                        from_ms: start,
-                        to_ms: end,
-                        max_points,
-                    },
-                    TrafficQueryControl::with_deadline(query_cancellation, query_deadline_at),
-                )
-                .map_err(map_database_error)?
-            {
-                TrafficHistoryLookup::RouterNotFound => {
-                    let message = format!("selected router '{router_id}' has no traffic history");
-                    Err(traffic_not_found(message))
-                }
-                TrafficHistoryLookup::AmbiguousInterface => Err(AppError::InvalidRequest {
-                    status: StatusCode::CONFLICT,
-                    code: "traffic_interface_ambiguous",
-                    message: format!(
-                        "WAN interface name '{}' matches multiple interfaces; use interface_id",
-                        wan_name.as_deref().unwrap_or_default()
-                    ),
-                }),
-                TrafficHistoryLookup::InterfaceNotFound => {
-                    let message = if let Some(interface_id) = interface_id.as_deref() {
-                        format!("interface '{interface_id}' has no traffic history")
-                    } else if let Some(name) = wan_name.as_deref() {
-                        format!("WAN interface '{name}' has no traffic history")
-                    } else {
-                        "aggregate traffic history has not been initialized".into()
-                    };
-                    Err(traffic_not_found(message))
-                }
-                TrafficHistoryLookup::Found(snapshot) => {
-                    let TrafficHistorySnapshot {
-                        router,
-                        interface,
-                        wan_interfaces,
-                        result,
-                    } = *snapshot;
-                    build_traffic_response(router, interface, wan_interfaces, result)
-                }
+    run_traffic_read(&state, move |control| {
+        let router_id = params.router_id.trim();
+        let wan_name = params.wan_name.as_deref().map(str::trim);
+        let interface_id = params.interface_id.as_deref().map(str::trim);
+        let selector = match (interface_id, wan_name) {
+            (Some(interface_id), None) => TrafficInterfaceSelector::InterfaceKey(interface_id),
+            (None, Some(wan_name)) => TrafficInterfaceSelector::WanName(wan_name),
+            (None, None) => TrafficInterfaceSelector::Aggregate,
+            (Some(_), Some(_)) => unreachable!("selectors were validated before dispatch"),
+        };
+        match traffic_db
+            .query_traffic_history_cancellable(
+                &TrafficHistoryRequest {
+                    router_id,
+                    selector,
+                    from_ms: params.start,
+                    to_ms: params.end,
+                    max_points: params.max_points,
+                },
+                control,
+            )
+            .map_err(map_database_error)?
+        {
+            TrafficHistoryLookup::RouterNotFound => {
+                let message = format!("selected router '{router_id}' has no traffic history");
+                Err(traffic_not_found(message))
             }
-        });
-    tokio::pin!(query_task);
-    let query_deadline =
-        tokio::time::sleep_until(tokio::time::Instant::from_std(query_deadline_at));
-    tokio::pin!(query_deadline);
-    let query_result = tokio::select! {
-        result = &mut query_task => result,
-        () = wait_for_traffic_query_shutdown(shutdown_rx) => {
-            cancellation_guard.cancel();
-            return Err(traffic_query_unavailable());
+            TrafficHistoryLookup::AmbiguousInterface => Err(AppError::InvalidRequest {
+                status: StatusCode::CONFLICT,
+                code: "traffic_interface_ambiguous",
+                message: format!(
+                    "WAN interface name '{}' matches multiple interfaces; use interface_id",
+                    wan_name.unwrap_or_default()
+                ),
+            }),
+            TrafficHistoryLookup::InterfaceNotFound => {
+                let message = if let Some(interface_id) = interface_id {
+                    format!("interface '{interface_id}' has no traffic history")
+                } else if let Some(name) = wan_name {
+                    format!("WAN interface '{name}' has no traffic history")
+                } else {
+                    "aggregate traffic history has not been initialized".into()
+                };
+                Err(traffic_not_found(message))
+            }
+            TrafficHistoryLookup::Found(snapshot) => {
+                let TrafficHistorySnapshot {
+                    router,
+                    interface,
+                    wan_interfaces,
+                    result,
+                } = *snapshot;
+                build_traffic_response(router, interface, wan_interfaces, result)
+            }
         }
-        () = &mut query_deadline => {
-            cancellation_guard.cancel();
-            return Err(traffic_query_timed_out());
-        }
-    };
-    cancellation_guard.disarm();
-    let response = query_result
-        .map_err(|error| AppError::Internal(format!("traffic query task failed: {error}")))??;
-
-    Ok(Json(response))
-}
-
-struct TrafficQueryCancellationGuard {
-    cancelled: Arc<AtomicBool>,
-    armed: bool,
-}
-
-impl TrafficQueryCancellationGuard {
-    fn new(cancelled: Arc<AtomicBool>) -> Self {
-        Self {
-            cancelled,
-            armed: true,
-        }
-    }
-
-    fn cancel(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.armed = false;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-impl Drop for TrafficQueryCancellationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-async fn wait_for_traffic_query_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-    }
-}
-
-async fn spawn_blocking_with_permit<F, T>(
-    permit: tokio::sync::OwnedSemaphorePermit,
-    task: F,
-) -> Result<T, tokio::task::JoinError>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        task()
     })
+    .await
+    .map(Json)
+}
+
+async fn run_traffic_read<T: Send + 'static>(
+    state: &AppState,
+    read: impl FnOnce(TrafficQueryControl) -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    super::run_bounded_read(
+        &state.traffic_query_limit,
+        state.shutdown_tx.subscribe(),
+        traffic_query_unavailable,
+        traffic_query_timed_out,
+        move |flag, deadline| read(TrafficQueryControl::with_deadline(flag, deadline)),
+    )
     .await
 }
 
@@ -570,7 +454,7 @@ fn traffic_query_timed_out() -> AppError {
         code: "traffic_query_timeout",
         message: format!(
             "Traffic query exceeded the {} second processing limit",
-            TRAFFIC_QUERY_DEADLINE.as_secs()
+            super::QUERY_DEADLINE.as_secs()
         ),
     }
 }
@@ -599,61 +483,34 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_query_keeps_permit_after_waiter_is_cancelled() {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        let waiter = tokio::spawn(spawn_blocking_with_permit(permit, move || {
-            let _ = started_tx.send(());
-            release_rx.recv().unwrap();
-        }));
-        started_rx.await.unwrap();
+        let limit = semaphore.clone();
+        let waiter = tokio::spawn(async move {
+            crate::api::run_bounded_read(
+                &limit,
+                shutdown_rx,
+                traffic_query_unavailable,
+                traffic_query_timed_out,
+                move |flag, _| {
+                    started_tx.send(flag).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+            .await
+        });
+        let cancelled = started_rx.await.unwrap();
         waiter.abort();
         let _ = waiter.await;
-
-        let permit_was_held = semaphore.clone().try_acquire_owned().is_err();
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(semaphore.try_acquire().is_err());
         release_tx.send(()).unwrap();
-        let reacquired = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if let Ok(permit) = semaphore.clone().try_acquire_owned() {
-                    break permit;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(reacquired);
-
-        assert!(permit_was_held);
-    }
-
-    #[test]
-    fn cancellation_guard_only_cancels_an_unfinished_query() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        {
-            let _guard = TrafficQueryCancellationGuard::new(cancelled.clone());
-        }
-        assert!(cancelled.load(Ordering::Relaxed));
-
-        let completed = Arc::new(AtomicBool::new(false));
-        {
-            let mut guard = TrafficQueryCancellationGuard::new(completed.clone());
-            guard.disarm();
-        }
-        assert!(!completed.load(Ordering::Relaxed));
-    }
-
-    #[tokio::test]
-    async fn traffic_query_shutdown_waiter_observes_an_existing_signal() {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        shutdown_tx.send_replace(true);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            wait_for_traffic_query_shutdown(shutdown_rx),
-        )
-        .await
-        .unwrap();
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), semaphore.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

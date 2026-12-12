@@ -106,14 +106,6 @@ fn map_topology_error(error: TopologyError) -> WorkspaceError {
     }
 }
 
-fn aliased_workspace_columns(alias: &str) -> String {
-    WORKSPACE_COLUMNS
-        .split(", ")
-        .map(|column| format!("{alias}.{column}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<Workspace> {
     let revision: i64 = row.get(3)?;
     Ok(Workspace {
@@ -127,7 +119,7 @@ fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<Workspace> {
 }
 
 const WORKSPACE_COLUMNS: &str =
-    "workspace_id, name, description, revision, created_at_ms, updated_at_ms";
+    "w.workspace_id, w.name, w.description, w.revision, w.created_at_ms, w.updated_at_ms";
 
 fn internal_workspace_id(conn: &Connection, workspace_id: &str) -> WorkspaceResult<Option<i64>> {
     Ok(conn
@@ -187,7 +179,7 @@ fn load_workspace_by_id(
 ) -> WorkspaceResult<Option<Workspace>> {
     Ok(tx
         .query_row(
-            &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE id = ?1"),
+            &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces w WHERE id = ?1"),
             [internal_id],
             workspace_from_row,
         )
@@ -239,7 +231,7 @@ impl TrafficDb {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(conn
             .query_row(
-                &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE workspace_id = ?1"),
+                &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces w WHERE workspace_id = ?1"),
                 [workspace_id],
                 workspace_from_row,
             )
@@ -252,7 +244,7 @@ impl TrafficDb {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut statement = conn.prepare(&format!(
-            "SELECT {WORKSPACE_COLUMNS} FROM workspaces
+            "SELECT {WORKSPACE_COLUMNS} FROM workspaces w
              ORDER BY name COLLATE NOCASE, id
              LIMIT ?1"
         ))?;
@@ -268,7 +260,7 @@ impl TrafficDb {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut statement = conn.prepare(&format!(
-            "SELECT {}, (SELECT COUNT(*) FROM workspace_devices wd
+            "SELECT {WORKSPACE_COLUMNS}, (SELECT COUNT(*) FROM workspace_devices wd
                           WHERE wd.workspace_id = w.id),
                     (SELECT COUNT(*) FROM workspace_devices wd
                      JOIN network_assets a ON a.router_id = wd.router_id
@@ -278,14 +270,13 @@ impl TrafficDb {
                      WHERE a.workspace_id = w.id AND a.router_id IS NULL)
              FROM workspaces w
              ORDER BY w.name COLLATE NOCASE, w.id
-             LIMIT ?1",
-            aliased_workspace_columns("w")
+             LIMIT ?1"
         ))?;
         let rows = statement.query_map([MAX_WORKSPACES], |row| {
             Ok(WorkspaceSummary {
                 workspace: workspace_from_row(row)?,
-                device_count: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-                asset_count: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                device_count: row.get(6)?,
+                asset_count: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -299,10 +290,9 @@ impl TrafficDb {
         Ok(conn
             .query_row(
                 &format!(
-                    "SELECT {} FROM workspaces w
+                    "SELECT {WORKSPACE_COLUMNS} FROM workspaces w
                      JOIN workspace_defaults d ON d.workspace_id = w.id
                      WHERE d.id = 1",
-                    aliased_workspace_columns("w")
                 ),
                 [],
                 workspace_from_row,
@@ -421,14 +411,7 @@ impl TrafficDb {
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let internal_id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM workspaces WHERE workspace_id = ?1",
-                [workspace_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(internal_id) = internal_id else {
+        let Some(internal_id) = internal_workspace_id(&conn, workspace_id)? else {
             return Err(WorkspaceError::NotFound(workspace_id.to_string()));
         };
         let count: i64 = conn.query_row(
@@ -461,11 +444,10 @@ impl TrafficDb {
         Ok(conn
             .query_row(
                 &format!(
-                    "SELECT {} FROM workspaces w
+                    "SELECT {WORKSPACE_COLUMNS} FROM workspaces w
                      JOIN workspace_devices wd ON wd.workspace_id = w.id
                      JOIN routers r ON r.id = wd.router_id
                      WHERE r.internal_uuid = ?1",
-                    aliased_workspace_columns("w")
                 ),
                 [device_id],
                 workspace_from_row,

@@ -56,9 +56,6 @@ pub(crate) fn decode_cursor_with_prefix(prefix: &str, raw: &str) -> Result<Strin
         return Err(invalid());
     }
     let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
-    if bytes.is_empty() {
-        return Err(invalid());
-    }
     String::from_utf8(bytes).map_err(|_| invalid())
 }
 
@@ -67,11 +64,15 @@ pub(crate) fn decode_cursor_with_prefix(prefix: &str, raw: &str) -> Result<Strin
 /// syntactically valid but unknown id stays 404. Device identifiers are
 /// deliberately not constrained here because legacy device ids are not UUIDs.
 pub(crate) fn workspace_path_id(raw: &str) -> Result<&str, AppError> {
+    uuid_path_id(raw, "workspace_id")
+}
+
+pub(super) fn uuid_path_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, AppError> {
     if raw.len() > 64 || uuid::Uuid::parse_str(raw).is_err() {
         return Err(AppError::InvalidRequest {
             status: StatusCode::BAD_REQUEST,
             code: "invalid_path",
-            message: "workspace_id must be a UUID".into(),
+            message: format!("{field} must be a UUID"),
         });
     }
     Ok(raw)
@@ -151,11 +152,27 @@ pub async fn get_workspace(
 
 /// Distinguishes an omitted field (`None`) from an explicit null
 /// (`Some(None)`); serde's own `Option` handling collapses both to `None`.
-fn deserialize_nullable<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+pub(super) fn deserialize_nullable<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<String>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+pub(super) fn non_null_patch<T>(
+    value: Option<Option<T>>,
+    field: &str,
+) -> Result<Option<T>, AppError> {
+    match value {
+        None => Ok(None),
+        Some(None) => Err(AppError::InvalidData(format!(
+            "{field} must not be null; omit it to keep the stored value"
+        ))),
+        Some(Some(value)) => Ok(Some(value)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,15 +194,7 @@ pub async fn update_workspace(
     ApiJson(body): ApiJson<UpdateWorkspaceRequest>,
 ) -> Result<Json<Value>, AppError> {
     let workspace_id = workspace_path_id(&workspace_id)?;
-    let name = match body.name {
-        None => None,
-        Some(None) => {
-            return Err(AppError::InvalidData(
-                "name must not be null; omit it to keep the stored value".into(),
-            ))
-        }
-        Some(Some(name)) => Some(name),
-    };
+    let name = non_null_patch(body.name, "name")?;
     let update = WorkspaceMetadataUpdate {
         name: name.as_deref(),
         description: body.description.as_ref().map(|value| value.as_deref()),
@@ -225,12 +234,17 @@ pub struct WorkspaceDeviceQuery {
     cursor: Option<String>,
 }
 
-fn page_limit(query: &WorkspaceDeviceQuery) -> Result<usize, AppError> {
-    match query.limit {
-        None => Ok(DEFAULT_WORKSPACE_DEVICES_PAGE),
-        Some(limit) if (1..=MAX_WORKSPACE_DEVICES_PAGE).contains(&limit) => Ok(limit),
+pub(super) fn page_limit(
+    raw: Option<usize>,
+    default: usize,
+    maximum: usize,
+    field: &str,
+) -> Result<usize, AppError> {
+    match raw {
+        None => Ok(default),
+        Some(limit) if (1..=maximum).contains(&limit) => Ok(limit),
         Some(_) => Err(AppError::InvalidData(format!(
-            "limit must be between 1 and {MAX_WORKSPACE_DEVICES_PAGE}"
+            "{field} must be between 1 and {maximum}"
         ))),
     }
 }
@@ -242,7 +256,12 @@ pub async fn list_workspace_devices(
     ApiQuery(query): ApiQuery<WorkspaceDeviceQuery>,
 ) -> Result<Json<Value>, AppError> {
     let workspace_id = workspace_path_id(&workspace_id)?;
-    let limit = page_limit(&query)?;
+    let limit = page_limit(
+        query.limit,
+        DEFAULT_WORKSPACE_DEVICES_PAGE,
+        MAX_WORKSPACE_DEVICES_PAGE,
+        "limit",
+    )?;
     let after_device_id = query.cursor.as_deref().map(decode_cursor).transpose()?;
     let traffic_db = state.traffic_db.clone();
     let workspace = workspace_id.to_string();
