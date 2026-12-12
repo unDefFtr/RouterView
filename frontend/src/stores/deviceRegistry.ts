@@ -9,13 +9,6 @@ import {
 
 export type RegistryLoadState = 'idle' | 'loading' | 'ready' | 'error';
 
-export type SelectionState =
-  | 'loading'
-  | 'empty'
-  | 'selection_required'
-  | 'selected'
-  | 'error';
-
 /** Resolution of the device id carried by the current URL. */
 export type DeviceResolutionState =
   | 'idle'
@@ -38,14 +31,11 @@ const DEVICE_UNAVAILABLE_NOTICE = '受管设备不可用，请重新选择设备
 const DEVICE_LIST_MISSING_DEVICE = '设备列表尚未包含该设备，请重试';
 
 /**
- * Managed-device directory, the single explicit selection, and the resolution
- * of the device id in the URL. This store is the only source of device scope:
- * it never writes a route from the selection. The sole implicit selection is
- * the sole-device bootstrap that preserves the single-device dashboard.
+ * Managed-device directory and resolution of the device id in the URL.
+ * Device scope is derived exclusively from the resolved canonical route.
  */
 export const useDeviceRegistryStore = defineStore('device-registry', () => {
   const devices = ref<ManagedDeviceSummary[]>([]);
-  const selectedDeviceId = ref<string | null>(null);
   const state = ref<RegistryLoadState>('idle');
   const error = ref<string | null>(null);
 
@@ -54,9 +44,6 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
   const routeError = ref<string | null>(null);
   const removalNotice = ref<string | null>(null);
 
-  // Sole-device bootstrap is suppressed for the rest of the session once a
-  // device disappears, so a deletion never silently promotes another device.
-  const autoSelectionSuppressed = ref(false);
   let resolutionGeneration = 0;
   let loadController: AbortController | null = null;
   let activeLoad: Promise<boolean> | null = null;
@@ -66,16 +53,6 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
   const selectedDevice = computed(() => devices.value.find(
     device => device.device_id === selectedDeviceId.value,
   ) ?? null);
-
-  const selectionState = computed<SelectionState>(() => {
-    if (state.value === 'error') return 'error';
-    if (state.value !== 'ready') return 'loading';
-    if (devices.value.length === 0) return 'empty';
-    if (selectedDeviceId.value && managedIds.value.has(selectedDeviceId.value)) {
-      return 'selected';
-    }
-    return 'selection_required';
-  });
 
   /**
    * The resolved route state also reports a device that vanished from the
@@ -92,6 +69,10 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
     return routeResolution.value;
   });
 
+  const selectedDeviceId = computed(() => (
+    routeDeviceState.value === 'selected' ? routeDeviceId.value : null
+  ));
+
   async function runLoad(signal?: AbortSignal): Promise<boolean> {
     loadController?.abort();
     const controller = new AbortController();
@@ -107,24 +88,10 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
         .filter(device => device.lifecycle === 'managed');
       if (controller.signal.aborted) return false;
 
-      const previous = devices.value;
       devices.value = list;
-      for (const { device_id } of previous) {
-        if (managedIds.value.has(device_id)) continue;
-        autoSelectionSuppressed.value = true;
-        if (selectedDeviceId.value === device_id) {
-          selectedDeviceId.value = null;
-          removalNotice.value = DEVICE_UNAVAILABLE_NOTICE;
-        }
-        if (routeDeviceId.value === device_id) markRouteDeleted();
-      }
-
-      if (
-        selectedDeviceId.value === null
-        && !autoSelectionSuppressed.value
-        && list.length === 1
-      ) {
-        selectedDeviceId.value = list[0].device_id;
+      if (routeResolution.value === 'selected' && routeDeviceState.value === 'deleted') {
+        removalNotice.value = DEVICE_UNAVAILABLE_NOTICE;
+        markRouteDeleted();
       }
 
       state.value = 'ready';
@@ -153,27 +120,6 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
   }
 
   /**
-   * Joins the startup or route-guard load instead of aborting it. Only an
-   * explicit `load()` retries a failed directory read.
-   */
-  function ensureLoaded(): Promise<boolean> {
-    if (state.value === 'ready') return Promise.resolve(true);
-    if (state.value === 'error') return Promise.resolve(false);
-    if (activeLoad !== null) return activeLoad;
-    return load();
-  }
-
-  /**
-   * Classifies an unavailable device id. Nothing is selected, so an invalid
-   * URL can never leave another device live behind it.
-   */
-  function clearSelectionForInvalidRoute(notice?: string): void {
-    selectedDeviceId.value = null;
-    autoSelectionSuppressed.value = true;
-    if (notice !== undefined) removalNotice.value = notice;
-  }
-
-  /**
    * Resolves the device id carried by a canonical device route and selects it
    * when the managed directory contains it. Never writes a route.
    */
@@ -197,26 +143,24 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
 
     const generation = ++resolutionGeneration;
     routeDeviceId.value = deviceId;
-    routeResolution.value = 'resolving';
     routeError.value = null;
+    if (!options.force && state.value === 'ready' && managedIds.value.has(deviceId)) {
+      routeResolution.value = 'selected';
+      return 'selected';
+    }
+    routeResolution.value = 'resolving';
     const isCurrent = () => generation === resolutionGeneration
       && routeDeviceId.value === deviceId;
 
-    let loaded = options.force && state.value === 'error'
-      ? await load()
-      : await ensureLoaded();
+    // Refresh a missing ID once. It may have been registered since the cached read.
+    const loaded = await (activeLoad ?? load());
     if (!isCurrent()) return routeResolution.value;
-    // A wizard or a different session may have registered the device since the last read.
-    if (loaded && !managedIds.value.has(deviceId)) {
-      loaded = await load();
-      if (!isCurrent()) return routeResolution.value;
-    }
     if (!loaded) {
       routeError.value = error.value ?? '设备列表加载失败';
       routeResolution.value = 'error';
       return 'error';
     }
-    if (selectDevice(deviceId)) {
+    if (managedIds.value.has(deviceId)) {
       routeResolution.value = 'selected';
       return 'selected';
     }
@@ -227,7 +171,6 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
     } catch (caught: unknown) {
       if (!isCurrent()) return routeResolution.value;
       if (caught instanceof ApiError && caught.status === 404) {
-        clearSelectionForInvalidRoute();
         routeResolution.value = 'unknown';
         return 'unknown';
       }
@@ -236,7 +179,6 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
         && caught.status === 409
         && caught.detail.code === 'not_managed'
       ) {
-        clearSelectionForInvalidRoute();
         routeResolution.value = 'history_only';
         return 'history_only';
       }
@@ -247,7 +189,7 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
     if (!isCurrent()) return routeResolution.value;
 
     if (summary.lifecycle === 'deleted') {
-      clearSelectionForInvalidRoute(DEVICE_UNAVAILABLE_NOTICE);
+      removalNotice.value = DEVICE_UNAVAILABLE_NOTICE;
       routeResolution.value = 'deleted';
       return 'deleted';
     }
@@ -256,21 +198,8 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
       routeResolution.value = 'error';
       return 'error';
     }
-    clearSelectionForInvalidRoute();
     routeResolution.value = 'history_only';
     return 'history_only';
-  }
-
-  /** Accept only a known managed ID; unknown and history-only IDs are rejected. */
-  function selectDevice(deviceId: string | null): boolean {
-    if (deviceId === null) {
-      selectedDeviceId.value = null;
-      return true;
-    }
-    if (!managedIds.value.has(deviceId)) return false;
-    selectedDeviceId.value = deviceId;
-    removalNotice.value = null;
-    return true;
   }
 
   function markRouteDeleted(): void {
@@ -280,9 +209,7 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
   }
 
   function removeDevice(deviceId: string): void {
-    autoSelectionSuppressed.value = true;
     devices.value = devices.value.filter(device => device.device_id !== deviceId);
-    if (selectedDeviceId.value === deviceId) selectedDeviceId.value = null;
     if (routeDeviceId.value === deviceId) markRouteDeleted();
   }
 
@@ -299,12 +226,10 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
     loadController = null;
     clearRouteResolution();
     devices.value = [];
-    selectedDeviceId.value = null;
     state.value = 'idle';
     error.value = null;
     activeLoad = null;
     removalNotice.value = null;
-    autoSelectionSuppressed.value = false;
   }
 
   return {
@@ -314,17 +239,13 @@ export const useDeviceRegistryStore = defineStore('device-registry', () => {
     error,
     managedIds,
     selectedDevice,
-    selectionState,
     routeDeviceId,
     routeResolution,
     routeError,
     routeDeviceState,
     removalNotice,
-    autoSelectionSuppressed,
     load,
-    ensureLoaded,
     resolveDeviceRoute,
-    selectDevice,
     removeDevice,
     clearRouteResolution,
     clear,

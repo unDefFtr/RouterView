@@ -18,7 +18,6 @@ import {
   fetchTrafficRouters,
   type TrafficHistoryResponse,
   type TrafficHistorySelector,
-  type TrafficInterfaceMetadata,
   type TrafficRouterSource,
 } from '@/api/index';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
@@ -48,8 +47,6 @@ const error = ref<string | null>(null);
 const directoryLoading = ref(true);
 const directoryError = ref<string | null>(null);
 const routerSources = ref<TrafficRouterSource[]>([]);
-const selectedRouterId = ref<string | null>(null);
-const trafficInterfaces = ref<TrafficInterfaceMetadata[]>([]);
 const selectedInterfaceId = ref<string | null>(null);
 const exporting = ref(false);
 const exportError = ref<string | null>(null);
@@ -68,7 +65,6 @@ const gapCount = ref<number | null>(null);
 let directoryController: AbortController | null = null;
 let requestController: AbortController | null = null;
 let exportController: AbortController | null = null;
-let requestGeneration = 0;
 
 interface SelectOption {
   value: string;
@@ -81,16 +77,9 @@ interface TimeRangeBounds {
 }
 
 const selectedRouterSource = computed(() => routerSources.value.find(
-  source => source.router.id === selectedRouterId.value,
-) ?? null);
-const routerOptions = computed<SelectOption[]>(() => routerSources.value.map((source) => {
-  const router = source.router;
-  if (router.identity_source === 'legacy') {
-    return { value: router.id, label: '旧版迁移数据' };
-  }
-  const hardware = router.hardware_identity ? `（${router.hardware_identity}）` : '';
-  return { value: router.id, label: `${router.fallback_target}${hardware}` };
-}));
+  source => source.router.id === registry.selectedDeviceId,
+));
+const trafficInterfaces = computed(() => selectedRouterSource.value?.wan_interfaces ?? []);
 const interfaceOptions = computed<SelectOption[]>(() => {
   const nameCounts = new Map<string, number>();
   for (const candidate of trafficInterfaces.value) {
@@ -124,9 +113,7 @@ const customTimeValid = computed(() => {
 const exportDisabled = computed(() =>
   directoryLoading.value
   || directoryError.value !== null
-  || selectedRouterId.value === null
-  || routerSources.value.length === 0
-  || registry.selectionState !== 'selected'
+  || !selectedRouterSource.value
   || !customTimeValid.value
   || loading.value
   || exporting.value,
@@ -137,11 +124,9 @@ function formatOptionalByteCount(value: bigint | null): string {
 }
 
 function trafficSelector(): TrafficHistorySelector | undefined {
-  if (!selectedRouterId.value) return undefined;
-  if (selectedInterfaceId.value) {
-    return { routerId: selectedRouterId.value, interfaceId: selectedInterfaceId.value };
-  }
-  return { routerId: selectedRouterId.value };
+  const routerId = selectedRouterSource.value?.router.id;
+  if (!routerId) return undefined;
+  return selectedInterfaceId.value ? { routerId, interfaceId: selectedInterfaceId.value } : { routerId };
 }
 
 function resolveTimeRange(range: TimeRange | 'custom'): TimeRangeBounds | null {
@@ -157,7 +142,6 @@ function resolveTimeRange(range: TimeRange | 'custom'): TimeRangeBounds | null {
 }
 
 function cancelHistoryRequest(): void {
-  requestGeneration++;
   requestController?.abort();
   requestController = null;
   loading.value = false;
@@ -184,67 +168,10 @@ function resetHistoryData(): void {
   gapCount.value = null;
 }
 
-function applyRouterSource(source: TrafficRouterSource): void {
-  selectedRouterId.value = source.router.id;
-  trafficInterfaces.value = source.wan_interfaces;
-  const matchingInterfaces = selectedWan.value
-    ? source.wan_interfaces.filter(candidate => candidate.name === selectedWan.value)
-    : [];
-  selectedInterfaceId.value = matchingInterfaces.length === 1 ? matchingInterfaces[0].id : null;
-}
-
-function clearSelectedDevice(): void {
-  selectedRouterId.value = null;
-  trafficInterfaces.value = [];
-  selectedInterfaceId.value = null;
-  resetHistoryData();
-}
-
-/**
- * The traffic view is a single-device compatibility surface: it only ever
- * queries the registry's selected managed device. Zero devices and an
- * unresolved selection are explicit states with no implicit fallback.
- */
-function applySelection(): void {
-  const deviceId = registry.selectedDeviceId;
-  if (!deviceId) {
-    clearSelectedDevice();
-    return;
-  }
-  const source = routerSources.value.find(candidate => candidate.router.id === deviceId);
-  if (!source) {
-    clearSelectedDevice();
-    return;
-  }
-  applyRouterSource(source);
-  void loadHistory(selectedRange.value);
-}
-
 function currentSelectorKey(): string | null {
   const selector = trafficSelector();
   return selector ? trafficSelectorKey(selector) : null;
 }
-
-const deviceScopeNotice = computed(() => {
-  switch (registry.selectionState) {
-    case 'empty':
-      return '暂无受管设备，无法加载流量历史';
-    case 'selection_required':
-      return '检测到多台受管设备，请明确选择设备后再查看流量历史';
-    case 'error':
-      return '受管设备列表加载失败';
-    default:
-      break;
-  }
-  if (
-    registry.selectionState === 'selected'
-    && !directoryLoading.value
-    && selectedRouterId.value === null
-  ) {
-    return '所选设备尚无流量历史';
-  }
-  return null;
-});
 
 async function loadRouterDirectory(): Promise<void> {
   directoryController?.abort();
@@ -258,7 +185,6 @@ async function loadRouterDirectory(): Promise<void> {
     const response = await fetchTrafficRouters(controller.signal);
     if (controller.signal.aborted || directoryController !== controller) return;
     routerSources.value = response.routers;
-    applySelection();
   } catch (caught: unknown) {
     if (controller.signal.aborted || isAbortError(caught)) return;
     directoryError.value = '设备列表加载失败，请稍后重试';
@@ -280,26 +206,18 @@ async function loadHistory(range: TimeRange | 'custom'): Promise<void> {
   cancelHistoryRequest();
   const bounds = resolveTimeRange(range);
   const selector = trafficSelector();
-  const deviceId = registry.selectedDeviceId;
-  if (!bounds || !selector || !deviceId) {
-    if (deviceId && selectedRouterId.value && !bounds) error.value = '结束时间必须大于开始时间';
+  if (!bounds || !selector) {
+    if (selector && !bounds) error.value = '结束时间必须大于开始时间';
     return;
   }
   const selectorKey = trafficSelectorKey(selector);
-  const routerId = selectedRouterId.value;
   const controller = new AbortController();
   requestController = controller;
-  const generation = requestGeneration;
   loading.value = true;
   error.value = null;
   try {
     const response: TrafficHistoryResponse = await fetchTrafficHistory(bounds.startMs, bounds.endMs, selector, controller.signal);
-    if (generation !== requestGeneration) return;
-    if (
-      registry.selectedDeviceId !== deviceId
-      || selectedRouterId.value !== routerId
-      || currentSelectorKey() !== selectorKey
-    ) return;
+    if (controller.signal.aborted || currentSelectorKey() !== selectorKey) return;
     chartData.value = response.points.map(point => ({ timestamp: new Date(point.timestamp_ms).toISOString(), download_bps: point.download_bps, upload_bps: point.upload_bps }));
     intervalSecs.value = response.bucket_size_ms === undefined ? response.interval_secs ?? null : response.bucket_size_ms / 1_000;
     const totals = resolveTrafficTotals(response);
@@ -316,11 +234,11 @@ async function loadHistory(range: TimeRange | 'custom'): Promise<void> {
     await nextTick();
     renderChart();
   } catch (caught: unknown) {
-    if (controller.signal.aborted || generation !== requestGeneration || isAbortError(caught)) return;
-    if (registry.selectedDeviceId !== deviceId || currentSelectorKey() !== selectorKey) return;
+    if (controller.signal.aborted || isAbortError(caught)) return;
+    if (currentSelectorKey() !== selectorKey) return;
     error.value = trafficHistoryErrorMessage(caught);
   } finally {
-    if (generation === requestGeneration) {
+    if (requestController === controller) {
       loading.value = false;
       requestController = null;
     }
@@ -330,13 +248,11 @@ async function loadHistory(range: TimeRange | 'custom'): Promise<void> {
 async function exportCsv(): Promise<void> {
   const bounds = resolveTimeRange(selectedRange.value);
   const selector = trafficSelector();
-  const deviceId = registry.selectedDeviceId;
-  if (!bounds || !selector || !deviceId) {
+  if (!bounds || !selector) {
     exportError.value = 'CSV 导出失败，请稍后重试';
     return;
   }
   const selectorKey = trafficSelectorKey(selector);
-  const routerId = selectedRouterId.value;
   cancelExportRequest();
   const controller = new AbortController();
   exportController = controller;
@@ -344,12 +260,7 @@ async function exportCsv(): Promise<void> {
   exportError.value = null;
   try {
     const response = await fetchTrafficHistory(bounds.startMs, bounds.endMs, selector, controller.signal, 5_000);
-    if (controller.signal.aborted || exportController !== controller) return;
-    if (
-      registry.selectedDeviceId !== deviceId
-      || selectedRouterId.value !== routerId
-      || currentSelectorKey() !== selectorKey
-    ) return;
+    if (controller.signal.aborted || currentSelectorKey() !== selectorKey) return;
     const csv = buildTrafficCsv(response, bounds.startMs, bounds.endMs);
     const filename = trafficCsvFilename(response, bounds.startMs, bounds.endMs);
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
@@ -363,7 +274,7 @@ async function exportCsv(): Promise<void> {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   } catch (caught: unknown) {
     if (controller.signal.aborted || isAbortError(caught)) return;
-    if (registry.selectedDeviceId !== deviceId) return;
+    if (currentSelectorKey() !== selectorKey) return;
     exportError.value = 'CSV 导出失败，请稍后重试';
   } finally {
     if (exportController === controller) {
@@ -405,18 +316,18 @@ function applyCustom(): void {
 
 watch([chartData, isDark], () => nextTick(renderChart), { deep: true });
 
-watch(
-  () => [registry.selectedDeviceId, registry.selectionState],
-  () => {
-    cancelHistoryRequest();
-    cancelExportRequest();
-    resetHistoryData();
-    error.value = null;
-    exportError.value = null;
-    if (directoryLoading.value || directoryError.value !== null) return;
-    applySelection();
-  },
-);
+watch(selectedRouterSource, (source) => {
+  cancelHistoryRequest();
+  cancelExportRequest();
+  resetHistoryData();
+  error.value = null;
+  exportError.value = null;
+  const matches = source && selectedWan.value
+    ? source.wan_interfaces.filter(candidate => candidate.name === selectedWan.value)
+    : [];
+  selectedInterfaceId.value = matches.length === 1 ? matches[0].id : null;
+  if (source) void loadHistory(selectedRange.value);
+});
 
 onMounted(() => void loadRouterDirectory());
 onUnmounted(() => {
@@ -439,7 +350,7 @@ onUnmounted(() => {
               class="wan-select"
               aria-label="选择 WAN 接口"
               :value="selectedInterfaceValue"
-              :disabled="directoryLoading || routerSources.length === 0 || selectedRouterId === null || registry.selectionState !== 'selected'"
+              :disabled="directoryLoading || !selectedRouterSource"
               @change="selectInterface"
             >
               <option value="">全部 (合计)</option>
@@ -496,12 +407,6 @@ onUnmounted(() => {
         <span>{{ directoryError }}</span>
         <button class="retry-btn" type="button" @click="loadRouterDirectory">重试</button>
       </div>
-      <div v-else-if="deviceScopeNotice" class="page-error" role="status">
-        {{ deviceScopeNotice }}
-      </div>
-      <div v-else-if="!directoryLoading && routerSources.length === 0" class="page-error">
-        暂无可用的 RouterOS 流量设备
-      </div>
       <div v-if="exportError" class="export-error" role="alert">{{ exportError }}</div>
       <div class="traffic-summary">
         <div class="summary-item download">
@@ -519,11 +424,14 @@ onUnmounted(() => {
           <span v-if="estimatedDownload !== null || estimatedUpload !== null">估算：下载 {{ formatOptionalByteCount(estimatedDownload) }} / 上传 {{ formatOptionalByteCount(estimatedUpload) }}</span>
         </div>
       </div>
-      <div class="chart-body" :aria-busy="loading">
+      <div v-if="!directoryError" class="chart-body" :aria-busy="directoryLoading || loading">
         <div v-if="staleError" class="stale-warning" role="alert"><FeatherIcon name="alert-triangle" :size="14" /><span>更新失败，当前显示上次成功加载的数据：{{ error }}</span><button type="button" @click="loadHistory(selectedRange)">重试</button></div>
-        <div v-if="loading && chartData.length === 0" class="chart-state"><span class="spinner" /><span>加载中...</span></div>
+        <div v-if="directoryLoading || (loading && chartData.length === 0)" class="chart-state"><span class="spinner" /><span>加载中...</span></div>
         <div v-else-if="error && chartData.length === 0" class="chart-state error" role="alert"><FeatherIcon name="alert-triangle" :size="24" /><span>{{ error }}</span><button class="retry-btn" type="button" @click="loadHistory(selectedRange)">重试</button></div>
-        <div v-else-if="chartData.length === 0" class="chart-state"><FeatherIcon name="bar-chart-2" :size="48" :stroke-width="1" /><span>所选范围内暂无流量数据</span></div>
+        <div v-else-if="chartData.length === 0" class="chart-state" role="status">
+          <FeatherIcon name="bar-chart-2" :size="48" :stroke-width="1" />
+          <span>{{ selectedRouterSource ? '所选范围内暂无流量数据' : '所选设备尚无流量历史' }}</span>
+        </div>
         <div v-show="chartData.length > 0" ref="chartRef" class="chart-canvas" />
       </div>
     </div>

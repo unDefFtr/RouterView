@@ -177,17 +177,6 @@ onMounted(() => {
   void refresh();
 });
 
-// The directory component is reused when only its query changes. A committed
-// query update starts a new read, which supersedes the old request without
-// cancelling it from an uncommitted navigation guard.
-watch(
-  () => route.fullPath,
-  () => {
-    if (route.name !== 'workspaces') return;
-    void refresh();
-  },
-);
-
 // A leave attempt only marks the create callback as stale. The active
 // directory read stays alive until the component actually unmounts, so a
 // cancelled departure finds loading, data, error or empty state intact.

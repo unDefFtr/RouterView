@@ -24,23 +24,6 @@ function route(
   return { name, meta, query, fullPath: `/${name}` } as unknown as RouteLocationNormalized;
 }
 
-function deviceSummary(deviceId: string, complete: boolean) {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: complete,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
-
 function authenticateAs(role: 'admin' | 'viewer') {
   const auth = useAuthStore();
   auth.state = 'authenticated';
@@ -64,74 +47,35 @@ describe('authentication navigation guard', () => {
   it('sends setup-required installations only to the setup form', async () => {
     const auth = useAuthStore();
     auth.state = 'setup_required';
-    expect(await authNavigationGuard(route('dashboard', { requiresAuth: true })))
+    expect(await authNavigationGuard(route('workspaces', { requiresAuth: true })))
       .toEqual({ name: 'setup-required' });
   });
 
   it('does not let an authenticated installation return to the setup form', async () => {
     authenticateAs('admin');
-    expect(await authNavigationGuard(route('setup-required'))).toEqual({ name: 'dashboard' });
+    expect(await authNavigationGuard(route('setup-required'))).toEqual({ name: 'workspaces' });
   });
 
   it('preserves the protected destination for anonymous users', async () => {
     const auth = useAuthStore();
     auth.state = 'anonymous';
-    expect(await authNavigationGuard(route('devices', { requiresAuth: true })))
-      .toEqual({ name: 'login', query: { redirect: '/devices' } });
+    expect(await authNavigationGuard(route('managed-devices', { requiresAuth: true })))
+      .toEqual({ name: 'login', query: { redirect: '/managed-devices' } });
   });
 
   it('prevents a viewer from opening administrator routes', async () => {
     authenticateAs('viewer');
     expect(await authNavigationGuard(route('settings', {
       requiresAuth: true, capability: 'configure',
-    }))).toEqual({ name: 'dashboard' });
+    }))).toEqual({ name: 'workspaces' });
   });
 
-  it('keeps read-only users on the dashboard before onboarding is complete', async () => {
-    authenticateAs('viewer');
-    expect(await authNavigationGuard(route('dashboard', {
-      requiresAuth: true, requiresWizard: true,
+  it('allows administrators into service settings without reading device inventory', async () => {
+    authenticateAs('admin');
+    expect(await authNavigationGuard(route('settings', {
+      requiresAuth: true, capability: 'configure',
     }))).toBe(true);
-  });
-
-  it('forces the wizard when there are zero managed devices', async () => {
-    authenticateAs('admin');
-    api.listManagedDevices.mockResolvedValue([]);
-    expect(await authNavigationGuard(route('dashboard', {
-      requiresAuth: true, requiresWizard: true,
-    }))).toEqual({ name: 'wizard' });
-  });
-
-  it('forces the wizard for exactly one incomplete device', async () => {
-    authenticateAs('admin');
-    api.listManagedDevices.mockResolvedValue([deviceSummary('device-a', false)]);
-    expect(await authNavigationGuard(route('dashboard', {
-      requiresAuth: true, requiresWizard: true,
-    }))).toEqual({ name: 'wizard' });
-  });
-
-  it('never forces or selects a target when several devices exist', async () => {
-    authenticateAs('admin');
-    api.listManagedDevices.mockResolvedValue([
-      deviceSummary('device-a', true),
-      deviceSummary('device-b', false),
-    ]);
-    expect(await authNavigationGuard(route('dashboard', {
-      requiresAuth: true, requiresWizard: true,
-    }))).toBe(true);
-    expect(await authNavigationGuard(route('wizard'))).toEqual({ name: 'dashboard' });
-  });
-
-  it('lets a completed single device leave the wizard', async () => {
-    authenticateAs('admin');
-    api.listManagedDevices.mockResolvedValue([deviceSummary('device-a', true)]);
-    expect(await authNavigationGuard(route('wizard'))).toEqual({ name: 'dashboard' });
-  });
-
-  it('keeps the wizard when the registry cannot be loaded', async () => {
-    authenticateAs('admin');
-    api.listManagedDevices.mockRejectedValue(new Error('unavailable'));
-    expect(await authNavigationGuard(route('wizard'))).toBe(true);
+    expect(api.listManagedDevices).not.toHaveBeenCalled();
   });
 
   it('lets only the OIDC completion route initialize its own callback state', async () => {

@@ -2,27 +2,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import DashboardView from './DashboardView.vue';
-import type { ManagedDeviceSummary } from '@/api';
 import type { DashboardSnapshot } from '@/types/dashboard';
 import { useDashboardStore } from '@/stores/dashboard';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
-
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
+import { enterDevice } from '@/test/deviceRoute';
 
 function snapshot(): DashboardSnapshot {
   return {
@@ -95,10 +77,7 @@ describe('DashboardView device scope', () => {
   });
 
   it('renders the selected device model and rates without a scope banner', () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [managedDevice('device-a')];
-    registry.state = 'ready';
-    expect(registry.selectDevice('device-a')).toBe(true);
+    enterDevice('device-a');
     useDashboardStore().applySnapshot('device-a', snapshot());
     useDashboardStore().wsConnected = true;
 
@@ -110,29 +89,6 @@ describe('DashboardView device scope', () => {
     expect(wrapper.find('.connection-banner').exists()).toBe(false);
     expect(wrapper.find('select').exists()).toBe(false);
   });
-
-  it('announces an empty registry without a device selector', () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [];
-    registry.state = 'ready';
-
-    const wrapper = mountView();
-
-    expect(wrapper.get('.connection-banner').text()).toContain('暂无受管设备');
-    expect(wrapper.find('select').exists()).toBe(false);
-  });
-
-  it('announces selection-required without a device selector', () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [managedDevice('device-a'), managedDevice('device-b')];
-    registry.state = 'ready';
-
-    const wrapper = mountView();
-
-    expect(wrapper.get('.connection-banner').text())
-      .toContain('检测到多台受管设备，请选择设备后查看实时数据');
-    expect(wrapper.find('select').exists()).toBe(false);
-  });
 });
 
 describe('DashboardView connection banner', () => {
@@ -142,10 +98,7 @@ describe('DashboardView connection banner', () => {
   });
 
   function selectDeviceA(): void {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [managedDevice('device-a')];
-    registry.state = 'ready';
-    expect(registry.selectDevice('device-a')).toBe(true);
+    enterDevice('device-a');
   }
 
   it('names a missing WebSocket transport', () => {

@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import type { ManagedDeviceSummary } from '@/api';
 import type { Device } from '@/types/dashboard';
 import DeviceDetail from '@/components/devices/DeviceDetail.vue';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { enterDevice } from '@/test/deviceRoute';
 import { useAuthStore } from '@/stores/auth';
 import {
   clearDeviceOverrides,
@@ -24,23 +23,6 @@ vi.mock('@/api', async (importOriginal) => ({
   ...apiMocks,
 }));
 
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
-
 const device: Device = {
   mac: 'AA:BB:CC:DD:EE:FF',
   hostname: 'workstation',
@@ -53,13 +35,6 @@ const device: Device = {
   interface: 'bridge',
   arp_status: 'reachable',
 };
-
-function selectDevice(deviceId: string): void {
-  const registry = useDeviceRegistryStore();
-  registry.devices = [managedDevice(deviceId)];
-  registry.state = 'ready';
-  expect(registry.selectDevice(deviceId)).toBe(true);
-}
 
 describe('useDeviceOverrides', () => {
   beforeEach(() => {
@@ -198,7 +173,7 @@ describe('useDeviceOverrides', () => {
   });
 
   it('updates the detail panel for the selected device after a successful edit', async () => {
-    selectDevice('device-a');
+    enterDevice('device-a');
     await useDeviceOverrides().loadOverrides('device-a');
     const wrapper = mount(DeviceDetail, {
       props: { device, isOverlay: false },
@@ -219,20 +194,5 @@ describe('useDeviceOverrides', () => {
     );
     expect(wrapper.get('.detail-hostname').text()).toBe('Camera Hall');
     expect(wrapper.get('.detail-type').text()).toBe('摄像头');
-  });
-
-  it('disables terminal edits without a selected device', async () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [];
-    registry.state = 'ready';
-    const wrapper = mount(DeviceDetail, {
-      props: { device, isOverlay: false },
-      global: { stubs: { FeatherIcon: true } },
-    });
-
-    const button = wrapper.get('.edit-btn');
-    expect(button.attributes('disabled')).toBeDefined();
-    expect(button.attributes('title')).toBe('暂无受管设备，无法保存自定义名称');
-    expect(wrapper.get('[role="status"]').text()).toBe('暂无受管设备，无法保存自定义名称');
   });
 });

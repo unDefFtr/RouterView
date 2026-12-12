@@ -4237,10 +4237,8 @@ mod tests {
                 device.id,
                 &device_id,
                 0,
-                &[("host", "192.0.2.1")],
-                Some(&secret),
-                false,
-                false,
+                &crate::db::device_config::ManagedDeviceConfigWrite::default(),
+                crate::db::device_config::ManagedCredentialWrite::Replace(secret),
             )
             .unwrap()
             .map(|update| update.revision),
@@ -4402,10 +4400,8 @@ mod tests {
                 device.id,
                 &device_id,
                 0,
-                &[],
-                Some(&secret),
-                false,
-                false,
+                &crate::db::device_config::ManagedDeviceConfigWrite::default(),
+                crate::db::device_config::ManagedCredentialWrite::Replace(secret),
             )
             .unwrap()
             .map(|update| update.revision),

@@ -57,7 +57,7 @@ async function submit(): Promise<void> {
   try {
     await auth.setup(token.value, normalizedUsername.value, password.value);
     clearSecrets();
-    await router.replace({ name: 'wizard' });
+    await router.replace({ name: 'workspaces' });
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
       token.value = '';
@@ -66,7 +66,7 @@ async function submit(): Promise<void> {
       clearSecrets();
       try {
         await auth.refresh();
-        await router.replace({ name: auth.authenticated ? 'wizard' : 'login' });
+        await router.replace({ name: auth.authenticated ? 'workspaces' : 'login' });
       } catch (refreshError) {
         errorMessage.value = refreshError instanceof Error
           ? refreshError.message

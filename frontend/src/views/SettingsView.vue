@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useThemeStore, type ThemePreference } from '@/stores/theme';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useViewport } from '@/composables/useViewport';
-import { createConfigEditSessionTracker, type ConfigEditSession } from '@/utils/configEditSession';
+import { useDeviceConnectionTest } from '@/composables/useDeviceConnectionTest';
 import { isAbortError } from '@/utils/trafficHistory';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import ProbeTargetEditor from '@/components/settings/ProbeTargetEditor.vue';
@@ -14,15 +14,12 @@ import {
   fetchHealth,
   fetchManagedDeviceConfig,
   invalidateQueuedManagedDeviceConfig,
-  listManagedDevices,
-  testManagedDeviceDraft,
   updateManagedDeviceConfig,
   updateServiceConfig,
   ApiError,
   type ServiceConfig,
   type HealthResponse,
   type ManagedDeviceConfigView,
-  type ManagedDeviceSummary,
 } from '@/api';
 
 const themeStore = useThemeStore();
@@ -31,10 +28,7 @@ const registry = useDeviceRegistryStore();
 const { routerosConnected } = storeToRefs(dashboardStore);
 const { isPortrait } = useViewport();
 
-const props = withDefaults(defineProps<{ scope?: 'auto' | 'device' | 'global' }>(), {
-  scope: 'auto',
-});
-// /settings is the global service page: it never reads or edits a device.
+const props = defineProps<{ scope: 'device' | 'global' }>();
 const globalScope = computed(() => props.scope === 'global');
 
 // ── Connection status ─────────────────────────────────────
@@ -50,9 +44,8 @@ async function loadHealth() {
 // ── Config state ──────────────────────────────────────────
 
 const config = ref<ServiceConfig | null>(null);
-const devices = ref<ManagedDeviceSummary[]>([]);
 const deviceConfig = ref<ManagedDeviceConfigView | null>(null);
-const configLoading = ref(true);
+const configLoading = ref(false);
 const serviceError = ref<string | null>(null);
 const deviceError = ref<string | null>(null);
 const configError = computed(() => serviceError.value ?? deviceError.value);
@@ -70,60 +63,21 @@ const deviceForm = reactive({
   poll_interval_secs: 3,
 });
 
-// ── Device target mode ────────────────────────────────────
+const activeDeviceId = computed(() => globalScope.value ? null : registry.selectedDeviceId);
 
-// The registry owns device scope. The local list is only the standalone
-// fallback for a view mounted without a loaded registry.
-const knownDevices = computed(() =>
-  registry.state === 'ready' ? registry.devices : devices.value,
-);
-const deviceMode = computed<'loading' | 'empty' | 'single' | 'multiple'>(() => {
-  if (configLoading.value) return 'loading';
-  if (knownDevices.value.length === 0) return 'empty';
-  if (knownDevices.value.length === 1) return 'single';
-  return 'multiple';
-});
-// A registry selection that is missing or unknown never promotes another
-// device: the editor stays unavailable instead of editing a different target.
-const activeDeviceId = computed<string | null>(() => {
-  if (registry.state === 'ready') {
-    const selected = registry.selectedDeviceId;
-    return selected && knownDevices.value.some(device => device.device_id === selected)
-      ? selected
-      : null;
-  }
-  return knownDevices.value.length === 1 ? knownDevices.value[0].device_id : null;
-});
-const multiDeviceNotice =
-  '检测到多个受管设备。请从设备选择器或受管设备页面打开目标设备后编辑其连接设置；本页不会自动选择设备。';
-// The global page points at the device editor instead of embedding one.
-const deviceSettingsTarget = computed(() => {
-  const deviceId = registry.selectedDeviceId;
-  return deviceId === null
-    ? { name: 'managed-devices' }
-    : { name: 'device-settings', params: { deviceId } };
-});
-
-const deviceSession = createConfigEditSessionTracker();
-let deviceLoadController: AbortController | null = null;
+// Each activation gets a new identity, including a return to the same device.
+interface ConfigEditSession {
+  deviceId: string;
+  controller: AbortController;
+}
+let deviceSession: ConfigEditSession | null = null;
 const deviceConfigLoading = ref(false);
-let serviceLoadGeneration = 0;
 let serviceLoadController: AbortController | null = null;
-
-function stillCurrent(session: ConfigEditSession | null): boolean {
-  return session !== null && deviceSession.matches(session);
-}
-
-function isActiveDevice(deviceId: string): boolean {
-  const current = deviceSession.current();
-  return current !== null && current.deviceId === deviceId;
-}
 
 function clearDeviceDraft(): void {
   connection.router_password = '';
   showPassword.value = false;
-  testResult.value = null;
-  connectionVerified.value = null;
+  resetTest();
   connectionSaved.value = false;
   delete saveStatus.value.display_name;
   delete saveStatus.value.poll_interval_secs;
@@ -132,14 +86,10 @@ function clearDeviceDraft(): void {
 }
 
 function endDeviceSession(): void {
-  const current = deviceSession.current();
-  deviceSession.end();
-  deviceLoadController?.abort();
-  deviceLoadController = null;
-  connectionTestGeneration++;
-  connectionTestController?.abort();
-  connectionTestController = null;
-  testing.value = false;
+  const current = deviceSession;
+  deviceSession = null;
+  current?.controller.abort();
+  deviceConfig.value = null;
   savingConnection.value = false;
   clearFieldTimers(DEVICE_FIELD_KEYS);
   clearDeviceDraft();
@@ -148,8 +98,7 @@ function endDeviceSession(): void {
   if (current) invalidateQueuedManagedDeviceConfig(current.deviceId);
 }
 
-function applyDeviceConfig(device: ManagedDeviceConfigView, session: ConfigEditSession): void {
-  if (!deviceSession.matches(session)) return;
+function applyDeviceConfig(device: ManagedDeviceConfigView): void {
   deviceConfig.value = device;
   connection.router_host = device.router_host;
   connection.router_port = device.router_port;
@@ -159,124 +108,52 @@ function applyDeviceConfig(device: ManagedDeviceConfigView, session: ConfigEditS
   connection.accept_invalid_certs = device.accept_invalid_certs;
   deviceForm.display_name = device.display_name ?? '';
   deviceForm.poll_interval_secs = device.poll_interval_secs;
-  testResult.value = null;
-  connectionVerified.value = null;
+  resetTest();
   connectionSaved.value = false;
 }
 
-async function activateDevice(
-  deviceId: string | null,
-  options: { force?: boolean } = {},
-): Promise<void> {
-  if (globalScope.value) return;
-  const current = deviceSession.current();
-  const alreadyActive = deviceId === null ? current === null : current?.deviceId === deviceId;
-  if (!(options.force ?? false) && alreadyActive) return;
+async function activateDevice(deviceId: string | null, conflict?: string): Promise<void> {
   endDeviceSession();
-  deviceConfig.value = null;
-  if (deviceId === null) return;
-
-  const session = deviceSession.begin(deviceId);
-  const controller = new AbortController();
-  deviceLoadController = controller;
+  if (!deviceId) return;
+  const session = { deviceId, controller: new AbortController() };
+  deviceSession = session;
   deviceConfigLoading.value = true;
   try {
-    const loaded = await fetchManagedDeviceConfig(deviceId, controller.signal);
-    if (!deviceSession.matches(session) || controller.signal.aborted) return;
-    applyDeviceConfig(loaded, session);
+    const loaded = await fetchManagedDeviceConfig(deviceId, session.controller.signal);
+    if (session !== deviceSession) return;
+    applyDeviceConfig(loaded);
+    deviceError.value = conflict ?? null;
   } catch (error: unknown) {
-    if (deviceSession.matches(session) && !isAbortError(error)) {
+    if (session === deviceSession && !isAbortError(error)) {
       deviceError.value = error instanceof Error ? error.message : '设备配置加载失败';
     }
   } finally {
-    // A late finally must not resurrect an ended session.
-    if (deviceSession.matches(session)) {
-      deviceConfigLoading.value = false;
-      if (deviceLoadController === controller) deviceLoadController = null;
-    }
+    if (session === deviceSession) deviceConfigLoading.value = false;
   }
 }
 
-async function loadConfig(): Promise<boolean> {
-  const generation = ++serviceLoadGeneration;
+async function reloadServiceConfig(): Promise<boolean> {
   serviceLoadController?.abort();
   const controller = new AbortController();
   serviceLoadController = controller;
   configLoading.value = true;
   serviceError.value = null;
   try {
-    if (globalScope.value) {
-      // /settings owns service settings only: no device directory read, no
-      // device configuration request, and no device activation.
-      const service = await fetchServiceConfig(controller.signal);
-      if (generation !== serviceLoadGeneration || controller.signal.aborted) return false;
-      config.value = service;
-      devices.value = [];
-      deviceConfig.value = null;
-      return true;
-    }
-    const [service, list] = await Promise.all([
-      fetchServiceConfig(controller.signal),
-      listManagedDevices(controller.signal),
-    ]);
-    if (generation !== serviceLoadGeneration || controller.signal.aborted) return false;
-    config.value = service;
-    devices.value = list;
-    deviceConfig.value = null;
-    await activateDevice(activeDeviceId.value);
-    return generation === serviceLoadGeneration;
-  } catch (error: unknown) {
-    if (generation !== serviceLoadGeneration || isAbortError(error)) return false;
-    serviceError.value = error instanceof Error ? error.message : '加载配置失败';
-    return false;
-  } finally {
-    if (generation === serviceLoadGeneration) {
-      configLoading.value = false;
-      if (serviceLoadController === controller) serviceLoadController = null;
-    }
-  }
-}
-
-/** Service-only conflict recovery: device state is never reloaded or switched. */
-async function reloadServiceConfig(): Promise<boolean> {
-  const generation = ++serviceLoadGeneration;
-  serviceLoadController?.abort();
-  const controller = new AbortController();
-  serviceLoadController = controller;
-  serviceError.value = null;
-  try {
     const service = await fetchServiceConfig(controller.signal);
-    if (generation !== serviceLoadGeneration || controller.signal.aborted) return false;
+    if (controller.signal.aborted) return false;
     config.value = service;
     return true;
   } catch (error: unknown) {
-    if (generation !== serviceLoadGeneration || isAbortError(error)) return false;
+    if (controller.signal.aborted || isAbortError(error)) return false;
     serviceError.value = error instanceof Error ? error.message : '加载配置失败';
     return false;
   } finally {
-    if (generation === serviceLoadGeneration) {
-      if (serviceLoadController === controller) serviceLoadController = null;
+    if (serviceLoadController === controller) {
+      serviceLoadController = null;
+      configLoading.value = false;
     }
   }
 }
-
-async function reloadDeviceState(session: ConfigEditSession): Promise<void> {
-  const list = await listManagedDevices();
-  if (!deviceSession.matches(session)) return;
-  devices.value = list;
-  if (list.some(device => device.device_id === session.deviceId)) {
-    await activateDevice(session.deviceId, { force: true });
-    return;
-  }
-  // The edited device is gone. Never transfer this edit to another device.
-  endDeviceSession();
-  deviceConfig.value = null;
-}
-
-watch(activeDeviceId, (next, previous) => {
-  if (next === previous) return;
-  void activateDevice(next);
-});
 
 // ── Field-level save feedback ─────────────────────────────
 
@@ -365,35 +242,25 @@ async function performDeviceFieldSave(
   key: DeviceFieldKey,
   value: string | number,
 ): Promise<void> {
-  if (!deviceSession.matches(session)) return;
+  if (session !== deviceSession) return;
   deviceError.value = null;
   saveStatus.value[key] = 'saving';
   try {
     const result = await updateManagedDeviceConfig(session.deviceId, { [key]: value });
-    if (!deviceSession.matches(session)) return;
+    if (session !== deviceSession) return;
     if (deviceConfig.value) deviceConfig.value.revision = result.revision;
     saveStatus.value[key] = 'saved';
     if (feedbackTimers[key]) clearTimeout(feedbackTimers[key]);
     feedbackTimers[key] = setTimeout(() => {
-      if (deviceSession.matches(session) && saveStatus.value[key] === 'saved') {
+      if (session === deviceSession && saveStatus.value[key] === 'saved') {
         delete saveStatus.value[key];
       }
       delete feedbackTimers[key];
     }, 2000);
   } catch (error) {
-    if (!deviceSession.matches(session)) return;
+    if (session !== deviceSession) return;
     if (error instanceof ApiError && error.status === 409) {
-      clearFieldTimers(DEVICE_FIELD_KEYS);
-      try {
-        await reloadDeviceState(session);
-        if (isActiveDevice(session.deviceId)) {
-          deviceError.value = '设备配置已被其他会话修改，已重新加载，请确认后再次保存。';
-        }
-      } catch (reloadError) {
-        deviceError.value = reloadError instanceof Error
-          ? `设备配置已变更且重新加载失败：${reloadError.message}`
-          : '设备配置已变更且重新加载失败';
-      }
+      await activateDevice(activeDeviceId.value, '设备配置已被其他会话修改，已重新加载，请确认后再次保存。');
     } else {
       saveStatus.value[key] = 'error';
       deviceError.value = error instanceof Error ? error.message : '设备配置保存失败';
@@ -413,89 +280,18 @@ function onThemeChange(pref: ThemePreference) {
 
 // ── RouterOS connection test ──────────────────────────────
 
-const testing = ref(false);
-const testResult = ref<{ success: boolean; model?: string; version?: string; error?: string } | null>(null);
-const connectionVerified = ref<string | null>(null);
+const { draft, testing, testResult, connectionValid, connectionVerified, testConnection, resetTest } =
+  useDeviceConnectionTest(connection);
 const savingConnection = ref(false);
 const connectionSaved = ref(false);
-let connectionTestGeneration = 0;
-let connectionTestController: AbortController | null = null;
-
-function connectionPayload() {
-  return {
-    router_type: 'routeros' as const,
-    router_host: connection.router_host.trim(),
-    router_port: connection.router_port,
-    router_scheme: connection.router_scheme,
-    router_username: connection.router_username.trim(),
-    router_password: connection.router_password,
-    accept_invalid_certs: connection.accept_invalid_certs,
-  };
-}
-
-const connectionFingerprint = computed(() => JSON.stringify(connectionPayload()));
-const connectionValid = computed(() => {
-  const draft = connectionPayload();
-  return draft.router_host.length > 0
-    && draft.router_username.length > 0
-    && draft.router_password.length > 0
-    && Number.isInteger(draft.router_port)
-    && draft.router_port >= 1
-    && draft.router_port <= 65_535;
-});
-
-watch(connectionFingerprint, () => {
-  connectionTestGeneration++;
-  connectionTestController?.abort();
-  connectionTestController = null;
-  testing.value = false;
-  connectionVerified.value = null;
-  connectionSaved.value = false;
-  testResult.value = null;
-});
-
-async function runConnectionTest() {
-  if (!connectionValid.value) {
-    testResult.value = { success: false, error: '请填写完整连接信息和密码' };
-    return;
-  }
-  const session = deviceSession.current();
-  connectionTestController?.abort();
-  const controller = new AbortController();
-  connectionTestController = controller;
-  const generation = ++connectionTestGeneration;
-  const payload = connectionPayload();
-  const fingerprint = JSON.stringify(payload);
-  testing.value = true;
-  testResult.value = null;
-  try {
-    const result = await testManagedDeviceDraft(payload, controller.signal);
-    if (generation !== connectionTestGeneration || !stillCurrent(session)) return;
-    testResult.value = result;
-    connectionVerified.value = result.success ? fingerprint : null;
-  } catch (error: unknown) {
-    if (generation !== connectionTestGeneration || !stillCurrent(session)) return;
-    if (isAbortError(error)) return;
-    testResult.value = {
-      success: false,
-      error: error instanceof Error ? error.message : '连接测试失败',
-    };
-  } finally {
-    if (generation === connectionTestGeneration && stillCurrent(session)) {
-      testing.value = false;
-      if (connectionTestController === controller) connectionTestController = null;
-    }
-  }
-}
+watch(draft, () => { connectionSaved.value = false; }, { flush: 'sync' });
 
 async function saveConnection() {
-  const session = deviceSession.current();
+  const session = deviceSession;
   const device = deviceConfig.value;
   if (session === null || device === null || device.device_id !== session.deviceId) return;
-  const payload = connectionPayload();
-  if (payload.router_password.length === 0) return;
-  const fingerprint = JSON.stringify(payload);
-  if (connectionVerified.value !== fingerprint || savingConnection.value) return;
+  if (!connectionVerified.value || savingConnection.value) return;
+  const payload = draft.value;
   savingConnection.value = true;
   deviceError.value = null;
   try {
@@ -503,7 +299,7 @@ async function saveConnection() {
       ...payload,
       password_mode: 'replace',
     });
-    if (!deviceSession.matches(session)) return;
+    if (session !== deviceSession) return;
     const current = deviceConfig.value;
     if (current) {
       current.revision = result.revision;
@@ -514,32 +310,18 @@ async function saveConnection() {
       current.accept_invalid_certs = payload.accept_invalid_certs;
       current.password_set = true;
     }
-    if (connectionFingerprint.value !== fingerprint) return;
+    if (draft.value !== payload) return;
     connection.router_password = '';
-    connectionVerified.value = null;
-    testResult.value = null;
-    await nextTick();
-    if (!deviceSession.matches(session)) return;
     connectionSaved.value = true;
   } catch (error) {
-    if (!deviceSession.matches(session)) return;
+    if (session !== deviceSession) return;
     if (error instanceof ApiError && error.status === 409) {
-      clearFieldTimers(DEVICE_FIELD_KEYS);
-      try {
-        await reloadDeviceState(session);
-        if (isActiveDevice(session.deviceId)) {
-          deviceError.value = '设备配置已被其他会话修改，已重新加载；连接设置未自动重试。';
-        }
-      } catch (reloadError) {
-        deviceError.value = reloadError instanceof Error
-          ? `设备配置已变更且重新加载失败：${reloadError.message}`
-          : '设备配置已变更且重新加载失败';
-      }
+      await activateDevice(activeDeviceId.value, '设备配置已被其他会话修改，已重新加载；连接设置未自动重试。');
     } else {
       deviceError.value = error instanceof Error ? error.message : '连接设置保存失败';
     }
   } finally {
-    if (deviceSession.matches(session)) savingConnection.value = false;
+    if (session === deviceSession) savingConnection.value = false;
   }
 }
 
@@ -557,7 +339,7 @@ function debounceDeviceSave(
   value: string | number,
   ms = 600,
 ) {
-  const session = deviceSession.current();
+  const session = deviceSession;
   if (session === null) return;
   if (debounceTimers[key]) clearTimeout(debounceTimers[key]);
   debounceTimers[key] = setTimeout(() => {
@@ -568,13 +350,15 @@ function debounceDeviceSave(
 
 // ── Lifecycle ─────────────────────────────────────────────
 
+watch(activeDeviceId, id => void activateDevice(id));
+
 onMounted(() => {
   loadHealth();
-  loadConfig();
+  if (globalScope.value) void reloadServiceConfig();
+  else void activateDevice(activeDeviceId.value);
 });
 
 onUnmounted(() => {
-  serviceLoadGeneration++;
   serviceLoadController?.abort();
   serviceLoadController = null;
   cancelPendingServiceEdits();
@@ -596,7 +380,7 @@ onUnmounted(() => {
           <h2>连接状态</h2>
         </div>
         <div class="status-grid">
-          <div class="status-item">
+          <div v-if="!globalScope" class="status-item">
             <span class="status-label">RouterOS</span>
             <span class="status-value">
               <span
@@ -618,7 +402,7 @@ onUnmounted(() => {
       </section>
 
       <!-- ═══════ Section 2: Theme ═══════ -->
-      <section class="settings-section">
+      <section v-if="globalScope" class="settings-section">
         <div class="section-header">
           <FeatherIcon name="sun" :size="16" />
           <h2>主题</h2>
@@ -655,7 +439,7 @@ onUnmounted(() => {
         <span v-else-if="saveStatus.theme === 'error'" class="save-badge error">主题保存失败</span>
       </section>
 
-      <ProbeTargetEditor />
+      <ProbeTargetEditor v-if="globalScope" />
 
         </div>
         <div class="settings-col">
@@ -672,18 +456,12 @@ onUnmounted(() => {
           <p class="field-hint" role="status">
             设备连接、名称与凭据属于具体受管设备。
           </p>
-          <RouterLink class="settings-device-link" :to="deviceSettingsTarget">
+          <RouterLink class="settings-device-link" :to="{ name: 'managed-devices' }">
             在设备设置中编辑连接参数
           </RouterLink>
         </template>
-        <p v-else-if="deviceMode === 'empty'" class="field-hint">
-          尚未配置受管设备。创建第一个设备后，此处会显示连接设置。
-        </p>
-        <p v-else-if="deviceMode === 'multiple' && !activeDeviceId" class="field-hint" role="status">
-          {{ multiDeviceNotice }}
-        </p>
 
-        <template v-else-if="deviceConfig && config">
+        <template v-else-if="deviceConfig">
           <div class="field-group">
             <div class="field">
               <label class="field-label" for="settings-device-name">设备名称</label>
@@ -740,10 +518,10 @@ onUnmounted(() => {
                   :disabled="savingConnection"
                 >
                   <option value="https">HTTPS (推荐)</option>
-                  <option value="http" :disabled="!config.allow_insecure_router_http">HTTP</option>
+                  <option value="http" :disabled="!deviceConfig.allow_insecure_router_http">HTTP</option>
                 </select>
               </div>
-              <span v-if="!config.allow_insecure_router_http" class="field-hint">
+              <span v-if="!deviceConfig.allow_insecure_router_http" class="field-hint">
                 部署策略已禁用明文 RouterOS HTTP。
               </span>
             </div>
@@ -804,13 +582,13 @@ onUnmounted(() => {
 
           <!-- Connection test -->
           <div class="action-row">
-            <button class="btn-secondary" :disabled="testing || savingConnection || !connectionValid" @click="runConnectionTest">
+            <button class="btn-secondary" :disabled="testing || savingConnection || !connectionValid" @click="testConnection">
               <span v-if="testing" class="spinner-sm" />
               <span>{{ testing ? '测试中...' : '测试连接' }}</span>
             </button>
             <button
               class="btn-primary"
-              :disabled="savingConnection || connectionVerified !== connectionFingerprint"
+              :disabled="savingConnection || !connectionVerified"
               @click="saveConnection"
             >
               {{ savingConnection ? '保存中...' : '保存连接' }}
@@ -834,12 +612,11 @@ onUnmounted(() => {
       <section class="settings-section">
         <div class="section-header">
           <FeatherIcon name="clock" :size="16" />
-          <h2>轮询与数据保留</h2>
+          <h2>{{ globalScope ? '探测与数据保留' : '设备轮询' }}</h2>
         </div>
 
-        <template v-if="config">
-          <div class="field-group">
-            <div v-if="!globalScope && deviceConfig" class="field">
+        <div class="field-group">
+            <div v-if="deviceConfig" class="field">
               <label class="field-label" for="settings-poll-interval">设备轮询间隔 (秒)</label>
               <div class="field-control">
                 <input
@@ -857,12 +634,8 @@ onUnmounted(() => {
               </div>
               <span class="field-hint">数据采集频率，1–30 秒。越低越实时但 RouterOS 负载更大。</span>
             </div>
-            <p v-else-if="!globalScope" class="field-hint" role="status">
-              {{ deviceMode === 'multiple'
-                ? multiDeviceNotice
-                : '尚未配置受管设备，轮询间隔在设备创建后设置。' }}
-            </p>
 
+          <template v-if="config">
             <div class="field">
               <label class="field-label" for="settings-probe-interval">延迟探测间隔 (秒)</label>
               <div class="field-control">
@@ -957,8 +730,8 @@ onUnmounted(() => {
               </div>
               <span class="field-hint">延迟高于此值显示为"高延迟"（红色），介于两阈值之间为"一般"（橙色）。默认 100ms。</span>
             </div>
-          </div>
-        </template>
+          </template>
+        </div>
       </section>
 
         </div>

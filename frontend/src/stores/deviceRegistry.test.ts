@@ -33,7 +33,6 @@ function managedDevice(
     lifecycle,
     hardware_identity: null,
     configured: true,
-    onboarding_complete: true,
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
@@ -57,19 +56,16 @@ describe('device registry store', () => {
     await expect(store.load()).resolves.toBe(true);
 
     expect(store.state).toBe('ready');
-    expect(store.selectionState).toBe('empty');
     expect(store.selectedDeviceId).toBeNull();
   });
 
-  it('bootstraps the sole managed device and never another one', async () => {
+  it('never implicitly selects the sole managed device', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
     const store = useDeviceRegistryStore();
 
     await store.load();
 
-    expect(store.selectionState).toBe('selected');
-    expect(store.selectedDeviceId).toBe('device-a');
-    expect(store.selectedDevice?.device_id).toBe('device-a');
+    expect(store.selectedDeviceId).toBeNull();
   });
 
   it('requires an explicit selection when several devices are managed', async () => {
@@ -81,11 +77,10 @@ describe('device registry store', () => {
 
     await store.load();
 
-    expect(store.selectionState).toBe('selection_required');
     expect(store.selectedDeviceId).toBeNull();
   });
 
-  it('keeps only managed devices and rejects unknown selections', async () => {
+  it('keeps only managed devices and never selects a device without a resolved route', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([
       managedDevice('device-a'),
       managedDevice('device-deleted', 'deleted'),
@@ -96,18 +91,14 @@ describe('device registry store', () => {
     await store.load();
 
     expect(store.devices.map(device => device.device_id)).toEqual(['device-a']);
-    expect(store.selectDevice('device-history')).toBe(false);
-    expect(store.selectDevice('device-unknown')).toBe(false);
-    expect(store.selectedDeviceId).toBe('device-a');
-    expect(store.selectDevice(null)).toBe(true);
     expect(store.selectedDeviceId).toBeNull();
   });
 
-  it('clears the selection on deletion and never promotes a remaining device', async () => {
+  it('does not select a remaining device after deletion', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
     const store = useDeviceRegistryStore();
     await store.load();
-    expect(store.selectedDeviceId).toBe('device-a');
+    expect(store.selectedDeviceId).toBeNull();
 
     store.removeDevice('device-a');
     expect(store.selectedDeviceId).toBeNull();
@@ -117,18 +108,15 @@ describe('device registry store', () => {
 
     expect(store.devices.map(device => device.device_id)).toEqual(['device-b']);
     expect(store.selectedDeviceId).toBeNull();
-    expect(store.selectionState).toBe('selection_required');
   });
 
-  it('suppresses the sole-device bootstrap after a refresh removes an ID', async () => {
+  it('does not select the sole remaining device after refresh', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([
       managedDevice('device-a'),
       managedDevice('device-b'),
     ]);
     const store = useDeviceRegistryStore();
     await store.load();
-    expect(store.selectDevice('device-a')).toBe(true);
-
     apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-b')]);
     await store.load();
 
@@ -136,7 +124,7 @@ describe('device registry store', () => {
     expect(store.devices.map(device => device.device_id)).toEqual(['device-b']);
   });
 
-  it('keeps the previous list and selection when a load fails', async () => {
+  it('keeps the previous directory when a load fails', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
     const store = useDeviceRegistryStore();
     await store.load();
@@ -146,9 +134,8 @@ describe('device registry store', () => {
 
     expect(store.state).toBe('error');
     expect(store.error).toBe('设备列表加载失败');
-    expect(store.selectionState).toBe('error');
     expect(store.devices.map(device => device.device_id)).toEqual(['device-a']);
-    expect(store.selectedDeviceId).toBe('device-a');
+    expect(store.selectedDeviceId).toBeNull();
   });
 
   it('ignores a stale or aborted load result', async () => {
@@ -163,7 +150,7 @@ describe('device registry store', () => {
     await first;
 
     expect(store.devices.map(device => device.device_id)).toEqual(['device-b']);
-    expect(store.selectedDeviceId).toBe('device-b');
+    expect(store.selectedDeviceId).toBeNull();
   });
 
   it('drops a result whose caller signal was aborted', async () => {
@@ -191,7 +178,6 @@ describe('device registry store', () => {
     expect(store.selectedDeviceId).toBeNull();
     expect(store.state).toBe('idle');
     expect(store.error).toBeNull();
-    expect(store.selectionState).toBe('loading');
   });
 });
 
@@ -226,7 +212,6 @@ describe('device registry route resolution', () => {
 
     expect(store.routeDeviceState).toBe('resolving');
     expect(store.selectedDeviceId).toBeNull();
-    expect(store.selectionState).toBe('loading');
 
     list.resolve([managedDevice('device-a')]);
     await expect(pending).resolves.toBe('selected');
@@ -238,7 +223,7 @@ describe('device registry route resolution', () => {
     apiMocks.fetchManagedDevice.mockResolvedValueOnce(managedDevice('device-gone', 'deleted'));
     const store = useDeviceRegistryStore();
     await store.load();
-    expect(store.selectedDeviceId).toBe('device-a');
+    expect(store.selectedDeviceId).toBeNull();
 
     await expect(store.resolveDeviceRoute('device-gone')).resolves.toBe('deleted');
 
@@ -263,14 +248,14 @@ describe('device registry route resolution', () => {
     expect(store.removalNotice).toBeNull();
   });
 
-  it('classifies a history-only device and clears the previous selection', async () => {
+  it('classifies a history-only device without selecting another device', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
     apiMocks.fetchManagedDevice.mockRejectedValueOnce(
       new apiMocks.ApiError(409, { code: 'not_managed', message: 'not managed' }),
     );
     const store = useDeviceRegistryStore();
     await store.load();
-    expect(store.selectedDeviceId).toBe('device-a');
+    expect(store.selectedDeviceId).toBeNull();
 
     await expect(store.resolveDeviceRoute('device-history')).resolves.toBe('history_only');
 
@@ -288,7 +273,7 @@ describe('device registry route resolution', () => {
 
     expect(store.routeDeviceState).toBe('error');
     expect(store.routeError).toBe('设备列表尚未包含该设备，请重试');
-    expect(store.selectedDeviceId).toBe('device-a');
+    expect(store.selectedDeviceId).toBeNull();
     expect(apiMocks.listManagedDevices).toHaveBeenCalledTimes(2);
   });
 
@@ -332,22 +317,18 @@ describe('device registry route resolution', () => {
     expect(store.routeDeviceState).toBe('selected');
   });
 
-  it('exposes auto-selection suppression and a notice after a removal', async () => {
+  it('leaves selection to the route after a removal', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([
       managedDevice('device-a'),
       managedDevice('device-b'),
     ]);
     const store = useDeviceRegistryStore();
     await store.load();
-    expect(store.selectDevice('device-a')).toBe(true);
-
     apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-b')]);
     await store.load();
 
-    expect(store.autoSelectionSuppressed).toBe(true);
     expect(store.selectedDeviceId).toBeNull();
-    expect(store.removalNotice).toBe('受管设备不可用，请重新选择设备。');
-    expect(store.selectionState).toBe('selection_required');
+    expect(store.removalNotice).toBeNull();
   });
 
   it('reports the routed device as deleted when a refresh removes it', async () => {
@@ -363,17 +344,18 @@ describe('device registry route resolution', () => {
     expect(store.selectedDeviceId).toBeNull();
   });
 
-  it('shares one directory request between concurrent ensureLoaded callers', async () => {
+  it('shares a directory read while resolving a newer device URL', async () => {
     const list = deferred<ManagedDeviceSummary[]>();
     apiMocks.listManagedDevices.mockReturnValueOnce(list.promise);
     const store = useDeviceRegistryStore();
 
-    const first = store.ensureLoaded();
-    const second = store.ensureLoaded();
+    const first = store.resolveDeviceRoute('device-a');
+    const second = store.resolveDeviceRoute('device-b');
     expect(apiMocks.listManagedDevices).toHaveBeenCalledTimes(1);
 
-    list.resolve([managedDevice('device-a')]);
-    await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+    list.resolve([managedDevice('device-a'), managedDevice('device-b')]);
+    await Promise.all([first, second]);
+    expect(store.selectedDeviceId).toBe('device-b');
   });
 
   it('reports an aborted caller load as unresolved instead of selecting', async () => {

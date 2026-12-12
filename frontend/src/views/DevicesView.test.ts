@@ -3,26 +3,9 @@ import { mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import DevicesView from './DevicesView.vue';
 import type { DashboardSnapshot, Device } from '@/types/dashboard';
-import type { ManagedDeviceSummary } from '@/api';
 import { useDashboardStore } from '@/stores/dashboard';
+import { enterDevice } from '@/test/deviceRoute';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
-
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
 
 function terminal(mac: string, hostname: string): Device {
   return {
@@ -99,9 +82,7 @@ describe('DevicesView device scope', () => {
   it('renders only the selected device terminals and replaces them on a switch', async () => {
     const registry = useDeviceRegistryStore();
     const dashboard = useDashboardStore();
-    registry.devices = [managedDevice('device-a'), managedDevice('device-b')];
-    registry.state = 'ready';
-    expect(registry.selectDevice('device-a')).toBe(true);
+    enterDevice('device-a', ['device-a', 'device-b']);
     dashboard.applySnapshot('device-a', snapshot([terminal('AA:AA:AA:AA:AA:AA', 'alpha-laptop')]));
     dashboard.applySnapshot('device-b', snapshot([terminal('BB:BB:BB:BB:BB:BB', 'beta-phone')]));
 
@@ -117,7 +98,7 @@ describe('DevicesView device scope', () => {
     expect(wrapper.find('.detail-panel').exists()).toBe(true);
     expect(wrapper.get('.detail-panel').text()).toContain('alpha-laptop');
 
-    registry.selectDevice('device-b');
+    await registry.resolveDeviceRoute('device-b');
     await wrapper.vm.$nextTick();
 
     expect(wrapper.text()).toContain('beta-phone');
@@ -125,24 +106,11 @@ describe('DevicesView device scope', () => {
     expect(wrapper.find('.detail-placeholder').exists()).toBe(true);
     expect(wrapper.find('.detail-panel').exists()).toBe(false);
 
-    registry.selectDevice('device-a');
+    await registry.resolveDeviceRoute('device-a');
     await wrapper.vm.$nextTick();
 
     expect(wrapper.text()).toContain('alpha-laptop');
     expect(wrapper.find('.detail-placeholder').exists()).toBe(true);
     expect(wrapper.find('.detail-panel').exists()).toBe(false);
-  });
-
-  it('shows no terminals and the scope notice without a selection', async () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [managedDevice('device-a'), managedDevice('device-b')];
-    registry.state = 'ready';
-
-    const wrapper = mount(DevicesView, {
-      global: { plugins: [pinia], stubs: { FeatherIcon: true } },
-    });
-
-    expect(wrapper.findAll('.device-row')).toHaveLength(0);
-    expect(wrapper.get('[role="status"]').text()).toContain('请选择受管设备');
   });
 });

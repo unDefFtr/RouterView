@@ -20,7 +20,6 @@ import {
   invalidateManagedDeviceConfig,
   invalidateQueuedManagedDeviceConfig,
   listManagedDevices,
-  registerManagedDevice,
   resetConfigState,
   setupAdmin,
   testManagedDeviceDraft,
@@ -43,13 +42,12 @@ const configFixture = (revision: number) => ({
   allow_insecure_router_http: false,
 });
 
-const deviceSummaryFixture = (deviceId: string, revision = 0, complete = false) => ({
+const deviceSummaryFixture = (deviceId: string, revision = 0) => ({
   device_id: deviceId,
   display_name: null,
   lifecycle: 'managed',
   hardware_identity: null,
   configured: true,
-  onboarding_complete: complete,
   config_revision: revision,
   poll_interval_secs: 3,
   deleted_at_ms: null,
@@ -79,8 +77,6 @@ const deviceConfigFixture = (deviceId: string, revision = 0) => ({
   password_set: true,
   accept_invalid_certs: false,
   poll_interval_secs: 3,
-  onboarding_state: 'pending',
-  wizard_completed: false,
   allow_insecure_router_http: false,
 });
 
@@ -461,43 +457,14 @@ describe('configuration revisions', () => {
 describe('managed devices', () => {
   it('lists managed devices as a bare array with strict readiness parsing', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      jsonResponse([deviceSummaryFixture('device-a'), deviceSummaryFixture('device-b', 2, true)]),
+      jsonResponse([deviceSummaryFixture('device-a'), deviceSummaryFixture('device-b', 2)]),
     );
     vi.stubGlobal('fetch', fetchMock);
 
     const devices = await listManagedDevices();
     expect(devices.map(device => device.device_id)).toEqual(['device-a', 'device-b']);
     expect(devices[0].readiness?.state).toBe('degraded');
-    expect(devices[1].onboarding_complete).toBe(true);
     expect(devices[0]).not.toHaveProperty('current');
-  });
-
-  it('seeds the device revision from registration and updates with that revision', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(deviceSummaryFixture('device-a', 0)))
-      .mockResolvedValueOnce(jsonResponse({ saved: ['wizard_completed'], requires_restart: [], revision: 1 }));
-    vi.stubGlobal('fetch', fetchMock);
-
-    const registered = await registerManagedDevice({
-      router_host: '192.168.88.1',
-      router_port: 443,
-      router_scheme: 'https',
-      router_username: 'admin',
-      router_password: 'secret',
-      accept_invalid_certs: false,
-      poll_interval_secs: 3,
-    });
-    await updateManagedDeviceConfig(registered.device_id, { wizard_completed: true });
-
-    const [postUrl, postInit] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(postUrl).toBe('/api/managed-devices');
-    expect(postInit.method).toBe('POST');
-    const [putUrl, putInit] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(putUrl).toBe('/api/managed-devices/device-a/config');
-    expect(JSON.parse(String(putInit.body))).toEqual({
-      wizard_completed: true,
-      expected_revision: 0,
-    });
   });
 
   it('keeps one revision queue per device and refreshes only the conflicted device', async () => {
@@ -529,7 +496,7 @@ describe('managed devices', () => {
 
   it('parses managed and deleted detail and classifies unavailable devices', async () => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(deviceSummaryFixture('device-a', 2, true)))
+      .mockResolvedValueOnce(jsonResponse(deviceSummaryFixture('device-a', 2)))
       .mockResolvedValueOnce(jsonResponse({
         ...deviceSummaryFixture('device-gone'),
         lifecycle: 'deleted',
@@ -543,7 +510,6 @@ describe('managed devices', () => {
     await expect(fetchManagedDevice('device-a')).resolves.toMatchObject({
       device_id: 'device-a',
       lifecycle: 'managed',
-      onboarding_complete: true,
     });
     await expect(fetchManagedDevice('device-gone')).resolves.toMatchObject({
       lifecycle: 'deleted',

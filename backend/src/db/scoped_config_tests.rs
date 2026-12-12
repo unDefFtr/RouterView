@@ -1,7 +1,9 @@
 use super::*;
 use crate::config::Config;
 use crate::config_store::ServiceConfig;
-use crate::db::device_config::ManagedDeviceConnection;
+use crate::db::device_config::{
+    ManagedCredentialWrite, ManagedDeviceConfigWrite, ManagedDeviceConnection,
+};
 use crate::secrets::{device_password_slot, EncryptedSecret, SecretCipher};
 use std::sync::{Arc, Barrier};
 
@@ -95,9 +97,15 @@ fn concurrent_a_b_credentials_and_stale_revisions_cannot_cross_owners() {
                 let secret = encrypt(&cipher, &db, public, plain);
                 barrier.wait();
                 assert_eq!(
-                    db.save_managed_device_config(id, public, 0, &[], Some(&secret), false, true)
-                        .unwrap()
-                        .map(|update| update.revision),
+                    db.save_managed_device_config(
+                        id,
+                        public,
+                        0,
+                        &ManagedDeviceConfigWrite::default(),
+                        ManagedCredentialWrite::Replace(secret),
+                    )
+                    .unwrap()
+                    .map(|update| update.revision),
                     Some(1)
                 );
             });
@@ -111,10 +119,11 @@ fn concurrent_a_b_credentials_and_stale_revisions_cannot_cross_owners() {
             1,
             "device/A",
             0,
-            &[("host", "stale-host")],
-            None,
-            true,
-            true
+            &ManagedDeviceConfigWrite {
+                connection: Some(connection("stale-host")),
+                ..Default::default()
+            },
+            ManagedCredentialWrite::Clear,
         )
         .unwrap(),
         None
@@ -126,8 +135,14 @@ fn concurrent_a_b_credentials_and_stale_revisions_cannot_cross_owners() {
     assert!(password(&db, 1, "device/A").unwrap() == b"password-a");
     // The router id and public identity must agree; a crossed pair never writes.
     assert_eq!(
-        db.save_managed_device_config(1, "device/B", 1, &[], None, true, true)
-            .unwrap(),
+        db.save_managed_device_config(
+            1,
+            "device/B",
+            1,
+            &ManagedDeviceConfigWrite::default(),
+            ManagedCredentialWrite::Clear,
+        )
+        .unwrap(),
         None
     );
     assert_eq!(
@@ -139,14 +154,20 @@ fn concurrent_a_b_credentials_and_stale_revisions_cannot_cross_owners() {
 }
 
 #[test]
-fn interval_display_and_onboarding_keep_generation_but_clear_fences() {
+fn interval_and_display_keep_generation_but_clear_fences() {
     let db = devices();
     let cipher = SecretCipher::from_bytes([17; 32]);
     let secret = encrypt(&cipher, &db, "device/A", b"password-a");
     assert_eq!(
-        db.save_managed_device_config(1, "device/A", 0, &[], Some(&secret), false, true)
-            .unwrap()
-            .map(|update| update.revision),
+        db.save_managed_device_config(
+            1,
+            "device/A",
+            0,
+            &ManagedDeviceConfigWrite::default(),
+            ManagedCredentialWrite::Replace(secret),
+        )
+        .unwrap()
+        .map(|update| update.revision),
         Some(1)
     );
     let before = generation(&db, 1);
@@ -155,14 +176,12 @@ fn interval_display_and_onboarding_keep_generation_but_clear_fences() {
             1,
             "device/A",
             1,
-            &[
-                ("poll_interval_secs", "10"),
-                ("display_name", "Edge router"),
-                ("onboarding_state", "complete"),
-            ],
-            None,
-            false,
-            false
+            &ManagedDeviceConfigWrite {
+                poll_interval_secs: Some(10),
+                display_name: Some(Some("Edge router".into())),
+                ..Default::default()
+            },
+            ManagedCredentialWrite::Keep,
         )
         .unwrap()
         .map(|update| update.revision),
@@ -180,12 +199,17 @@ fn interval_display_and_onboarding_keep_generation_but_clear_fences() {
         .unwrap();
     assert_eq!(config.poll_interval_secs, 10);
     assert_eq!(config.display_name.as_deref(), Some("Edge router"));
-    assert_eq!(config.onboarding_state, "complete");
 
     assert_eq!(
-        db.save_managed_device_config(1, "device/A", 2, &[], None, true, true)
-            .unwrap()
-            .map(|update| update.revision),
+        db.save_managed_device_config(
+            1,
+            "device/A",
+            2,
+            &ManagedDeviceConfigWrite::default(),
+            ManagedCredentialWrite::Clear,
+        )
+        .unwrap()
+        .map(|update| update.revision),
         Some(3)
     );
     assert_eq!(generation(&db, 1), before + 1);
@@ -197,10 +221,11 @@ fn interval_display_and_onboarding_keep_generation_but_clear_fences() {
             1,
             "device/A",
             3,
-            &[("display_name", "  ")],
-            None,
-            false,
-            false
+            &ManagedDeviceConfigWrite {
+                display_name: Some(Some("  ".into())),
+                ..Default::default()
+            },
+            ManagedCredentialWrite::Keep,
         )
         .unwrap()
         .map(|update| update.revision),
@@ -239,12 +264,13 @@ fn generation_overflow_rolls_back_config_revision_and_secret_together() {
             1,
             "device/A",
             0,
-            &[("host", "changed")],
-            Some(&secret),
-            false,
-            true,
+            &ManagedDeviceConfigWrite {
+                connection: Some(connection("changed")),
+                ..Default::default()
+            },
+            ManagedCredentialWrite::Replace(secret),
         )
-        .expect_err("generation overflow must fail before writing");
+        .expect_err("generation overflow must roll back the transaction");
     assert!(matches!(error, rusqlite::Error::InvalidQuery));
     let config = db
         .load_managed_device_config(
@@ -291,7 +317,6 @@ fn registration_allocates_identity_config_and_secret_atomically() {
         .unwrap();
     assert_eq!(config.host, "192.0.2.1");
     assert_eq!(config.revision, 0);
-    assert_eq!(config.onboarding_state, "pending");
     assert_eq!(config.display_name.as_deref(), Some("Edge"));
     assert_eq!(config.password.as_deref(), Some(&b"password-a"[..]));
 
@@ -356,9 +381,15 @@ fn service_config_revision_is_independent_of_device_revisions() {
     let cipher = SecretCipher::from_bytes([17; 32]);
     let secret = encrypt(&cipher, &db, "device/A", b"password-a");
     assert_eq!(
-        db.save_managed_device_config(1, "device/A", 0, &[], Some(&secret), false, true)
-            .unwrap()
-            .map(|update| update.revision),
+        db.save_managed_device_config(
+            1,
+            "device/A",
+            0,
+            &ManagedDeviceConfigWrite::default(),
+            ManagedCredentialWrite::Replace(secret),
+        )
+        .unwrap()
+        .map(|update| update.revision),
         Some(1)
     );
     let stored = db.get_all_config().unwrap();
@@ -465,7 +496,6 @@ fn tombstone_retires_the_owner_and_clears_scoped_state() {
     );
     let row = db.find_managed_device("device/A").unwrap().unwrap();
     assert_eq!(row.management_state, "deleted");
-    assert_eq!(row.onboarding_state, None);
     assert!(!row.password_set);
 }
 

@@ -14,13 +14,6 @@ const devices = computed(() => registry.devices);
 const loading = computed(() => registry.state === 'loading' && devices.value.length === 0);
 const failed = computed(() => registry.state === 'error');
 const empty = computed(() => registry.state === 'ready' && devices.value.length === 0);
-const selectionRequired = computed(() =>
-  devices.value.length > 1 && registry.selectedDeviceId === null,
-);
-const suppressedNotice = computed(() => devices.value.length === 1
-  && registry.selectedDeviceId === null
-  && registry.autoSelectionSuppressed);
-
 type PendingAction = 'testing' | 'deleting';
 const actionState = ref<Record<string, PendingAction | undefined>>({});
 const testResults = ref<Record<string, { success: boolean; text: string }>>({});
@@ -207,13 +200,6 @@ onUnmounted(() => {
       </div>
 
       <template v-else>
-        <p v-if="selectionRequired" class="directory-hint" role="status">
-          请选择一台受管设备以查看实时数据。
-        </p>
-        <p v-else-if="suppressedNotice" class="directory-hint" role="status">
-          已删除一台设备；剩余设备不会自动选中，请手动选择。
-        </p>
-
         <ul class="device-list">
           <li
             v-for="device in devices"
@@ -227,9 +213,6 @@ onUnmounted(() => {
               <span class="device-state">
                 <span class="state-dot" :class="deviceReadiness(device.readiness).tone" />
                 {{ deviceReadiness(device.readiness).label }}
-              </span>
-              <span v-if="!device.onboarding_complete" class="device-onboarding">
-                待完成初始配置
               </span>
             </div>
 
@@ -453,14 +436,6 @@ onUnmounted(() => {
 .state-dot.stale { background: var(--color-warning, #f59e0b); }
 .state-dot.offline { background: var(--color-danger); }
 
-.device-onboarding {
-  padding: 2px 8px;
-  border-radius: 100px;
-  background: var(--color-warning-subtle, var(--color-bg-hover));
-  color: var(--color-warning, #f59e0b);
-  font-size: 0.68rem;
-  white-space: nowrap;
-}
 
 .device-row[aria-current] {
   border-color: var(--color-accent-border);

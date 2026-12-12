@@ -38,7 +38,6 @@ function managedDevice(
     lifecycle: 'managed',
     hardware_identity: null,
     configured: true,
-    onboarding_complete: true,
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
@@ -126,11 +125,10 @@ describe('ManagedDevicesView', () => {
     expect(wrapper.find('.router-link[data-name="managed-device-add"]').exists()).toBe(false);
   });
 
-  it('lists every device with its readiness and onboarding state', async () => {
+  it('lists every device with its readiness state', async () => {
     apiMocks.listManagedDevices.mockResolvedValue([
       managedDevice('device-aaaaaaaa', { display_name: ' Branch A ' }),
       managedDevice('device-bbbbbbbb', {
-        onboarding_complete: false,
         readiness: {
           state: 'starting',
           reason: 'starting',
@@ -150,10 +148,8 @@ describe('ManagedDevicesView', () => {
     expect(rows[0].text()).toContain('Branch A');
     expect(rows[0].text()).toContain('在线');
     expect(rows[1].text()).toContain('未命名设备');
-    expect(rows[1].text()).toContain('待完成初始配置');
     expect(rows[1].text()).toContain('启动中');
     expect(rows[0].get('.device-id').attributes('title')).toBe('device-aaaaaaaa');
-    expect(wrapper.text()).toContain('请选择一台受管设备以查看实时数据。');
   });
 
   it('shows test success and failure in their own rows', async () => {
@@ -189,7 +185,8 @@ describe('ManagedDevicesView', () => {
     ]);
     apiMocks.deleteManagedDevice.mockResolvedValue(undefined);
     const { wrapper, registry } = await mountView();
-    expect(registry.selectDevice('device-aaaaaaaa')).toBe(true);
+    registry.routeDeviceId = 'device-aaaaaaaa';
+    registry.routeResolution = 'selected';
     await flushPromises();
 
     await wrapper.get('[data-delete-device="device-aaaaaaaa"]').trigger('click');
@@ -211,7 +208,6 @@ describe('ManagedDevicesView', () => {
     expect(registry.devices.map(device => device.device_id)).toEqual(['device-bbbbbbbb']);
     expect(registry.selectedDeviceId).toBeNull();
     expect(registry.removalNotice).toBe('已删除受管设备。历史流量仍可查询。');
-    expect(wrapper.text()).toContain('已删除一台设备；剩余设备不会自动选中，请手动选择。');
     expect(wrapper.text()).toContain('已删除受管设备。历史流量仍可查询。');
   });
 

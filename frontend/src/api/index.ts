@@ -959,8 +959,6 @@ export interface ManagedDeviceConfigPatch {
   accept_invalid_certs?: boolean;
   poll_interval_secs?: number;
   display_name?: string | null;
-  wizard_completed?: boolean;
-  onboarding_state?: 'pending' | 'complete';
 }
 
 export interface ConnectionTestResult {
@@ -992,7 +990,6 @@ export interface ManagedDeviceSummary {
   lifecycle: ManagedDeviceLifecycle;
   hardware_identity: string | null;
   configured: boolean;
-  onboarding_complete: boolean;
   config_revision: number | null;
   poll_interval_secs: number | null;
   deleted_at_ms: number | null;
@@ -1015,8 +1012,6 @@ export interface ManagedDeviceConfigView {
   password_set: boolean;
   accept_invalid_certs: boolean;
   poll_interval_secs: number;
-  onboarding_state: 'pending' | 'complete';
-  wizard_completed: boolean;
   allow_insecure_router_http: boolean;
 }
 
@@ -1094,7 +1089,6 @@ function parseManagedDeviceSummary(value: unknown, path = 'response'): ManagedDe
     lifecycle: asEnum(record.lifecycle, DEVICE_LIFECYCLES, `${path}.lifecycle`, 'known lifecycle'),
     hardware_identity: asNullableString(record.hardware_identity, `${path}.hardware_identity`),
     configured: asBoolean(record.configured, `${path}.configured`),
-    onboarding_complete: asBoolean(record.onboarding_complete, `${path}.onboarding_complete`),
     config_revision: record.config_revision === null
       ? null
       : asInteger(record.config_revision, `${path}.config_revision`),
@@ -1116,10 +1110,6 @@ function parseManagedDeviceConfig(value: unknown): ManagedDeviceConfigView {
   const record = asRecord(value);
   const routerType = asString(record.router_type, 'response.router_type');
   if (routerType !== 'routeros') schemaError('response.router_type', 'routeros');
-  const onboardingState = asString(record.onboarding_state, 'response.onboarding_state');
-  if (onboardingState !== 'pending' && onboardingState !== 'complete') {
-    schemaError('response.onboarding_state', 'pending or complete');
-  }
   return {
     device_id: asString(record.device_id, 'response.device_id'),
     display_name: asNullableString(record.display_name, 'response.display_name'),
@@ -1132,8 +1122,6 @@ function parseManagedDeviceConfig(value: unknown): ManagedDeviceConfigView {
     password_set: asBoolean(record.password_set, 'response.password_set'),
     accept_invalid_certs: asBoolean(record.accept_invalid_certs, 'response.accept_invalid_certs'),
     poll_interval_secs: asInteger(record.poll_interval_secs, 'response.poll_interval_secs'),
-    onboarding_state: onboardingState,
-    wizard_completed: asBoolean(record.wizard_completed, 'response.wizard_completed'),
     allow_insecure_router_http: asBoolean(
       record.allow_insecure_router_http,
       'response.allow_insecure_router_http',
@@ -1168,7 +1156,7 @@ class ConfigQueue<T extends { revision: number }> {
 
   constructor(private readonly path: string, private readonly parse: Parser<T>) {}
 
-  advance(revision: number): void {
+  private advance(revision: number): void {
     if (this.revision === null || revision > this.revision) this.revision = revision;
   }
 
@@ -1217,7 +1205,7 @@ class ConfigQueue<T extends { revision: number }> {
 
 let serviceConfig = new ConfigQueue('/config', parseServiceConfig);
 // A null entry is a deletion tombstone until the registry admits the ID again.
-let deviceConfigs = new Map<string, ConfigQueue<ManagedDeviceConfigView> | null>();
+const deviceConfigs = new Map<string, ConfigQueue<ManagedDeviceConfigView> | null>();
 
 function deviceConfig(deviceId: string): ConfigQueue<ManagedDeviceConfigView> {
   const queue = deviceConfigs.get(deviceId);
@@ -1274,7 +1262,6 @@ export async function fetchManagedDeviceConfig(
 export async function registerManagedDevice(
   payload: RegisterManagedDeviceRequest,
 ): Promise<ManagedDeviceSummary> {
-  const session = deviceConfigs;
   const summary = await apiRequest('/managed-devices', parseManagedDeviceSummary, {
     method: 'POST', body: payload,
   });
@@ -1283,9 +1270,6 @@ export async function registerManagedDevice(
     && summary.workspace_id !== payload.workspace_id
   ) {
     throw new ApiSchemaError('Registration response does not match the requested workspace');
-  }
-  if (session === deviceConfigs && session.get(summary.device_id) !== null) {
-    deviceConfig(summary.device_id).advance(summary.config_revision ?? 0);
   }
   return summary;
 }
@@ -1323,7 +1307,7 @@ export function resetConfigState(): void {
   serviceConfig.close();
   serviceConfig = new ConfigQueue('/config', parseServiceConfig);
   for (const queue of deviceConfigs.values()) queue?.close();
-  deviceConfigs = new Map();
+  deviceConfigs.clear();
 }
 
 export async function testManagedDeviceDraft(

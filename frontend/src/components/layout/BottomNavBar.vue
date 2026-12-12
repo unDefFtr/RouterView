@@ -3,18 +3,6 @@ import { useNavigation } from '@/composables/useNavigation';
 import { RouterLink } from 'vue-router';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 
-const iconNameMap: Record<string, string> = {
-  grid: 'grid',
-  monitor: 'monitor',
-  chart: 'bar-chart-2',
-  layers: 'layers',
-  settings: 'settings',
-};
-
-function featherName(icon: string): string {
-  return iconNameMap[icon] || icon;
-}
-
 const { items, activeId } = useNavigation();
 </script>
 
@@ -28,7 +16,7 @@ const { items, activeId } = useNavigation();
       :to="item.route"
       :aria-current="activeId === item.id ? 'page' : undefined"
     >
-      <FeatherIcon :name="featherName(item.icon)" :size="20" :stroke-width="1.8" />
+      <FeatherIcon :name="item.icon" :size="20" :stroke-width="1.8" />
       <span class="bottom-nav-label">{{ item.label }}</span>
     </RouterLink>
   </nav>

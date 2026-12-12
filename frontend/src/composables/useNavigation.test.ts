@@ -2,33 +2,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { useNavigation } from './useNavigation';
 import { useAuthStore } from '@/stores/auth';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
-import type { ManagedDeviceSummary } from '@/api';
+import { enterDevice } from '@/test/deviceRoute';
 
 const navMocks = vi.hoisted(() => ({
-  route: { name: 'device-dashboard' as string | undefined },
+  route: { name: 'device-dashboard' as string | undefined, meta: { workspaceScoped: false } },
 }));
 
 vi.mock('vue-router', () => ({
   useRoute: () => navMocks.route,
 }));
-
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
 
 function authenticateAsAdmin(): void {
   const auth = useAuthStore();
@@ -50,14 +32,12 @@ describe('useNavigation', () => {
     navMocks.route.name = 'device-dashboard';
   });
 
-  it('points every device section at the directory without a selection', () => {
+  it('offers the global directories and service settings outside device routes', () => {
     authenticateAsAdmin();
     const { items } = useNavigation();
 
     expect(items.value.map(item => item.route)).toEqual([
       '/workspaces',
-      '/managed-devices',
-      '/managed-devices',
       '/managed-devices',
       '/settings',
     ]);
@@ -65,10 +45,7 @@ describe('useNavigation', () => {
 
   it('builds section routes from the selected device', () => {
     authenticateAsAdmin();
-    const registry = useDeviceRegistryStore();
-    registry.devices = [managedDevice('device-a')];
-    registry.state = 'ready';
-    expect(registry.selectDevice('device-a')).toBe(true);
+    enterDevice('device-a');
 
     const { items } = useNavigation();
 
@@ -77,22 +54,22 @@ describe('useNavigation', () => {
       '/managed-devices/device-a/dashboard',
       '/managed-devices/device-a/terminals',
       '/managed-devices/device-a/traffic',
-      '/settings',
+      '/managed-devices/device-a/settings',
     ]);
   });
 
-  it('maps canonical route names to section ids and leaves others unhighlighted', () => {
+  it('highlights the active directory or device section', () => {
     navMocks.route.name = 'device-dashboard';
-    expect(useNavigation().activeId.value).toBe('overview');
+    expect(useNavigation().activeId.value).toBe('device-dashboard');
 
     navMocks.route.name = 'device-terminals';
-    expect(useNavigation().activeId.value).toBe('devices');
+    expect(useNavigation().activeId.value).toBe('device-terminals');
 
     navMocks.route.name = 'device-settings';
     expect(useNavigation().activeId.value).toBe('settings');
 
     navMocks.route.name = 'managed-devices';
-    expect(useNavigation().activeId.value).toBe('');
+    expect(useNavigation().activeId.value).toBe('managed-devices');
   });
 
   it('shows settings only for a capability that may configure it', () => {

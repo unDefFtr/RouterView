@@ -90,8 +90,8 @@ pub(crate) fn import_once<T>(
     validate_config(i)?;
     tx.execute(
         "INSERT INTO managed_device_config(router_id, router_type, host, port, scheme, username,
-         accept_invalid_certs, poll_interval_secs, onboarding_state, revision)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0)",
+         accept_invalid_certs, poll_interval_secs, revision)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
         params![
             id,
             i.router_type,

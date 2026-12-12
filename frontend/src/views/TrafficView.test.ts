@@ -4,11 +4,10 @@ import { createPinia, setActivePinia } from 'pinia';
 import TrafficView from './TrafficView.vue';
 import {
   ApiError,
-  type ManagedDeviceSummary,
   type TrafficHistoryResponse,
   type TrafficRouterSourcesResponse,
 } from '@/api/index';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { enterDevice } from '@/test/deviceRoute';
 import { deferred } from '@/test/deferred';
 
 const apiMocks = vi.hoisted(() => ({
@@ -39,23 +38,6 @@ vi.mock('@/composables/useECharts', async () => {
 vi.mock('@/composables/useEChartsDataZoom', () => ({
   useEChartsDataZoom: vi.fn(),
 }));
-
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
 
 const interfaceMetadata = (id: string) => ({
   id,
@@ -166,13 +148,6 @@ function trafficResponse(routerId = 'router-1', downloadBytes = '0'): TrafficHis
 
 let pinia: ReturnType<typeof createPinia>;
 
-function setRegistry(deviceIds: string[], selected: string | null = null): void {
-  const registry = useDeviceRegistryStore();
-  registry.devices = deviceIds.map(managedDevice);
-  registry.state = 'ready';
-  if (selected) expect(registry.selectDevice(selected)).toBe(true);
-}
-
 function mountView() {
   return mount(TrafficView, {
     global: {
@@ -193,7 +168,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('disambiguates duplicate names and queries by canonical interface id', async () => {
-    setRegistry(['router-1'], 'router-1');
+    enterDevice('router-1');
     const wrapper = mountView();
     await flushPromises();
     expect(wrapper.find('select[aria-label="选择流量设备"]').exists()).toBe(false);
@@ -218,7 +193,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('queries the explicitly selected managed device', async () => {
-    setRegistry(['router-1'], 'router-1');
+    enterDevice('router-1');
     const wrapper = mountView();
     await flushPromises();
 
@@ -229,38 +204,12 @@ describe('TrafficView interface selection', () => {
       { routerId: 'router-1' },
       expect.any(AbortSignal),
     );
-    expect(wrapper.text()).not.toContain('暂无受管设备');
-    expect(wrapper.text()).not.toContain('检测到多台受管设备');
     expect(wrapper.get('select[aria-label="选择 WAN 接口"]').attributes('disabled'))
       .toBeUndefined();
   });
 
-  it('shows an explicit notice and loads nothing when no device is managed', async () => {
-    setRegistry([]);
-    const wrapper = mountView();
-    await flushPromises();
-
-    expect(apiMocks.fetchTrafficHistory).not.toHaveBeenCalled();
-    expect(wrapper.get('[role="status"]').text()).toContain('暂无受管设备，无法加载流量历史');
-    expect(wrapper.get('select[aria-label="选择 WAN 接口"]').attributes('disabled'))
-      .toBeDefined();
-  });
-
-  it('requires an explicit selection when several devices are managed', async () => {
-    setRegistry(['router-1', 'router-2']);
-    apiMocks.fetchTrafficRouters.mockResolvedValue(twoRouterSources());
-    const wrapper = mountView();
-    await flushPromises();
-
-    expect(apiMocks.fetchTrafficHistory).not.toHaveBeenCalled();
-    expect(wrapper.get('[role="status"]').text())
-      .toContain('检测到多台受管设备，请明确选择设备后再查看流量历史');
-    expect(wrapper.get('select[aria-label="选择 WAN 接口"]').attributes('disabled'))
-      .toBeDefined();
-  });
-
   it('reports a managed device that has no traffic history', async () => {
-    setRegistry(['router-missing'], 'router-missing');
+    enterDevice('router-missing');
     const wrapper = mountView();
     await flushPromises();
 
@@ -271,15 +220,14 @@ describe('TrafficView interface selection', () => {
   it('discards a late response for a previous device selection', async () => {
     const { promise, resolve } = deferred<TrafficHistoryResponse>();
     apiMocks.fetchTrafficHistory.mockReturnValueOnce(promise);
-    setRegistry(['router-1', 'router-2'], 'router-1');
+    enterDevice('router-1', ['router-1', 'router-2']);
     apiMocks.fetchTrafficRouters.mockResolvedValue(twoRouterSources());
     const wrapper = mountView();
     await flushPromises();
     expect(apiMocks.fetchTrafficHistory).toHaveBeenCalledTimes(1);
 
     apiMocks.fetchTrafficHistory.mockResolvedValue(trafficResponse('router-2', '2048'));
-    const registry = useDeviceRegistryStore();
-    expect(registry.selectDevice('router-2')).toBe(true);
+    enterDevice('router-2');
     await flushPromises();
 
     expect(apiMocks.fetchTrafficHistory).toHaveBeenLastCalledWith(
@@ -297,7 +245,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('announces a localized empty-history error', async () => {
-    setRegistry(['router-1'], 'router-1');
+    enterDevice('router-1');
     apiMocks.fetchTrafficHistory.mockRejectedValue(new ApiError(404, {
       code: 'traffic_history_not_found',
       message: 'traffic history has not been initialized',
@@ -314,7 +262,7 @@ describe('TrafficView interface selection', () => {
   });
 
   it('exports CSV for the selected device with the exact-point ceiling', async () => {
-    setRegistry(['router-1'], 'router-1');
+    enterDevice('router-1');
     const wrapper = mountView();
     await flushPromises();
     apiMocks.fetchTrafficHistory.mockClear();
@@ -337,14 +285,14 @@ describe('TrafficView interface selection', () => {
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     const { promise, resolve } = deferred<TrafficHistoryResponse>();
-    setRegistry(['router-1', 'router-2'], 'router-1');
+    enterDevice('router-1', ['router-1', 'router-2']);
     apiMocks.fetchTrafficRouters.mockResolvedValue(twoRouterSources());
     const wrapper = mountView();
     await flushPromises();
 
     apiMocks.fetchTrafficHistory.mockReturnValueOnce(promise);
     await wrapper.get('button.export-btn').trigger('click');
-    expect(useDeviceRegistryStore().selectDevice('router-2')).toBe(true);
+    enterDevice('router-2');
     await flushPromises();
 
     resolve(trafficResponse('router-1'));

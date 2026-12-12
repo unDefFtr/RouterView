@@ -3,7 +3,6 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import { useDeviceConnectionTest } from '@/composables/useDeviceConnectionTest';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useWorkspaceRegistryStore } from '@/stores/workspaceRegistry';
 import {
   ApiError,
@@ -14,7 +13,6 @@ import { isAbortError } from '@/utils/trafficHistory';
 
 const router = useRouter();
 const route = useRoute();
-const registry = useDeviceRegistryStore();
 const workspaceRegistry = useWorkspaceRegistryStore();
 
 const form = reactive({
@@ -181,11 +179,7 @@ async function submit(): Promise<void> {
     if (generation !== submitGeneration) return;
     form.router_password = '';
     if (selectedWorkspaceId !== null) void workspaceRegistry.load();
-    // A refresh failure still navigates: the route guard retries and
-    // classifies the device from the backend.
-    await registry.load();
-    if (generation !== submitGeneration) return;
-    registry.selectDevice(created.device_id);
+    // The router guard resolves the newly created device from the canonical URL.
     await router.replace({
       name: 'device-dashboard',
       params: { deviceId: created.device_id },

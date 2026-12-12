@@ -29,7 +29,6 @@ function managedDevice(
     lifecycle,
     hardware_identity: null,
     configured: true,
-    onboarding_complete: true,
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
@@ -58,52 +57,23 @@ describe('canonical device routes', () => {
     apiMocks.fetchManagedDevice.mockReset();
   });
 
-  it('redirects legacy device paths to the canonical URL for one device', async () => {
-    apiMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
+  it('routes the root and unmatched legacy paths to workspaces', async () => {
     const router = createTestRouter();
-    const registry = useDeviceRegistryStore();
 
     await router.push('/');
-    expect(router.currentRoute.value.name).toBe('device-dashboard');
-    expect(router.currentRoute.value.fullPath).toBe('/managed-devices/device-a/dashboard');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
 
     await router.push('/traffic');
-    expect(router.currentRoute.value.name).toBe('device-traffic');
-    expect(router.currentRoute.value.fullPath).toBe('/managed-devices/device-a/traffic');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
 
     await router.push('/devices');
-    expect(router.currentRoute.value.name).toBe('device-terminals');
-    expect(router.currentRoute.value.fullPath).toBe('/managed-devices/device-a/terminals');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
 
-    expect(registry.selectedDeviceId).toBe('device-a');
-    expect(registry.routeDeviceId).toBe('device-a');
-    expect(registry.routeDeviceState).toBe('selected');
-  });
+    await router.push('/wizard');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
 
-  it('sends legacy paths to the directory with zero devices', async () => {
-    apiMocks.listManagedDevices.mockResolvedValue([]);
-    const router = createTestRouter();
-
-    await router.push('/');
+    await router.push('/managed-devices');
     expect(router.currentRoute.value.name).toBe('managed-devices');
-    expect(router.currentRoute.value.fullPath).toBe('/managed-devices');
-  });
-
-  it('never redirects a legacy path from an existing selection with several devices', async () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [managedDevice('device-a'), managedDevice('device-b')];
-    registry.state = 'ready';
-    expect(registry.selectDevice('device-a')).toBe(true);
-    apiMocks.listManagedDevices.mockResolvedValue([
-      managedDevice('device-a'),
-      managedDevice('device-b'),
-    ]);
-    const router = createTestRouter();
-
-    await router.push('/traffic');
-
-    expect(router.currentRoute.value.name).toBe('managed-devices');
-    expect(registry.selectedDeviceId).toBe('device-a');
   });
 
   it('redirects a bare device URL to its dashboard section', async () => {

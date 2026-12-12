@@ -40,7 +40,6 @@ function device() {
     lifecycle: 'managed',
     hardware_identity: null,
     configured: true,
-    onboarding_complete: false,
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,

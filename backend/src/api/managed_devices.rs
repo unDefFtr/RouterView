@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 
 use crate::backends::{RouterBackend, RouterConnectionConfig, RouterType};
 use crate::db::device_config::{
-    validate_connection, ManagedDeviceConfig, ManagedDeviceConnection, ManagedDeviceRow,
+    validate_connection, ManagedCredentialWrite, ManagedDeviceConfig, ManagedDeviceConfigWrite,
+    ManagedDeviceConnection, ManagedDeviceRow,
 };
 use crate::db::ManagedRouterBinding;
 use crate::error::{ApiJson, ApiPath, AppError};
@@ -90,8 +91,6 @@ pub struct UpdateManagedDeviceConfigRequest {
     poll_interval_secs: Option<u64>,
     display_name: Option<String>,
     password_mode: Option<PasswordMode>,
-    wizard_completed: Option<BoolValue>,
-    onboarding_state: Option<String>,
 }
 
 /// Explicit connection draft for a test. An empty draft means "use the saved
@@ -324,7 +323,6 @@ pub(crate) fn detail_body(
         "lifecycle": row.management_state,
         "hardware_identity": row.hardware_identity,
         "configured": configured,
-        "onboarding_complete": row.onboarding_state.as_deref() == Some("complete"),
         "config_revision": row.config_revision,
         "poll_interval_secs": row.poll_interval_secs,
         "deleted_at_ms": row.deleted_at_ms,
@@ -359,8 +357,6 @@ fn config_view(
         "password_set": config.password.is_some(),
         "accept_invalid_certs": config.accept_invalid_certs,
         "poll_interval_secs": config.poll_interval_secs,
-        "onboarding_state": config.onboarding_state,
-        "wizard_completed": config.onboarding_state == "complete",
         "allow_insecure_router_http": allow_insecure_router_http,
     })
 }
@@ -559,13 +555,18 @@ pub async fn put_config(
         )?
         .ok_or_else(|| AppError::Conflict("the managed device has no configuration row".into()))?;
 
+    if current.revision != body.expected_revision {
+        return Err(AppError::Conflict(
+            "configuration was modified by another request".into(),
+        ));
+    }
     let mut saved: Vec<&'static str> = Vec::new();
     let mut connection = ManagedDeviceConnection {
-        router_type: current.router_type.clone(),
-        host: current.host.clone(),
+        router_type: current.router_type,
+        host: current.host,
         port: current.port,
-        scheme: current.scheme.clone(),
-        username: current.username.clone(),
+        scheme: current.scheme,
+        username: current.username,
         accept_invalid_certs: current.accept_invalid_certs,
         poll_interval_secs: current.poll_interval_secs,
     };
@@ -612,42 +613,11 @@ pub async fn put_config(
     let display_name = match body.display_name.as_deref() {
         Some(value) => {
             saved.push("display_name");
-            display_name(Some(value))?
+            Some(display_name(Some(value))?)
         }
-        None => current.display_name.clone(),
+        None => None,
     };
-    let onboarding_state = match (
-        body.onboarding_state.as_deref(),
-        body.wizard_completed
-            .as_ref()
-            .map(|value| value.get("wizard_completed"))
-            .transpose()?,
-    ) {
-        (Some(state), Some(complete)) => {
-            let expected = if complete { "complete" } else { "pending" };
-            if state != expected {
-                return Err(AppError::InvalidData(
-                    "onboarding_state and wizard_completed disagree".into(),
-                ));
-            }
-            saved.push("wizard_completed");
-            Some(state.to_string())
-        }
-        (Some(state), None) => {
-            if !matches!(state, "pending" | "complete") {
-                return Err(AppError::InvalidData(
-                    "onboarding_state must be pending or complete".into(),
-                ));
-            }
-            saved.push("onboarding_state");
-            Some(state.to_string())
-        }
-        (None, Some(complete)) => {
-            saved.push("wizard_completed");
-            Some(if complete { "complete" } else { "pending" }.to_string())
-        }
-        (None, None) => None,
-    };
+
     if connection_changed
         || body.password_mode.is_some()
         || body.router_password.is_some()
@@ -667,17 +637,13 @@ pub async fn put_config(
             PasswordMode::Keep
         }
     });
-    let mut secret = None;
-    let mut clear_secret = false;
-    match password_mode {
-        PasswordMode::Keep => {
-            if connection_changed {
-                return Err(AppError::InvalidData(
-                    "changing router connection fields requires password_mode=replace and a complete credential"
-                        .into(),
-                ));
-            }
-        }
+    if connection_changed && !matches!(password_mode, PasswordMode::Replace) {
+        return Err(AppError::InvalidData(
+            "changing router connection fields requires a replacement credential".into(),
+        ));
+    }
+    let credential = match password_mode {
+        PasswordMode::Keep => ManagedCredentialWrite::Keep,
         PasswordMode::Replace => {
             let password = body.router_password.as_deref().ok_or_else(|| {
                 AppError::InvalidData(
@@ -685,63 +651,27 @@ pub async fn put_config(
                 )
             })?;
             require_password(password)?;
-            secret = Some(
-                state
-                    .secret_cipher
-                    .encrypt(
-                        &state.instance_id,
-                        &device_password_slot(&device_id),
-                        password.as_bytes(),
-                    )
-                    .map_err(|error| AppError::Secret(error.to_string()))?,
-            );
+            let secret = state
+                .secret_cipher
+                .encrypt(
+                    &state.instance_id,
+                    &device_password_slot(&device_id),
+                    password.as_bytes(),
+                )
+                .map_err(|error| AppError::Secret(error.to_string()))?;
             saved.push("router_password");
+            ManagedCredentialWrite::Replace(secret)
         }
         PasswordMode::Clear => {
-            if connection_changed {
-                return Err(AppError::InvalidData(
-                    "changing router connection fields requires a replacement credential".into(),
-                ));
-            }
-            clear_secret = true;
             saved.push("router_password");
+            ManagedCredentialWrite::Clear
         }
-    }
-
-    let mut values: Vec<(&str, String)> = Vec::new();
-    if connection_changed {
-        values.push(("router_type", connection.router_type.clone()));
-        values.push(("host", connection.host.clone()));
-        values.push(("port", connection.port.to_string()));
-        values.push(("scheme", connection.scheme.clone()));
-        values.push(("username", connection.username.clone()));
-        values.push((
-            "accept_invalid_certs",
-            if connection.accept_invalid_certs {
-                "1".into()
-            } else {
-                "0".into()
-            },
-        ));
-    }
-    if body.poll_interval_secs.is_some() {
-        values.push((
-            "poll_interval_secs",
-            connection.poll_interval_secs.to_string(),
-        ));
-    }
-    if body.display_name.is_some() {
-        values.push(("display_name", display_name.clone().unwrap_or_default()));
-    }
-    if let Some(state) = onboarding_state.as_deref() {
-        values.push(("onboarding_state", state.to_string()));
-    }
-    let value_refs = values
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect::<Vec<_>>();
-
-    let credential_changed = secret.is_some() || clear_secret;
+    };
+    let write = ManagedDeviceConfigWrite {
+        connection: connection_changed.then_some(connection),
+        poll_interval_secs: body.poll_interval_secs,
+        display_name,
+    };
     let command = state
         .device_coordinator
         .begin_device_command(&device_id)
@@ -756,11 +686,9 @@ pub async fn put_config(
             .save_managed_device_config(
                 row.router_id,
                 &device_id,
-                body.expected_revision,
-                &value_refs,
-                secret.as_ref(),
-                clear_secret,
-                connection_changed || credential_changed,
+                current.revision,
+                &write,
+                credential,
             )?
             .ok_or_else(|| {
                 AppError::Conflict("configuration was modified by another request".into())
@@ -893,7 +821,6 @@ mod tests {
             username: "saved-admin".into(),
             accept_invalid_certs: false,
             poll_interval_secs: 7,
-            onboarding_state: "pending".into(),
             revision: 4,
             password: password.map(|value| value.as_bytes().to_vec()),
         }

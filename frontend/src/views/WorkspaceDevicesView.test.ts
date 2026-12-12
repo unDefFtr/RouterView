@@ -33,7 +33,7 @@ function member(deviceId: string, workspaceId = 'a'): WorkspaceMember {
   return {
     device_id: deviceId, workspace_id: workspaceId, asset_id: null,
     added_at_ms: 10, display_name: deviceId, lifecycle: 'managed', hardware_identity: null,
-    configured: true, onboarding_complete: true, config_revision: 0,
+    configured: true, config_revision: 0,
     poll_interval_secs: 3, deleted_at_ms: null, readiness: null,
   };
 }

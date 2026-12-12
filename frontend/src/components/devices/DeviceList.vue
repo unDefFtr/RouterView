@@ -31,15 +31,6 @@ const registry = useDeviceRegistryStore();
 const deviceId = computed(() => registry.selectedDeviceId);
 const searchQuery = ref('');
 
-const selectionNotice = computed(() => {
-  switch (registry.selectionState) {
-    case 'empty': return '暂无受管设备';
-    case 'selection_required': return '请选择受管设备';
-    case 'error': return '受管设备列表加载失败';
-    default: return null;
-  }
-});
-
 // ── Preload vendor lookups when device list changes ──────
 watch(
   () => props.devices,
@@ -115,12 +106,7 @@ function onClick(device: Device) {
       />
     </div>
 
-    <!-- Selection / connection banner -->
-    <div v-if="selectionNotice" class="connection-banner" role="status">
-      <FeatherIcon name="alert-triangle" :size="14" />
-      <span>{{ selectionNotice }}</span>
-    </div>
-    <div v-else-if="!store.routerosConnected" class="connection-banner">
+    <div v-if="!store.routerosConnected" class="connection-banner">
       <FeatherIcon name="alert-triangle" :size="14" />
       <span>RouterOS 未连接</span>
     </div>

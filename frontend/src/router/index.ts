@@ -1,47 +1,13 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteLocationNormalized, RouteRecordRaw, Router } from 'vue-router';
-import { listManagedDevices } from '@/api';
 import type { Capability } from '@/api';
 import { useAuthStore } from '@/stores/auth';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useWorkspaceRegistryStore } from '@/stores/workspaceRegistry';
 
-type LegacyDeviceTarget = 'dashboard' | 'traffic' | 'terminals';
-
 const routes: RouteRecordRaw[] = [
-  {
-    path: '/',
-    name: 'dashboard',
-    component: () => import('@/views/DashboardView.vue'),
-    meta: {
-      title: '网络概况',
-      requiresAuth: true,
-      requiresWizard: true,
-      legacyDeviceTarget: 'dashboard',
-    },
-  },
-  {
-    path: '/devices',
-    name: 'devices',
-    component: () => import('@/views/DevicesView.vue'),
-    meta: {
-      title: '终端设备',
-      requiresAuth: true,
-      requiresWizard: true,
-      legacyDeviceTarget: 'terminals',
-    },
-  },
-  {
-    path: '/traffic',
-    name: 'traffic',
-    component: () => import('@/views/TrafficView.vue'),
-    meta: {
-      title: '流量历史',
-      requiresAuth: true,
-      requiresWizard: true,
-      legacyDeviceTarget: 'traffic',
-    },
-  },
+  { path: '/', redirect: { name: 'workspaces' } },
+  { path: '/:pathMatch(.*)*', redirect: { name: 'workspaces' } },
   {
     path: '/managed-devices',
     name: 'managed-devices',
@@ -62,7 +28,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/managed-devices/:deviceId',
     component: () => import('@/components/layout/DeviceRouteLayout.vue'),
-    meta: { requiresAuth: true, requiresWizard: true, deviceScoped: true },
+    meta: { requiresAuth: true, deviceScoped: true },
     children: [
       {
         path: '',
@@ -144,15 +110,8 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: '设置',
       requiresAuth: true,
-      requiresWizard: true,
       capability: 'configure',
     },
-  },
-  {
-    path: '/wizard',
-    name: 'wizard',
-    component: () => import('@/views/WizardView.vue'),
-    meta: { title: '初始配置', fullScreen: true, requiresAuth: true, capability: 'configure' },
   },
   {
     path: '/sessions',
@@ -161,7 +120,6 @@ const routes: RouteRecordRaw[] = [
     meta: {
       title: '会话与配对',
       requiresAuth: true,
-      requiresWizard: true,
       capability: 'manage_sessions',
     },
   },
@@ -214,37 +172,19 @@ export async function authNavigationGuard(to: RouteLocationNormalized) {
   }
   if (isOidcCompletion) return true;
   if (to.name === 'setup-required') {
-    return auth.authenticated ? { name: 'dashboard' } : { name: 'login' };
+    return auth.authenticated ? { name: 'workspaces' } : { name: 'login' };
   }
-  if (to.meta.guestOnly && auth.authenticated) return { name: 'dashboard' };
+  if (to.meta.guestOnly && auth.authenticated) return { name: 'workspaces' };
   if (to.meta.requiresAuth && !auth.authenticated) {
     return { name: 'login', query: { redirect: to.fullPath } };
   }
 
   const capability = to.meta.capability as Capability | undefined;
-  if (capability && !auth.can(capability)) return { name: 'dashboard' };
+  if (capability && !auth.can(capability)) return { name: 'workspaces' };
 
-  const enteringWizard = to.name === 'wizard';
-  if (auth.authenticated && (enteringWizard || (to.meta.requiresWizard && auth.can('configure')))) {
-    try {
-      const devices = await listManagedDevices();
-      const needsWizard = devices.length === 0
-        || (devices.length === 1 && !devices[0].onboarding_complete);
-      if (enteringWizard && !needsWizard) return { name: 'dashboard' };
-      if (!enteringWizard && needsWizard && auth.can('configure')) return { name: 'wizard' };
-    } catch {
-      // Let the destination render the backend connection state.
-    }
-  }
   return true;
 }
 
-/**
- * Canonical device routes resolve their URL id into the registry selection and
- * always render, so the route shell can own the invalid states. Legacy paths
- * redirect only when exactly one managed device exists; the guard never picks
- * a device from the current selection, list order, or recency.
- */
 export async function deviceNavigationGuard(to: RouteLocationNormalized) {
   const registry = useDeviceRegistryStore();
 
@@ -252,19 +192,6 @@ export async function deviceNavigationGuard(to: RouteLocationNormalized) {
     const deviceId = to.params.deviceId;
     if (typeof deviceId === 'string') await registry.resolveDeviceRoute(deviceId);
     return true;
-  }
-
-  const target = to.meta.legacyDeviceTarget as LegacyDeviceTarget | undefined;
-  if (target !== undefined) {
-    const loaded = await registry.load();
-    if (!loaded) return { name: 'managed-devices' };
-    if (registry.devices.length === 1) {
-      return {
-        name: `device-${target}`,
-        params: { deviceId: registry.devices[0].device_id },
-      };
-    }
-    return { name: 'managed-devices' };
   }
 
   registry.clearRouteResolution();

@@ -4,23 +4,11 @@ import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 
-const iconNameMap: Record<string, string> = {
-  grid: 'grid',
-  monitor: 'monitor',
-  chart: 'bar-chart-2',
-  layers: 'layers',
-  settings: 'settings',
-};
-
-function featherName(icon: string): string {
-  return iconNameMap[icon] || icon;
-}
-
 const { items, activeId } = useNavigation();
 
 // Settings lives in the bottom gear slot, not in the main nav strip
 const navItems = computed(() => items.value.filter(i => i.id !== 'settings'));
-const hasSettings = computed(() => items.value.some(i => i.id === 'settings'));
+const settings = computed(() => items.value.find(i => i.id === 'settings'));
 </script>
 
 <template>
@@ -35,19 +23,20 @@ const hasSettings = computed(() => items.value.some(i => i.id === 'settings'));
       :title="item.label"
     >
 
-      <FeatherIcon :name="featherName(item.icon)" :size="22" :stroke-width="1.8" />
+      <FeatherIcon :name="item.icon" :size="22" :stroke-width="1.8" />
 
       <span class="nav-label">{{ item.label }}</span>
     </RouterLink>
   </nav>
 
   <!-- Settings gear at bottom -->
-  <div v-if="hasSettings" class="sidebar-bottom">
+  <div v-if="settings" class="sidebar-bottom">
     <RouterLink
       class="settings-btn"
       :class="{ active: activeId === 'settings' }"
-      title="设置"
-      to="/settings"
+      :title="settings.label"
+      :aria-label="settings.label"
+      :to="settings.route"
       :aria-current="activeId === 'settings' ? 'page' : undefined"
     >
       <FeatherIcon name="settings" :size="20" :stroke-width="1.8" />

@@ -85,7 +85,7 @@ onMounted(() => {
   <div v-if="resolution === 'selected' && workspace" class="workspace-shell">
     <header class="workspace-header">
       <div class="workspace-heading">
-        <RouterLink class="directory-link" :to="{ name: 'workspaces', query: { directory: '1' } }">
+        <RouterLink class="directory-link" :to="{ name: 'workspaces' }">
           <FeatherIcon name="arrow-left" :size="14" />
           <span>工作区目录</span>
         </RouterLink>
@@ -147,7 +147,7 @@ onMounted(() => {
         :disabled="retrying"
         @click="retry"
       >{{ retrying ? '重试中…' : '重试' }}</button>
-      <RouterLink class="route-link" :to="{ name: 'workspaces', query: { directory: '1' } }">工作区目录</RouterLink>
+      <RouterLink class="route-link" :to="{ name: 'workspaces' }">工作区目录</RouterLink>
     </div>
   </div>
 </template>

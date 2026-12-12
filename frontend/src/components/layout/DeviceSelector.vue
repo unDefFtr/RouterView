@@ -9,39 +9,13 @@ const route = useRoute();
 const router = useRouter();
 const registry = useDeviceRegistryStore();
 
-type Section = 'dashboard' | 'traffic' | 'terminals' | 'settings';
-
-const SECTION_BY_ROUTE_NAME: Record<string, Section> = {
-  'device-dashboard': 'dashboard',
-  'device-traffic': 'traffic',
-  'device-terminals': 'terminals',
-  'device-settings': 'settings',
-};
-
-const section = computed<Section>(() =>
-  SECTION_BY_ROUTE_NAME[typeof route.name === 'string' ? route.name : ''] ?? 'dashboard',
-);
-
-const loading = computed(() => registry.state === 'loading' && registry.devices.length === 0);
-const empty = computed(() => registry.state === 'ready' && registry.devices.length === 0);
-const disabled = computed(() => loading.value || empty.value);
-const selectedValue = computed(() => registry.selectedDeviceId ?? '');
-const selectedDevice = computed(() => registry.selectedDevice);
 const readiness = computed(() =>
-  selectedDevice.value ? deviceReadiness(selectedDevice.value.readiness) : null,
-);
-const showNotice = computed(() =>
-  registry.removalNotice !== null && registry.selectedDeviceId === null,
+  registry.selectedDevice ? deviceReadiness(registry.selectedDevice.readiness) : null,
 );
 
 async function onChange(event: Event): Promise<void> {
   const deviceId = (event.target as HTMLSelectElement).value;
-  if (!registry.managedIds.has(deviceId)) return;
-  await router.push({ name: `device-${section.value}`, params: { deviceId } });
-}
-
-async function openDirectory(): Promise<void> {
-  await router.push({ name: 'managed-devices' });
+  await router.push({ name: route.name, params: { deviceId } });
 }
 </script>
 
@@ -51,13 +25,9 @@ async function openDirectory(): Promise<void> {
       <select
         class="selector-input"
         aria-label="选择受管设备"
-        :value="selectedValue"
-        :disabled="disabled"
+        :value="registry.selectedDeviceId"
         @change="onChange"
       >
-        <option v-if="loading" value="">加载设备…</option>
-        <option v-else-if="empty" value="">暂无受管设备</option>
-        <option v-else-if="registry.selectedDeviceId === null" value="" disabled>选择受管设备</option>
         <option
           v-for="device in registry.devices"
           :key="device.device_id"
@@ -71,17 +41,6 @@ async function openDirectory(): Promise<void> {
         :class="readiness.tone"
       >{{ readiness.label }}</span>
     </label>
-
-    <button
-      v-if="showNotice"
-      type="button"
-      class="notice-button"
-      :aria-label="`${registry.removalNotice} 打开受管设备列表`"
-      :title="registry.removalNotice ?? undefined"
-      @click="openDirectory"
-    >
-      <FeatherIcon name="alert-triangle" :size="14" />
-    </button>
 
     <RouterLink
       class="manage-link"
@@ -123,11 +82,6 @@ async function openDirectory(): Promise<void> {
   cursor: pointer;
 }
 
-.selector-input:disabled {
-  opacity: 0.65;
-  cursor: not-allowed;
-}
-
 .selector-readiness {
   display: inline-flex;
   align-items: center;
@@ -154,7 +108,6 @@ async function openDirectory(): Promise<void> {
   color: var(--color-danger);
 }
 
-.notice-button,
 .manage-link {
   display: inline-flex;
   align-items: center;
@@ -169,11 +122,6 @@ async function openDirectory(): Promise<void> {
   cursor: pointer;
 }
 
-.notice-button {
-  color: var(--color-warning, #f59e0b);
-}
-
-.notice-button:hover,
 .manage-link:hover {
   background: var(--color-bg-hover);
   color: var(--color-text-primary);

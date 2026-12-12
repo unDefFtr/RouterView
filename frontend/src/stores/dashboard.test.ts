@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import type { ManagedDeviceSummary } from '@/api';
 import type {
   DashboardSnapshot,
   DashboardUpdate,
@@ -9,24 +8,7 @@ import type {
   WanEntry,
 } from '@/types/dashboard';
 import { useDashboardStore } from './dashboard';
-import { useDeviceRegistryStore } from './deviceRegistry';
-
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
+import { enterDevice } from '@/test/deviceRoute';
 
 const system = (model: string): SystemInfo => ({
   model,
@@ -118,12 +100,6 @@ const update = (
   ...patch,
 });
 
-function selectDevice(deviceId: string): void {
-  const registry = useDeviceRegistryStore();
-  registry.devices = [managedDevice(deviceId)];
-  expect(registry.selectDevice(deviceId)).toBe(true);
-}
-
 describe('dashboard store', () => {
   beforeEach(() => setActivePinia(createPinia()));
 
@@ -131,13 +107,13 @@ describe('dashboard store', () => {
     const store = useDashboardStore();
     const timestamp = new Date().toISOString();
 
-    selectDevice('device-a');
+    enterDevice('device-a');
     store.applySnapshot('device-a', snapshot({
       system: system('A'),
       wans: [wan('ether1', 1_000, 100)],
       wan_traffic_points: [point(timestamp, 1_000, 'ether1')],
     }));
-    selectDevice('device-b');
+    enterDevice('device-b');
     store.applySnapshot('device-b', snapshot({
       system: system('B'),
       wans: [wan('ether1', 2_000, 200)],
@@ -151,12 +127,12 @@ describe('dashboard store', () => {
 
     store.selectWan('ether1');
     expect(store.selectedWan).toBe('ether1');
-    selectDevice('device-a');
+    enterDevice('device-a');
     expect(store.selectedWan).toBeNull();
     expect(store.deviceState('device-b')?.selectedWan).toBe('ether1');
 
     store.selectWan('ether1');
-    selectDevice('device-b');
+    enterDevice('device-b');
     expect(store.currentDownloadBps).toBe(2_000);
     expect(store.selectedWan).toBe('ether1');
   });
@@ -179,7 +155,7 @@ describe('dashboard store', () => {
     for (const deviceId of ['device-a', 'device-b', 'device-c']) {
       store.applySnapshot(deviceId, snapshot({ wans: [wan('ether1', 1, 1)] }));
     }
-    selectDevice('device-b');
+    enterDevice('device-b');
     store.selectWan('ether1');
     store.selectInterface('wan-1', 'ether1');
 
@@ -206,7 +182,7 @@ describe('dashboard store', () => {
     const store = useDashboardStore();
     const now = Date.now();
     store.wsConnected = true;
-    selectDevice('device-a');
+    enterDevice('device-a');
     store.applyConnectionStatus('device-a', true, new Date(now).toISOString());
 
     expect(store.routerosConnected).toBe(true);
@@ -215,12 +191,12 @@ describe('dashboard store', () => {
     store.refreshFreshness(now + 45_001);
     expect(store.isLive).toBe(false);
 
-    selectDevice('device-b');
+    enterDevice('device-b');
     expect(store.routerosConnected).toBe(false);
     expect(store.isLive).toBe(false);
 
     store.refreshFreshness(now);
-    selectDevice('device-a');
+    enterDevice('device-a');
     store.markDeviceReset('device-a');
     expect(store.routerosConnected).toBe(false);
     expect(store.isLive).toBe(false);
@@ -238,7 +214,7 @@ describe('dashboard store', () => {
     store.setDeviceError('device-a', 'device_stream_closed');
     expect(store.deviceState('device-a')?.lastError).toBe('device_stream_closed');
     expect(store.lastError).toBeNull();
-    selectDevice('device-a');
+    enterDevice('device-a');
     expect(store.lastError).toBe('device_stream_closed');
   });
 
@@ -272,7 +248,7 @@ describe('dashboard store', () => {
     store.applySnapshot('device-a', snapshot({ wans: [wan('ether1', 1, 1), wan('ether2', 2, 2)] }));
     store.applySnapshot('device-b', snapshot({ wans: [wan('ether1', 3, 3), wan('ether2', 4, 4)] }));
 
-    selectDevice('device-a');
+    enterDevice('device-a');
     store.selectWan('ether2');
     expect(store.deviceState('device-a')?.selectedWan).toBe('ether2');
     expect(store.deviceState('device-b')?.selectedWan).toBeNull();
@@ -285,7 +261,7 @@ describe('dashboard store', () => {
     expect(store.deviceState('device-a')?.selectedWan).toBe('ether1');
     expect(store.deviceState('device-b')?.selectedInterfaceKey).toBeNull();
 
-    selectDevice('device-b');
+    enterDevice('device-b');
     store.selectWan('ether1');
     expect(store.deviceState('device-a')?.selectedWan).toBe('ether1');
     expect(store.deviceState('device-b')?.selectedWan).toBe('ether1');

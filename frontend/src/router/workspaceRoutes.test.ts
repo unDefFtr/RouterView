@@ -101,12 +101,10 @@ async function settle(): Promise<void> {
   await flushPromises();
 }
 
-/** Pause the onboarding decision while Settings navigation is pending. */
-function holdSettingsGuard() {
+function holdSettingsGuard(router: Router) {
   const hold = deferred<void>();
-  apiMocks.listManagedDevices.mockImplementationOnce(async () => {
-    await hold.promise;
-    return [{ onboarding_complete: true }];
+  router.beforeEach(async to => {
+    if (to.name === 'settings') await hold.promise;
   });
   return hold;
 }
@@ -120,7 +118,6 @@ beforeEach(() => {
     display_name: 'Device A',
     lifecycle: 'managed',
     configured: true,
-    onboarding_complete: true,
     hardware_identity: null,
     config_revision: 0,
     poll_interval_secs: 3,
@@ -166,44 +163,6 @@ describe('workspace directory cardinality', () => {
     expect(wrapper.findAll('.workspace-row')).toHaveLength(2);
     expect(registry.routeWorkspaceId).toBeNull();
   });
-
-  it('treats ?directory=1 as a compatible directory URL at any cardinality', async () => {
-    apiMocks.listWorkspaces.mockResolvedValue([workspace('a')]);
-    const { router, wrapper, registry } = await mountAt('/workspaces?directory=1');
-
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
-    expect(router.currentRoute.value.name).toBe('workspaces');
-    expect(wrapper.findAll('.workspace-row')).toHaveLength(1);
-    expect(registry.routeWorkspaceId).toBeNull();
-  });
-
-  it('does not redirect a delayed query-only directory navigation after a sole read', async () => {
-    const directory = deferred<WorkspaceSummary[]>();
-    apiMocks.listWorkspaces.mockReturnValueOnce(directory.promise);
-    const { router, registry } = await mountAt('/workspaces');
-    await flushPromises();
-
-    const hold = deferred<void>();
-    const removeGuard = router.beforeEach(async (to) => {
-      if (to.name === 'workspaces' && to.query.directory === '1') await hold.promise;
-      return true;
-    });
-    const navigating = router.push('/workspaces?directory=1');
-    await flushPromises();
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
-
-    directory.resolve([workspace('a')]);
-    await flushPromises();
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
-    expect(registry.routeWorkspaceId).toBeNull();
-
-    hold.resolve(undefined);
-    expect(isNavigationFailure(await navigating)).toBe(false);
-    removeGuard();
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
-    expect(router.currentRoute.value.name).toBe('workspaces');
-    expect(registry.routeWorkspaceId).toBeNull();
-  });
 });
 
 describe('directory creation and cancelled departures', () => {
@@ -216,7 +175,7 @@ describe('directory creation and cancelled departures', () => {
 
   it('enters the created Workspace when no newer navigation competes', async () => {
     apiMocks.createWorkspace.mockResolvedValue(workspace('created'));
-    const { router, wrapper, registry } = await mountAt('/workspaces?directory=1');
+    const { router, wrapper, registry } = await mountAt('/workspaces');
     await beginCreate(wrapper);
 
     expect(router.currentRoute.value.fullPath).toBe('/workspaces/created/topology');
@@ -226,18 +185,18 @@ describe('directory creation and cancelled departures', () => {
   it('keeps a newer Settings navigation authoritative over a delayed creation', async () => {
     const creation = deferred<WorkspaceSummary>();
     apiMocks.createWorkspace.mockReturnValueOnce(creation.promise);
-    const { router, wrapper, registry } = await mountAt('/workspaces?directory=1');
+    const { router, wrapper, registry } = await mountAt('/workspaces');
     await beginCreate(wrapper);
 
-    const settingsGuard = holdSettingsGuard();
+    const settingsGuard = holdSettingsGuard(router);
     const settings = router.push('/settings');
     await flushPromises();
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
 
     creation.resolve(workspace('created'));
     await flushPromises();
     expect(registry.knownIds.has('created')).toBe(true);
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
 
     settingsGuard.resolve();
     expect(isNavigationFailure(await settings)).toBe(false);
@@ -247,14 +206,14 @@ describe('directory creation and cancelled departures', () => {
   it('keeps a created Workspace discoverable after a cancelled departure', async () => {
     const creation = deferred<WorkspaceSummary>();
     apiMocks.createWorkspace.mockReturnValueOnce(creation.promise);
-    const { router, wrapper, registry } = await mountAt('/workspaces?directory=1');
+    const { router, wrapper, registry } = await mountAt('/workspaces');
     await beginCreate(wrapper);
 
-    const settingsGuard = holdSettingsGuard();
+    const settingsGuard = holdSettingsGuard(router);
     const settings = router.push('/settings');
     await flushPromises();
 
-    const cancelled = await router.push('/workspaces?directory=1');
+    const cancelled = await router.push('/workspaces');
     expect(isNavigationFailure(cancelled, NavigationFailureType.duplicated)).toBe(true);
     settingsGuard.resolve();
     expect(isNavigationFailure(await settings)).toBe(true);
@@ -263,7 +222,7 @@ describe('directory creation and cancelled departures', () => {
     creation.resolve(workspace('created'));
     await settle();
 
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
     expect(registry.knownIds.has('created')).toBe(true);
     expect(wrapper.findAll('.workspace-row')).toHaveLength(1);
     expect(wrapper.text()).toContain('Workspace created');
@@ -277,7 +236,7 @@ describe('directory creation and cancelled departures', () => {
     await flushPromises();
     expect(wrapper.find('[role="status"]').exists()).toBe(true);
 
-    const settingsGuard = holdSettingsGuard();
+    const settingsGuard = holdSettingsGuard(router);
     const settings = router.push('/settings');
     await flushPromises();
 
@@ -304,7 +263,7 @@ describe('directory creation and cancelled departures', () => {
     const { router, wrapper, registry } = await mountAt('/workspaces');
     await flushPromises();
 
-    const settingsGuard = holdSettingsGuard();
+    const settingsGuard = holdSettingsGuard(router);
     const settings = router.push('/settings');
     await flushPromises();
     await router.push('/workspaces');
@@ -329,7 +288,7 @@ describe('directory session isolation', () => {
     apiMocks.listWorkspaces
       .mockResolvedValueOnce([])
       .mockResolvedValue([workspace('new-session')]);
-    const { router, wrapper, registry, auth } = await mountAt('/workspaces?directory=1');
+    const { router, wrapper, registry, auth } = await mountAt('/workspaces');
     await wrapper.get('.directory-panel .btn-primary').trigger('click');
     await wrapper.get('#workspace-create-name').setValue('Old session');
     await wrapper.get('form').trigger('submit');
@@ -342,7 +301,7 @@ describe('directory session isolation', () => {
     creation.resolve(workspace('old-session'));
     await settle();
 
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
     expect(registry.knownIds.has('old-session')).toBe(false);
     expect(registry.knownIds.has('new-session')).toBe(true);
   });
@@ -501,7 +460,7 @@ describe('workspace guards', () => {
   it('cancels an old route resolution when the authenticated session is replaced', async () => {
     const auth = authenticate();
     const router = createTestRouter();
-    await router.push('/workspaces?directory=1');
+    await router.push('/workspaces');
     const pending = deferred<WorkspaceSummary[]>();
     apiMocks.listWorkspaces.mockReturnValueOnce(pending.promise);
     const navigating = router.push('/workspaces/a/settings');
@@ -511,18 +470,18 @@ describe('workspace guards', () => {
     pending.resolve([workspace('a')]);
     await navigating;
     expect(auth.authenticated).toBe(true);
-    expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
+    expect(router.currentRoute.value.fullPath).toBe('/workspaces');
     expect(useWorkspaceRegistryStore().routeWorkspaceId).toBeNull();
     expect(useWorkspaceRegistryStore().workspaces).toEqual([]);
   });
 
-  it('installs the shared guards only once per router', async () => {
+  it('releases device scope on return to the workspace directory', async () => {
     authenticate();
     const router = createTestRouter();
-    installNavigationGuards(router);
-    installNavigationGuards(router);
-    await router.push('/settings');
-    expect(router.currentRoute.value.name).toBe('settings');
-    expect(apiMocks.listManagedDevices).toHaveBeenCalledTimes(1);
+    await router.push('/managed-devices/device-a/dashboard');
+    expect(useDeviceRegistryStore().selectedDeviceId).toBe('device-a');
+    await router.push('/');
+    expect(router.currentRoute.value.name).toBe('workspaces');
+    expect(useDeviceRegistryStore().selectedDeviceId).toBeNull();
   });
 });

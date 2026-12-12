@@ -39,7 +39,6 @@ function member(overrides: Record<string, unknown> = {}) {
     lifecycle: 'managed',
     hardware_identity: null,
     configured: true,
-    onboarding_complete: true,
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,

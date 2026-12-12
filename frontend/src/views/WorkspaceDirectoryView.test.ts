@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   deleteWorkspace: vi.fn(),
   routerPush: vi.fn(),
   // Navigation lifecycle races are covered by the router integration tests.
-  route: { name: 'workspaces', fullPath: '/workspaces?directory=1', query: { directory: '1' } },
+  route: { name: 'workspaces' },
   beforeRouteLeave: vi.fn(),
 }));
 vi.mock('@/api', async (original) => ({ ...(await original<Record<string, unknown>>()), listWorkspaces: mocks.listWorkspaces, createWorkspace: mocks.createWorkspace, deleteWorkspace: mocks.deleteWorkspace }));

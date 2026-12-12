@@ -3,10 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import TrafficChart from './TrafficChart.vue';
-import type { ManagedDeviceSummary, TrafficHistoryResponse } from '@/api/index';
+import type { TrafficHistoryResponse } from '@/api/index';
 import type { DashboardSnapshot } from '@/types/dashboard';
 import { useDashboardStore } from '@/stores/dashboard';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import { enterDevice } from '@/test/deviceRoute';
 import { deferred } from '@/test/deferred';
 
 const apiMocks = vi.hoisted(() => ({
@@ -34,23 +34,6 @@ vi.mock('@/composables/useECharts', async () => {
     }),
   };
 });
-
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
 
 function interfaceMetadata(id: string, name = 'ether1') {
   return {
@@ -136,13 +119,6 @@ function snapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot
   };
 }
 
-function selectDevice(deviceId: string): void {
-  const registry = useDeviceRegistryStore();
-  registry.devices = [managedDevice(deviceId)];
-  registry.state = 'ready';
-  expect(registry.selectDevice(deviceId)).toBe(true);
-}
-
 let pinia: ReturnType<typeof createPinia>;
 
 function mountChart() {
@@ -168,7 +144,7 @@ describe('TrafficChart device scoping', () => {
   });
 
   it('requests history for the selected device and its canonical selector', async () => {
-    selectDevice('device-a');
+    enterDevice('device-a');
     const wrapper = mountChart();
     await flushPromises();
 
@@ -199,7 +175,7 @@ describe('TrafficChart device scoping', () => {
   it('drops a late response from the previously selected device', async () => {
     const { promise, resolve } = deferred<TrafficHistoryResponse>();
     apiMocks.fetchTrafficHistory.mockReturnValueOnce(promise);
-    selectDevice('device-a');
+    enterDevice('device-a');
     const wrapper = mountChart();
     await flushPromises();
     expect(apiMocks.fetchTrafficHistory).toHaveBeenCalledTimes(1);
@@ -207,7 +183,7 @@ describe('TrafficChart device scoping', () => {
     apiMocks.fetchTrafficHistory.mockResolvedValue(trafficResponse([
       { timestamp_ms: Date.now(), download_bps: 2_222, upload_bps: 222 },
     ]));
-    selectDevice('device-b');
+    enterDevice('device-b');
     await flushPromises();
     await nextTick();
     expect(lastSeriesData()).toContain(2_222);
@@ -226,14 +202,14 @@ describe('TrafficChart device scoping', () => {
   it('drops a late error from the previously selected device', async () => {
     const { promise, reject } = deferred<TrafficHistoryResponse>();
     apiMocks.fetchTrafficHistory.mockReturnValueOnce(promise);
-    selectDevice('device-a');
+    enterDevice('device-a');
     const wrapper = mountChart();
     await flushPromises();
 
     apiMocks.fetchTrafficHistory.mockResolvedValue(trafficResponse([
       { timestamp_ms: Date.now(), download_bps: 2_222, upload_bps: 222 },
     ]));
-    selectDevice('device-b');
+    enterDevice('device-b');
     await flushPromises();
 
     reject(new Error('late failure'));
@@ -245,7 +221,7 @@ describe('TrafficChart device scoping', () => {
   });
 
   it('resolves a WAN name to a unique interface key and keeps duplicates on the WAN fallback', async () => {
-    selectDevice('device-a');
+    enterDevice('device-a');
     useDashboardStore().applySnapshot('device-a', snapshot({
       wans: [
         { wan_name: 'ether1', wan_ip: '1', gateway_ip: '1', online: true, download_bps: 1, upload_bps: 1, is_primary: true },
@@ -286,7 +262,7 @@ describe('TrafficChart device scoping', () => {
 
   it('merges live points over history for overlapping timestamps', async () => {
     const timestamp = new Date().toISOString();
-    selectDevice('device-a');
+    enterDevice('device-a');
     useDashboardStore().applySnapshot('device-a', snapshot({
       traffic: { points: [{ timestamp, download_bps: 999, upload_bps: 99 }] },
     }));
@@ -300,18 +276,6 @@ describe('TrafficChart device scoping', () => {
     const data = lastSeriesData();
     expect(data).toHaveLength(1);
     expect(data[0]).toBe(999);
-    wrapper.unmount();
-  });
-
-  it('issues no request without a selected device', async () => {
-    const registry = useDeviceRegistryStore();
-    registry.devices = [];
-    registry.state = 'ready';
-    const wrapper = mountChart();
-    await flushPromises();
-
-    expect(apiMocks.fetchTrafficHistory).not.toHaveBeenCalled();
-    expect(wrapper.text()).toContain('暂无受管设备，历史回填已停用');
     wrapper.unmount();
   });
 });

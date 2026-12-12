@@ -127,7 +127,7 @@ describe('SetupRequiredView', () => {
       'correct-horse-battery',
     );
     expect(useAuthStore().authenticated).toBe(true);
-    expect(mocks.replace).toHaveBeenCalledWith({ name: 'wizard' });
+    expect(mocks.replace).toHaveBeenCalledWith({ name: 'workspaces' });
     expect((wrapper.get('#setup-token').element as HTMLInputElement).value).toBe('');
     expect((wrapper.get('#setup-password').element as HTMLInputElement).value).toBe('');
   });
@@ -165,7 +165,7 @@ describe('SetupRequiredView', () => {
     expect((wrapper.get('#setup-password').element as HTMLInputElement).value).toBe('');
   });
 
-  it('refreshes after a setup conflict and routes an authenticated browser to the wizard', async () => {
+  it('refreshes after a setup conflict and routes an authenticated browser to the workspace directory', async () => {
     mocks.setupAdmin.mockRejectedValue(new mocks.ApiError(409));
     mocks.fetchAuthStatus.mockResolvedValue({
       setup_required: false,
@@ -181,7 +181,7 @@ describe('SetupRequiredView', () => {
 
     expect(mocks.fetchMe).toHaveBeenCalledOnce();
     expect(useAuthStore().authenticated).toBe(true);
-    expect(mocks.replace).toHaveBeenCalledWith({ name: 'wizard' });
+    expect(mocks.replace).toHaveBeenCalledWith({ name: 'workspaces' });
   });
 
   it('surfaces setup backoff while preserving inputs for a later retry', async () => {

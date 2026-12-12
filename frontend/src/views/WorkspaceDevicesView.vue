@@ -282,9 +282,6 @@ onUnmounted(() => {
                 <span class="state-dot" :class="deviceReadiness(device.readiness).tone" />
                 {{ deviceReadiness(device.readiness).label }}
               </span>
-              <span v-if="!device.onboarding_complete" class="device-onboarding">
-                待完成初始配置
-              </span>
             </div>
 
             <div class="device-actions">
@@ -528,15 +525,6 @@ onUnmounted(() => {
 .state-dot.online { background: var(--color-success); }
 .state-dot.stale { background: var(--color-warning, #f59e0b); }
 .state-dot.offline { background: var(--color-danger); }
-
-.device-onboarding {
-  padding: 2px 8px;
-  border-radius: 100px;
-  background: var(--color-warning-subtle, var(--color-bg-hover));
-  color: var(--color-warning, #f59e0b);
-  font-size: 0.68rem;
-  white-space: nowrap;
-}
 
 .move-control {
   display: flex;

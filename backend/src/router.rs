@@ -609,7 +609,7 @@ mod tests {
         assert!(uuid::Uuid::parse_str(&device_id).is_ok());
         assert_eq!(detail["lifecycle"], "managed");
         assert_eq!(detail["configured"], true);
-        assert_eq!(detail["onboarding_complete"], false);
+        assert!(detail.get("onboarding_complete").is_none());
         assert_eq!(detail["config_revision"], 0);
         assert!(detail.get("password_set").is_none());
         assert!(!detail.to_string().contains("device-secret"));
@@ -776,7 +776,17 @@ mod tests {
             .unwrap();
         assert_eq!(stale.status(), StatusCode::CONFLICT);
 
+        for field in ["wizard_completed", "onboarding_state"] {
+            let rejected = mutation(&client, &server, &admin, reqwest::Method::PUT, &path)
+                .json(&json!({"expected_revision": 1, (field): true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
         let (_, config) = get_json(&client, &server, &admin, &path).await;
+        assert!(config.get("wizard_completed").is_none());
+        assert!(config.get("onboarding_state").is_none());
         assert_eq!(config["revision"], 1);
         assert!(matches!(
             config["display_name"].as_str(),

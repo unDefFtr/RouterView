@@ -3,15 +3,16 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, reactive } from 'vue';
 import App from './App.vue';
-import type { ManagedDeviceSummary } from '@/api';
 import { useAuthStore } from '@/stores/auth';
 import { useDashboardStore } from '@/stores/dashboard';
+import { managedDevice } from '@/test/deviceRoute';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
+import type { ManagedDeviceSummary } from '@/api';
 import { deferred } from '@/test/deferred';
 
 const appMocks = vi.hoisted(() => ({
   route: {
-    name: 'dashboard' as string,
+    name: 'workspaces' as string,
     fullPath: '/',
     meta: { fullScreen: false, requiresAuth: true } as Record<string, unknown>,
   },
@@ -65,23 +66,6 @@ vi.mock('@/api', async (importOriginal) => ({
   setupAdmin: vi.fn(),
 }));
 
-function managedDevice(deviceId: string): ManagedDeviceSummary {
-  return {
-    device_id: deviceId,
-    display_name: null,
-    lifecycle: 'managed',
-    hardware_identity: null,
-    configured: true,
-    onboarding_complete: true,
-    config_revision: 0,
-    poll_interval_secs: 3,
-    deleted_at_ms: null,
-    workspace_id: 'workspace-a',
-    asset_id: null,
-    readiness: null,
-  };
-}
-
 function authenticate(): void {
   const auth = useAuthStore();
   auth.user = {
@@ -126,7 +110,7 @@ describe('App authenticated lifecycle', () => {
       setup_required: false, authenticated: false, oidc: null,
     });
     appMocks.listManagedDevices.mockResolvedValue([]);
-    appMocks.route.name = 'dashboard';
+    appMocks.route.name = 'workspaces';
     appMocks.route.fullPath = '/';
     appMocks.route.meta = { fullScreen: false, requiresAuth: true };
     appMocks.websocketStore = reactive({
@@ -143,7 +127,7 @@ describe('App authenticated lifecycle', () => {
     setActivePinia(pinia);
     authenticate();
     const registry = useDeviceRegistryStore();
-    await registry.load();
+    await registry.resolveDeviceRoute('device-a');
     expect(registry.selectedDeviceId).toBe('device-a');
     expect(appMocks.setSelectedDevice).not.toHaveBeenCalled();
 
@@ -170,11 +154,11 @@ describe('App authenticated lifecycle', () => {
     await flushPromises();
     expect(appMocks.setSelectedDevice.mock.calls.map(call => call[0])).toEqual([null]);
 
-    registry.selectDevice('device-a');
+    await registry.resolveDeviceRoute('device-a');
     await flushPromises();
-    registry.selectDevice('device-b');
+    await registry.resolveDeviceRoute('device-b');
     await flushPromises();
-    registry.selectDevice('device-a');
+    await registry.resolveDeviceRoute('device-a');
     await flushPromises();
 
     expect(appMocks.setSelectedDevice.mock.calls.map(call => call[0]))
@@ -185,42 +169,28 @@ describe('App authenticated lifecycle', () => {
     expect(appMocks.replace).not.toHaveBeenCalled();
   });
 
-  it('loads the registry, selects the sole device and subscribes over /ws/v2', async () => {
+  it('starts only the service stream on global pages even with a single device', async () => {
     appMocks.listManagedDevices.mockResolvedValue([managedDevice('device-a')]);
     const pinia = createPinia();
     setActivePinia(pinia);
     authenticate();
-
     mountApp(pinia);
     await flushPromises();
 
-    expect(appMocks.websocketStore?.connect).toHaveBeenCalledTimes(1);
     expect(appMocks.websocketStore?.connect.mock.calls[0][0]).toMatch(/\/ws\/v2$/);
-    expect(appMocks.setSelectedDevice).toHaveBeenCalledWith('device-a');
-    expect(appMocks.loadOverrides).toHaveBeenCalledWith('device-a');
-    expect(useDeviceRegistryStore().selectedDeviceId).toBe('device-a');
-  });
-
-  it('does not select a device when several are managed', async () => {
-    appMocks.listManagedDevices.mockResolvedValue([
-      managedDevice('device-a'),
-      managedDevice('device-b'),
-    ]);
-    const pinia = createPinia();
-    setActivePinia(pinia);
-    authenticate();
-
-    mountApp(pinia);
-    await flushPromises();
-
-    expect(useDeviceRegistryStore().selectedDeviceId).toBeNull();
-    expect(useDeviceRegistryStore().selectionState).toBe('selection_required');
-    expect(appMocks.setSelectedDevice).not.toHaveBeenCalledWith('device-a');
-    expect(appMocks.setSelectedDevice).not.toHaveBeenCalledWith('device-b');
+    expect(appMocks.listManagedDevices).not.toHaveBeenCalled();
+    const registry = useDeviceRegistryStore();
+    await registry.load();
+    expect(registry.selectedDeviceId).toBeNull();
     expect(appMocks.loadOverrides).not.toHaveBeenCalled();
+    await registry.resolveDeviceRoute('device-a');
+    registry.clearRouteResolution();
+    await nextTick();
+    expect(appMocks.setSelectedDevice).toHaveBeenLastCalledWith(null);
+    expect(appMocks.cancelOverrideLoads).toHaveBeenCalledOnce();
   });
 
-  it('discards a startup load that finished after logout', async () => {
+  it('discards a device resolution that finished after logout', async () => {
     const { promise, resolve } = deferred<ManagedDeviceSummary[]>();
     appMocks.listManagedDevices
       .mockReturnValueOnce(promise)
@@ -232,6 +202,7 @@ describe('App authenticated lifecycle', () => {
     const dashboard = useDashboardStore();
 
     mountApp(pinia);
+    void useDeviceRegistryStore().resolveDeviceRoute('device-a');
     await nextTick();
     await flushPromises();
     expect(appMocks.websocketStore?.connect).toHaveBeenCalledOnce();
@@ -262,6 +233,7 @@ describe('App authenticated lifecycle', () => {
     authenticate();
 
     mountApp(pinia);
+    await useDeviceRegistryStore().load();
     await flushPromises();
 
     expect(appMocks.retainDeviceOverrides).toHaveBeenLastCalledWith(['device-a']);

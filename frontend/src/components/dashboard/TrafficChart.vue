@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, watch, ref, nextTick, onMounted, onUnmounted } from 'vue';
 import { useDashboardStore } from '@/stores/dashboard';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useThemeStore } from '@/stores/theme';
 import { storeToRefs } from 'pinia';
 import { useECharts } from '@/composables/useECharts';
@@ -24,7 +23,6 @@ import { trafficHistoryErrorMessage } from '@/utils/trafficHistory';
 import { trafficHistoryRequestKey, trafficSelectorKey } from '@/utils/trafficScope';
 
 const dashboardStore = useDashboardStore();
-const registry = useDeviceRegistryStore();
 const themeStore = useThemeStore();
 const {
   activeDeviceId,
@@ -52,15 +50,6 @@ let historyGeneration = 0;
 let loadedHistoryKey: string | null = null;
 const historyDeviceId = ref<string | null>(null);
 const historyScopeKey = ref<string | null>(null);
-
-const scopeNotice = computed(() => {
-  switch (registry.selectionState) {
-    case 'empty': return '暂无受管设备，历史回填已停用';
-    case 'selection_required': return '检测到多台受管设备，历史回填需要明确设备';
-    case 'error': return '受管设备列表加载失败';
-    default: return null;
-  }
-});
 
 const interfaceOptions = computed(() => {
   if (trafficInterfaces.value.length > 0) {
@@ -362,10 +351,6 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="scopeNotice" class="scope-notice" role="status">
-      <FeatherIcon name="info" :size="13" />
-      <span>{{ scopeNotice }}</span>
-    </div>
 
     <!-- Chart Area -->
     <div class="chart-container" :aria-busy="historyLoading">
@@ -503,16 +488,6 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
-.scope-notice {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, transparent);
-  border-radius: var(--border-radius-sm);
-  color: var(--color-warning);
-  font-size: 0.72rem;
-}
 
 .chart-container {
   flex: 1;

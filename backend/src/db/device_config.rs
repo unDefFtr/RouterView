@@ -15,7 +15,6 @@ pub struct ManagedDeviceConfig {
     pub username: String,
     pub accept_invalid_certs: bool,
     pub poll_interval_secs: u64,
-    pub onboarding_state: String,
     pub revision: u64,
     pub password: Option<Vec<u8>>,
 }
@@ -44,7 +43,6 @@ pub struct ManagedDeviceRow {
     pub deleted_at_ms: Option<i64>,
     pub config_revision: Option<u64>,
     pub poll_interval_secs: Option<u64>,
-    pub onboarding_state: Option<String>,
     pub host: Option<String>,
     pub username: Option<String>,
     pub password_set: bool,
@@ -85,6 +83,19 @@ pub struct ManagedRegistration {
 pub struct ManagedConfigUpdate {
     pub revision: u64,
     pub runtime_generation: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ManagedDeviceConfigWrite {
+    pub connection: Option<ManagedDeviceConnection>,
+    pub display_name: Option<Option<String>>,
+    pub poll_interval_secs: Option<u64>,
+}
+
+pub enum ManagedCredentialWrite {
+    Keep,
+    Replace(EncryptedSecret),
+    Clear,
 }
 
 const DISPLAY_NAME_MAX_BYTES: usize = 80;
@@ -137,7 +148,7 @@ fn load_config_row(
 ) -> Result<Option<ManagedDeviceConfig>, rusqlite::Error> {
     conn.query_row(
         "SELECT c.router_type,c.host,c.port,c.scheme,c.username,c.accept_invalid_certs,
-                c.poll_interval_secs,c.onboarding_state,c.revision,r.display_name
+                c.poll_interval_secs,c.revision,r.display_name
          FROM managed_device_config c JOIN routers r ON r.id=c.router_id
          WHERE c.router_id=?1 AND r.internal_uuid=?2 AND r.management_state='managed'
            AND r.deleted_at_ms IS NULL",
@@ -151,9 +162,8 @@ fn load_config_row(
                 username: r.get(4)?,
                 accept_invalid_certs: r.get(5)?,
                 poll_interval_secs: r.get(6)?,
-                onboarding_state: r.get(7)?,
-                revision: r.get(8)?,
-                display_name: r.get(9)?,
+                revision: r.get(7)?,
+                display_name: r.get(8)?,
                 password: None,
             })
         },
@@ -163,7 +173,7 @@ fn load_config_row(
 
 const MANAGED_ROW_COLUMNS: &str =
     "r.id,r.internal_uuid,r.display_name,r.hardware_identity,r.management_state,
-     r.deleted_at_ms,c.revision,c.poll_interval_secs,c.onboarding_state,c.host,c.username,
+     r.deleted_at_ms,c.revision,c.poll_interval_secs,c.host,c.username,
      w.workspace_id,a.asset_id";
 
 const MANAGED_ROW_SOURCE: &str = "FROM routers r
@@ -188,12 +198,11 @@ fn map_managed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedDeviceRow> 
         poll_interval_secs: r
             .get::<_, Option<i64>>(7)?
             .and_then(|value| u64::try_from(value).ok()),
-        onboarding_state: r.get(8)?,
-        host: r.get(9)?,
-        username: r.get(10)?,
+        host: r.get(8)?,
+        username: r.get(9)?,
         password_set: false,
-        workspace_id: r.get(11)?,
-        asset_id: r.get(12)?,
+        workspace_id: r.get(10)?,
+        asset_id: r.get(11)?,
     })
 }
 
@@ -397,8 +406,8 @@ impl TrafficDb {
         }
         tx.execute(
             "INSERT INTO managed_device_config(router_id,router_type,host,port,scheme,username,
-             accept_invalid_certs,poll_interval_secs,onboarding_state,revision)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending',0)",
+             accept_invalid_certs,poll_interval_secs,revision)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)",
             params![
                 binding.router_id,
                 connection.router_type,
@@ -478,147 +487,106 @@ impl TrafficDb {
     }
 
     /// Device-local CAS update. `None` means the revision moved or the row
-    /// stopped being managed; the caller maps that to 409. `display_name`,
-    /// `poll_interval_secs`, and `onboarding_state` keep the runtime generation;
-    /// connection and credential changes advance it so the old runtime drains.
-    #[allow(clippy::too_many_arguments)]
+    /// stopped being managed; the caller maps that to 409. `display_name` and
+    /// `poll_interval_secs` preserve the runtime generation. Credential changes
+    /// advance it so the old runtime drains.
     pub fn save_managed_device_config(
         &self,
         router_id: i64,
         device_id: &str,
         expected_revision: u64,
-        values: &[(&str, &str)],
-        secret: Option<&EncryptedSecret>,
-        clear_secret: bool,
-        connection_changed: bool,
+        write: &ManagedDeviceConfigWrite,
+        credential: ManagedCredentialWrite,
     ) -> Result<Option<ManagedConfigUpdate>, rusqlite::Error> {
-        if secret.is_some() && clear_secret {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let valid: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM routers WHERE id=?1 AND internal_uuid=?2 AND management_state='managed' AND deleted_at_ms IS NULL)",
-            params![router_id, device_id],
-            |r| r.get(0),
-        )?;
-        if !valid {
-            return Ok(None);
-        }
-        let current: Option<u64> = tx
+        let current = tx
             .query_row(
-                "SELECT revision FROM managed_device_config WHERE router_id=?1",
-                [router_id],
-                |r| r.get(0),
+                "SELECT r.runtime_generation FROM routers r
+                 JOIN managed_device_config c ON c.router_id = r.id
+                 WHERE r.id=?1 AND r.internal_uuid=?2 AND r.management_state='managed'
+                   AND r.deleted_at_ms IS NULL AND c.revision=?3",
+                params![router_id, device_id, expected_revision],
+                |r| r.get::<_, i64>(0),
             )
             .optional()?;
-        let Some(current) = current else {
+        let Some(mut runtime_generation) = current else {
             return Ok(None);
         };
-        if current != expected_revision {
-            return Ok(None);
-        }
-        let next = current
+        let next = expected_revision
             .checked_add(1)
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        let slot = device_password_slot(device_id);
-        let had_secret: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM encrypted_secrets WHERE name=?1)",
-            [&slot],
-            |r| r.get(0),
-        )?;
-        // A durable generation update that cannot be represented must fail here,
-        // before any configuration, credential, or revision row is written.
-        if (connection_changed || secret.is_some() || (clear_secret && had_secret))
-            && tx.query_row(
-                "SELECT runtime_generation FROM routers WHERE id=?1",
-                [router_id],
-                |r| r.get::<_, i64>(0),
-            )? == i64::MAX
-        {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        for (key, value) in values {
-            match *key {
-                "display_name" => {
-                    let display_name = trimmed_display_name(Some(value))?;
-                    tx.execute(
-                        "UPDATE routers SET display_name=?1 WHERE id=?2",
-                        params![display_name, router_id],
-                    )?;
-                }
-                "router_type" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET router_type=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "host" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET host=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "port" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET port=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "scheme" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET scheme=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "username" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET username=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "accept_invalid_certs" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET accept_invalid_certs=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "poll_interval_secs" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET poll_interval_secs=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                "onboarding_state" => {
-                    tx.execute(
-                        "UPDATE managed_device_config SET onboarding_state=?1 WHERE router_id=?2",
-                        params![value, router_id],
-                    )?;
-                }
-                _ => return Err(rusqlite::Error::InvalidQuery),
+        if let Some(connection) = &write.connection {
+            if !matches!(credential, ManagedCredentialWrite::Replace(_)) {
+                return Err(rusqlite::Error::InvalidQuery);
             }
+            validate_connection(connection)?;
+            tx.execute(
+                "UPDATE managed_device_config SET router_type=?1,host=?2,port=?3,scheme=?4,
+                 username=?5,accept_invalid_certs=?6 WHERE router_id=?7",
+                params![
+                    connection.router_type,
+                    connection.host,
+                    connection.port,
+                    connection.scheme,
+                    connection.username,
+                    connection.accept_invalid_certs,
+                    router_id
+                ],
+            )?;
         }
-        if let Some(secret) = secret {
-            tx.execute("INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id,updated_at) VALUES(?1,?2,?3,?4,unixepoch()) ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext,nonce=excluded.nonce,key_id=excluded.key_id,updated_at=excluded.updated_at",params![slot,secret.ciphertext,secret.nonce,secret.key_id])?;
+        if let Some(interval) = write.poll_interval_secs {
+            tx.execute(
+                "UPDATE managed_device_config SET poll_interval_secs=?1 WHERE router_id=?2",
+                params![interval, router_id],
+            )?;
         }
-        if clear_secret {
-            tx.execute("DELETE FROM encrypted_secrets WHERE name=?1", [&slot])?;
+        if let Some(name) = &write.display_name {
+            let name = trimmed_display_name(name.as_deref())?;
+            tx.execute(
+                "UPDATE routers SET display_name=?1 WHERE id=?2",
+                params![name, router_id],
+            )?;
+        }
+        let changed = match credential {
+            ManagedCredentialWrite::Keep => false,
+            ManagedCredentialWrite::Replace(secret) => {
+                tx.execute(
+                    "INSERT INTO encrypted_secrets(name,ciphertext,nonce,key_id,updated_at)
+                     VALUES(?1,?2,?3,?4,unixepoch()) ON CONFLICT(name) DO UPDATE SET
+                     ciphertext=excluded.ciphertext,nonce=excluded.nonce,
+                     key_id=excluded.key_id,updated_at=excluded.updated_at",
+                    params![
+                        device_password_slot(device_id),
+                        secret.ciphertext,
+                        secret.nonce,
+                        secret.key_id
+                    ],
+                )?;
+                true
+            }
+            ManagedCredentialWrite::Clear => {
+                tx.execute(
+                    "DELETE FROM encrypted_secrets WHERE name=?1",
+                    [device_password_slot(device_id)],
+                )? != 0
+            }
+        };
+        if changed {
+            runtime_generation = runtime_generation
+                .checked_add(1)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            tx.execute(
+                "UPDATE routers SET runtime_generation=?1 WHERE id=?2",
+                params![runtime_generation, router_id],
+            )?;
         }
         tx.execute(
             "UPDATE managed_device_config SET revision=?1 WHERE router_id=?2",
             params![next, router_id],
-        )?;
-        if (connection_changed || secret.is_some() || (clear_secret && had_secret))
-            && tx.execute("UPDATE routers SET runtime_generation=runtime_generation+1 WHERE id=?1 AND runtime_generation < 9223372036854775807",[router_id])?!=1 {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let runtime_generation: i64 = tx.query_row(
-            "SELECT runtime_generation FROM routers WHERE id=?1",
-            [router_id],
-            |r| r.get(0),
         )?;
         tx.commit()?;
         Ok(Some(ManagedConfigUpdate {

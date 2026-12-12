@@ -4,14 +4,11 @@ import type { VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { ApiError } from '@/api';
 import ManagedDeviceAddView from './ManagedDeviceAddView.vue';
-import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { deferred } from '@/test/deferred';
 
 const apiMocks = vi.hoisted(() => ({
   fetchServiceConfig: vi.fn(),
-  listManagedDevices: vi.fn(),
   listWorkspaces: vi.fn(),
-  fetchManagedDevice: vi.fn(),
   registerManagedDevice: vi.fn(),
   testManagedDeviceDraft: vi.fn(),
 }));
@@ -56,7 +53,6 @@ function createdDevice(deviceId = 'device-created') {
     lifecycle: 'managed',
     hardware_identity: null,
     configured: true,
-    onboarding_complete: false,
     config_revision: 0,
     poll_interval_secs: 3,
     deleted_at_ms: null,
@@ -73,7 +69,7 @@ async function mountAdd() {
     global: { plugins: [pinia], stubs: { FeatherIcon: true } },
   });
   await flushPromises();
-  return { wrapper, registry: useDeviceRegistryStore() };
+  return { wrapper };
 }
 
 async function fillValidDraft(wrapper: VueWrapper) {
@@ -91,15 +87,12 @@ describe('ManagedDeviceAddView', () => {
   beforeEach(() => {
     routerMocks.query = {};
     apiMocks.fetchServiceConfig.mockReset();
-    apiMocks.listManagedDevices.mockReset();
     apiMocks.listWorkspaces.mockReset();
     apiMocks.listWorkspaces.mockResolvedValue([]);
-    apiMocks.fetchManagedDevice.mockReset();
     apiMocks.registerManagedDevice.mockReset();
     apiMocks.testManagedDeviceDraft.mockReset();
     routerMocks.replace.mockReset();
     apiMocks.fetchServiceConfig.mockResolvedValue(serviceFixture());
-    apiMocks.listManagedDevices.mockResolvedValue([]);
     apiMocks.testManagedDeviceDraft.mockResolvedValue({ success: true, model: 'RB5009' });
   });
 
@@ -147,8 +140,7 @@ describe('ManagedDeviceAddView', () => {
 
   it('registers the canonical draft and opens the created device', async () => {
     apiMocks.registerManagedDevice.mockResolvedValue(createdDevice());
-    apiMocks.listManagedDevices.mockResolvedValue([createdDevice()]);
-    const { wrapper, registry } = await mountAdd();
+    const { wrapper } = await mountAdd();
     await wrapper.get('#add-device-name').setValue('  Branch A  ');
     await fillValidDraft(wrapper);
     await wrapper.get('#add-device-poll').setValue('7');
@@ -175,8 +167,6 @@ describe('ManagedDeviceAddView', () => {
     for (const forbidden of ['hardware_identity', 'endpoint', 'router_id', 'device_id']) {
       expect(payload).not.toHaveProperty(forbidden);
     }
-    expect(apiMocks.listManagedDevices).toHaveBeenCalledTimes(1);
-    expect(registry.selectedDeviceId).toBe('device-created');
     expect(routerMocks.replace).toHaveBeenCalledWith({
       name: 'device-dashboard',
       params: { deviceId: 'device-created' },
@@ -189,7 +179,6 @@ describe('ManagedDeviceAddView', () => {
     apiMocks.listWorkspaces.mockResolvedValue([{ workspace_id: 'workspace-a', name: 'North',
       description: null, revision: 1, device_count: 0, asset_count: 0, created_at_ms: 0, updated_at_ms: 0 }]);
     apiMocks.registerManagedDevice.mockResolvedValue(createdDevice());
-    apiMocks.listManagedDevices.mockResolvedValue([createdDevice()]);
     const { wrapper } = await mountAdd();
     await fillValidDraft(wrapper);
     await testButton(wrapper).trigger('click');
@@ -217,9 +206,8 @@ describe('ManagedDeviceAddView', () => {
     },
   );
 
-  it('navigates even when the directory refresh fails', async () => {
+  it('navigates after registration and leaves device resolution to the router', async () => {
     apiMocks.registerManagedDevice.mockResolvedValue(createdDevice());
-    apiMocks.listManagedDevices.mockRejectedValue(new Error('list unavailable'));
     const { wrapper } = await mountAdd();
     await fillValidDraft(wrapper);
     await testButton(wrapper).trigger('click');

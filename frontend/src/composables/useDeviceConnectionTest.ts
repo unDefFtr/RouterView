@@ -3,7 +3,7 @@ import { testManagedDeviceDraft, type ConnectionTestResult, type DeviceConnectio
 
 const encoder = new TextEncoder();
 
-/** Test the exact connection that the wizard or registration form will submit. */
+/** Test the exact connection that the device form will submit. */
 export function useDeviceConnectionTest(form: DeviceConnectionDraft) {
   const host = computed(() => form.router_host.trim());
   const username = computed(() => form.router_username.trim());
