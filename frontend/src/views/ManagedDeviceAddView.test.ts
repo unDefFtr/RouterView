@@ -138,6 +138,8 @@ describe('ManagedDeviceAddView', () => {
     expect(wrapper.text()).toContain('连接成功');
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined();
 
+    await wrapper.get('#add-device-host').setValue(' 192.168.88.1 ');
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined();
     await wrapper.get('#add-device-host').setValue('192.168.88.2');
     expect(submitButton(wrapper).attributes('disabled')).toBeDefined();
     expect(wrapper.find('.test-result').exists()).toBe(false);

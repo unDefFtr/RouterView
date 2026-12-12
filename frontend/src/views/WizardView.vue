@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { useRouter } from 'vue-router';
 import { useThemeStore, type ThemePreference } from '@/stores/theme';
 import { useViewport } from '@/composables/useViewport';
+import { useDeviceConnectionTest } from '@/composables/useDeviceConnectionTest';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
 import {
   fetchServiceConfig,
@@ -10,11 +11,9 @@ import {
   invalidateQueuedManagedDeviceConfig,
   listManagedDevices,
   registerManagedDevice,
-  testManagedDeviceDraft,
   updateManagedDeviceConfig,
   updateServiceConfig,
   ApiError,
-  type ConnectionTestResult,
   type ManagedDeviceConfigView,
   type ManagedDeviceSummary,
 } from '@/api';
@@ -99,90 +98,15 @@ let loadGeneration = 0;
 
 // ── Connection test ─────────────────────────────────────
 
-const testing = ref(false);
-const testResult = ref<ConnectionTestResult | null>(null);
-const verifiedFingerprint = ref<string | null>(null);
-let testGeneration = 0;
-let testController: AbortController | null = null;
+const {
+  draft: connectionDraft, routerHostBytes, routerUsernameBytes, routerPasswordBytes,
+  connectionValid, testing, testResult, connectionVerified, testConnection, resetTest,
+} = useDeviceConnectionTest(form);
 
-function connectionDraft() {
-  return {
-    router_type: 'routeros' as const,
-    router_host: form.router_host.trim(),
-    router_port: form.router_port,
-    router_scheme: form.router_scheme,
-    router_username: form.router_username.trim(),
-    router_password: form.router_password,
-    accept_invalid_certs: form.accept_invalid_certs,
-  };
-}
-
-const connectionFingerprint = computed(() => JSON.stringify(connectionDraft()));
-const routerHostBytes = computed(() => new TextEncoder().encode(form.router_host.trim()).byteLength);
-const routerUsernameBytes = computed(() =>
-  new TextEncoder().encode(form.router_username.trim()).byteLength,
-);
-const routerPasswordBytes = computed(() =>
-  new TextEncoder().encode(form.router_password).byteLength,
-);
-const connectionFieldsValid = computed(() => {
-  const draft = connectionDraft();
-  return draft.router_host.length > 0
-    && routerHostBytes.value <= 253
-    && draft.router_username.length > 0
-    && routerUsernameBytes.value <= 128
-    && draft.router_password.length > 0
-    && routerPasswordBytes.value <= 1024
-    && Number.isInteger(draft.router_port)
-    && draft.router_port >= 1
-    && draft.router_port <= 65_535;
-});
-const connectionVerified = computed(() =>
-  verifiedFingerprint.value === connectionFingerprint.value,
-);
-
-watch(connectionFingerprint, () => {
-  testGeneration++;
-  testController?.abort();
-  testController = null;
-  testing.value = false;
-  testResult.value = null;
-  verifiedFingerprint.value = null;
-  saveError.value = null;
-}, { flush: 'sync' });
+watch(connectionDraft, () => { saveError.value = null; }, { flush: 'sync' });
 
 async function runConnectionTest() {
-  if (saving.value || testing.value) return;
-  if (!connectionFieldsValid.value) {
-    testResult.value = { success: false, error: '请填写有效的主机、端口和用户名' };
-    return;
-  }
-  testController?.abort();
-  const controller = new AbortController();
-  testController = controller;
-  const generation = ++testGeneration;
-  const draft = connectionDraft();
-  const fingerprint = JSON.stringify(draft);
-  testing.value = true;
-  testResult.value = null;
-  verifiedFingerprint.value = null;
-  try {
-    const result = await testManagedDeviceDraft(draft, controller.signal);
-    if (generation !== testGeneration) return;
-    testResult.value = result;
-    verifiedFingerprint.value = result.success ? fingerprint : null;
-  } catch (error: unknown) {
-    if (generation !== testGeneration) return;
-    testResult.value = {
-      success: false,
-      error: error instanceof Error ? error.message : '连接测试失败',
-    };
-  } finally {
-    if (generation === testGeneration) {
-      testing.value = false;
-      if (testController === controller) testController = null;
-    }
-  }
+  if (!saving.value) await testConnection();
 }
 
 // ── Password visibility ─────────────────────────────────
@@ -254,8 +178,7 @@ async function loadCurrentConfig(generation: number): Promise<void> {
   deviceConfig.value = null;
   wizardUnavailable.value = null;
   form.router_password = '';
-  verifiedFingerprint.value = null;
-  testResult.value = null;
+  resetTest();
 
   if (registry.length === 0) {
     // Creating the first managed device is this wizard's only write path.
@@ -333,7 +256,7 @@ async function finishWizard() {
       theme: form.theme,
     });
     if (generation !== loadGeneration) return;
-    const draft = connectionDraft();
+    const draft = connectionDraft.value;
     if (targetDeviceId === null) {
       // The registry can change between wizard load and finish. Never create a
       // second device: a newly registered one is handled by the conflict reload.
@@ -367,12 +290,7 @@ async function finishWizard() {
   } catch (error: unknown) {
     if (error instanceof ApiError && error.status === 409) {
       if (generation !== loadGeneration) return;
-      testGeneration++;
-      testController?.abort();
-      testController = null;
-      testing.value = false;
-      verifiedFingerprint.value = null;
-      testResult.value = null;
+      resetTest();
       currentStep.value = 1;
       form.router_password = '';
       if (await reloadCurrentConfig()) {
@@ -392,16 +310,13 @@ async function finishWizard() {
 // ── Step 1 validation ───────────────────────────────────
 
 const canProceedFromStep1 = computed(() =>
-  configLoaded.value && connectionFieldsValid.value && connectionVerified.value,
+  configLoaded.value && connectionValid.value && connectionVerified.value,
 );
 
 onMounted(reloadCurrentConfig);
 
 onUnmounted(() => {
   loadGeneration++;
-  testGeneration++;
-  testController?.abort();
-  testController = null;
   form.router_password = '';
   const deviceId = deviceConfig.value?.device_id;
   // Unsent queued device work belongs to the disposed editor.
@@ -608,7 +523,7 @@ onUnmounted(() => {
             <button
               class="btn-test"
               type="button"
-              :disabled="saving || testing || !connectionFieldsValid"
+              :disabled="saving || testing || !connectionValid"
               @click="runConnectionTest"
             >
               <span v-if="testing" class="spinner-sm" />

@@ -2,14 +2,13 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import FeatherIcon from '@/components/shared/FeatherIcon.vue';
+import { useDeviceConnectionTest } from '@/composables/useDeviceConnectionTest';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
 import { useWorkspaceRegistryStore } from '@/stores/workspaceRegistry';
 import {
   ApiError,
   fetchServiceConfig,
   registerManagedDevice,
-  testManagedDeviceDraft,
-  type ConnectionTestResult,
 } from '@/api';
 import { isAbortError } from '@/utils/trafficHistory';
 
@@ -42,10 +41,7 @@ function workspaceDestination(value: unknown): string | null {
 const workspaceId = ref<string | null>(workspaceDestination(route.query.workspace));
 const workspaceNotice = ref<string | null>(null);
 const workspaceListLoading = ref(false);
-const testing = ref(false);
 const submitting = ref(false);
-const testResult = ref<ConnectionTestResult | null>(null);
-const verifiedFingerprint = ref<string | null>(null);
 const formError = ref<string | null>(null);
 
 type TextKey = 'display_name' | 'router_host' | 'router_username';
@@ -83,50 +79,17 @@ const NUMBER_FIELDS: {
   },
 ];
 
-let testGeneration = 0;
-let testController: AbortController | null = null;
 let policyGeneration = 0;
 let submitGeneration = 0;
 let workspaceGeneration = 0;
 
-function connectionDraft() {
-  return {
-    router_type: 'routeros' as const,
-    router_host: form.router_host.trim(),
-    router_port: form.router_port,
-    router_scheme: form.router_scheme,
-    router_username: form.router_username.trim(),
-    router_password: form.router_password,
-    accept_invalid_certs: form.accept_invalid_certs,
-  };
-}
-
-const byteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
-const connectionFingerprint = computed(() => JSON.stringify(connectionDraft()));
-const hostBytes = computed(() => byteLength(form.router_host.trim()));
-const usernameBytes = computed(() => byteLength(form.router_username.trim()));
-const passwordBytes = computed(() => byteLength(form.router_password));
-
-const connectionValid = computed(() => {
-  const draft = connectionDraft();
-  return draft.router_host.length > 0
-    && hostBytes.value <= 253
-    && draft.router_username.length > 0
-    && usernameBytes.value <= 128
-    && draft.router_password.length > 0
-    && passwordBytes.value <= 1024
-    && Number.isInteger(draft.router_port)
-    && draft.router_port >= 1
-    && draft.router_port <= 65_535;
-});
+const {
+  draft: connectionDraft, connectionValid, testing, testResult, connectionVerified, testConnection,
+} = useDeviceConnectionTest(form);
 const pollIntervalValid = computed(() =>
   Number.isInteger(form.poll_interval_secs)
   && form.poll_interval_secs >= 1
   && form.poll_interval_secs <= 30,
-);
-const connectionVerified = computed(() =>
-  verifiedFingerprint.value !== null
-  && verifiedFingerprint.value === connectionFingerprint.value,
 );
 const canSubmit = computed(() =>
   connectionValid.value
@@ -151,16 +114,7 @@ watch(() => route.query.workspace, (value) => {
   if (next !== null) void loadWorkspaces();
 }, { flush: 'sync' });
 
-// Any change to the draft invalidates the tested connection.
-watch(connectionFingerprint, () => {
-  testGeneration++;
-  testController?.abort();
-  testController = null;
-  testing.value = false;
-  testResult.value = null;
-  verifiedFingerprint.value = null;
-  formError.value = null;
-}, { flush: 'sync' });
+watch(connectionDraft, () => { formError.value = null; }, { flush: 'sync' });
 
 async function loadPolicy(): Promise<void> {
   const generation = ++policyGeneration;
@@ -203,37 +157,7 @@ async function loadWorkspaces(): Promise<void> {
 }
 
 async function runConnectionTest(): Promise<void> {
-  if (testing.value || submitting.value) return;
-  if (!connectionValid.value) {
-    testResult.value = { success: false, error: '请填写有效的主机、端口、用户名和密码' };
-    return;
-  }
-  testController?.abort();
-  const controller = new AbortController();
-  testController = controller;
-  const generation = ++testGeneration;
-  const draft = connectionDraft();
-  const fingerprint = JSON.stringify(draft);
-  testing.value = true;
-  testResult.value = null;
-  verifiedFingerprint.value = null;
-  try {
-    const result = await testManagedDeviceDraft(draft, controller.signal);
-    if (generation !== testGeneration) return;
-    testResult.value = result;
-    verifiedFingerprint.value = result.success ? fingerprint : null;
-  } catch (error: unknown) {
-    if (generation !== testGeneration || isAbortError(error)) return;
-    testResult.value = {
-      success: false,
-      error: error instanceof Error ? error.message : '连接测试失败',
-    };
-  } finally {
-    if (generation === testGeneration) {
-      testing.value = false;
-      if (testController === controller) testController = null;
-    }
-  }
+  if (!submitting.value) await testConnection();
 }
 
 async function submit(): Promise<void> {
@@ -244,11 +168,10 @@ async function submit(): Promise<void> {
   const selectedWorkspaceId = workspaceId.value;
   submitting.value = true;
   formError.value = null;
-  const draft = connectionDraft();
   const displayName = form.display_name.trim();
   try {
     const created = await registerManagedDevice({
-      ...draft,
+      ...connectionDraft.value,
       poll_interval_secs: form.poll_interval_secs,
       display_name: displayName.length > 0 ? displayName : null,
       // Omitted, not null, keeps the backend's implicit resolution. The
@@ -275,8 +198,6 @@ async function submit(): Promise<void> {
     // Clearing the password changes the draft, whose watcher clears the error
     // slot; the failure message is assigned afterwards so it stays visible.
     form.router_password = '';
-    verifiedFingerprint.value = null;
-    testResult.value = null;
     formError.value = message;
   } finally {
     if (generation === submitGeneration) submitting.value = false;
@@ -290,11 +211,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   policyGeneration++;
-  testGeneration++;
   submitGeneration++;
   workspaceGeneration++;
-  testController?.abort();
-  testController = null;
   form.router_password = '';
 });
 </script>

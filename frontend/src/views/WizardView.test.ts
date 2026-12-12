@@ -213,10 +213,8 @@ describe('WizardView', () => {
   });
 
   it('does not accept a successful result for connection fields changed in flight', async () => {
-    let resolveFirst!: (value: ConnectionTestResult) => void;
-    mocks.testManagedDeviceDraft.mockImplementationOnce(() => new Promise(resolve => {
-      resolveFirst = resolve;
-    }));
+    const first = deferred<ConnectionTestResult>();
+    mocks.testManagedDeviceDraft.mockReturnValueOnce(first.promise);
     const wrapper = mountView();
     await flushPromises();
     await wrapper.get('#wizard-router-password').setValue('router-secret');
@@ -228,7 +226,8 @@ describe('WizardView', () => {
     const firstSignal = mocks.testManagedDeviceDraft.mock.calls[0][1] as AbortSignal;
     await wrapper.get('#wizard-router-host').setValue('192.168.88.2');
     expect(firstSignal.aborted).toBe(true);
-    resolveFirst({ success: true, model: 'RB5009', version: '7.20' });
+    await wrapper.get('#wizard-router-host').setValue('192.168.88.1');
+    first.resolve({ success: true, model: 'RB5009', version: '7.20' });
     await flushPromises();
 
     expect(wrapper.find('.test-result').exists()).toBe(false);
