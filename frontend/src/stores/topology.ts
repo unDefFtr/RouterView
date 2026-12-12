@@ -27,6 +27,11 @@ import {
 
 export type TopologyLoadState = 'idle' | 'loading' | 'ready' | 'error';
 
+interface LayoutSaveError {
+  kind: 'retry' | 'conflict' | 'reload' | 'missing' | 'forbidden';
+  message: string;
+}
+
 export interface TopologyWorkspaceState {
   workspaceId: string;
   /** Fences every asynchronous result captured before a release or reload. */
@@ -50,8 +55,7 @@ export interface TopologyWorkspaceState {
   saving: boolean;
   dirty: boolean;
   localRevision: number;
-  saveError: string | null;
-  conflict: boolean;
+  saveError: LayoutSaveError | null;
 }
 
 interface LoadOptions {
@@ -86,7 +90,6 @@ function createRecord(workspaceId: string): TopologyWorkspaceState {
     dirty: false,
     localRevision: 0,
     saveError: null,
-    conflict: false,
   };
 }
 
@@ -109,6 +112,20 @@ function describeError(caught: unknown, fallback: string): string {
     return caught instanceof Error ? caught.message : fallback;
   }
   return ERROR_MESSAGES[caught.detail.code] ?? caught.detail.message ?? fallback;
+}
+
+function layoutSaveError(caught: unknown): LayoutSaveError {
+  const message = describeError(caught, LAYOUT_ERROR);
+  if (caught instanceof ApiError) {
+    const { status, detail } = caught;
+    if (status === 404 || status === 410) return { kind: 'missing', message };
+    if (status === 403) return { kind: 'forbidden', message };
+    if (status === 409 && detail.code === 'revision_conflict') return { kind: 'conflict', message };
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      return { kind: 'reload', message };
+    }
+  }
+  return { kind: 'retry', message };
 }
 
 function positionsFrom(rows: readonly LayoutPosition[]): Record<string, LayoutPosition> {
@@ -174,9 +191,16 @@ export const useTopologyStore = defineStore('topology', () => {
   function isLayoutEditable(workspaceId: string): boolean {
     const record = recordFor(workspaceId);
     return record !== undefined
+      && auth.authenticated && auth.can('configure')
       && record.writable
+      && record.saveError?.kind !== 'conflict'
       && record.loadState !== 'loading'
       && record.totals.asset_count <= TOPOLOGY_LAYOUT_LIMIT;
+  }
+
+  function canSaveLayout(workspaceId: string): boolean {
+    const record = recordFor(workspaceId);
+    return record !== undefined && record.dirty && !record.saving && isLayoutEditable(workspaceId);
   }
 
   function markDirty(record: TopologyWorkspaceState): void {
@@ -191,7 +215,7 @@ export const useTopologyStore = defineStore('topology', () => {
     const record = ensureRecord(workspaceId);
     if (
       options.resetViewport !== true
-      && (record.dirty || record.saving || record.conflict)
+      && (record.dirty || record.saving)
     ) {
       return;
     }
@@ -233,7 +257,11 @@ export const useTopologyStore = defineStore('topology', () => {
         stored[assetId] ??= { asset_id: assetId, x: point.x, y: point.y };
       }
       record.positions = stored;
-      record.writable = snapshot.page.cursor === null;
+      // A topology read cannot restore a permission denied by the server.
+      if (record.saveError?.kind !== 'forbidden') {
+        record.writable = snapshot.page.cursor === null;
+        record.saveError = null;
+      }
       if (firstLoad || options.resetViewport === true) {
         const saved = snapshot.layout;
         const identity = saved.stored_count === 0
@@ -247,8 +275,6 @@ export const useTopologyStore = defineStore('topology', () => {
       }
       record.dirty = false;
       record.localRevision++;
-      record.conflict = false;
-      record.saveError = null;
       record.loadState = 'ready';
       if (
         record.selectedAssetId !== null
@@ -373,11 +399,7 @@ export const useTopologyStore = defineStore('topology', () => {
 
   async function saveLayout(workspaceId: string): Promise<void> {
     const record = recordFor(workspaceId);
-    if (record === undefined || !record.dirty || record.conflict || !isLayoutEditable(workspaceId)) {
-      return;
-    }
-    if (!auth.authenticated) return;
-    if (record.saving) return;
+    if (record === undefined || !canSaveLayout(workspaceId)) return;
     clearTimer(workspaceId);
     const generation = (saveGenerations.get(workspaceId) ?? 0) + 1;
     saveGenerations.set(workspaceId, generation);
@@ -410,23 +432,14 @@ export const useTopologyStore = defineStore('topology', () => {
       } else {
         record.dirty = true;
       }
-      record.conflict = false;
     } catch (caught: unknown) {
       if (!isCurrent() || isAbort(caught, controller.signal)) return;
-      const api = caught instanceof ApiError ? caught : null;
-      if (api?.status === 409 && api.detail.code === 'revision_conflict') {
-        record.conflict = true;
-        record.dirty = true;
-      } else {
-        record.saveError = describeError(caught, LAYOUT_ERROR);
-        if (
-          api?.status === 404
-          || api?.status === 410
-          || (api?.status === 409 && api.detail.code === 'layout_capacity_exceeded')
-        ) {
-          record.writable = false;
-          record.dirty = false;
-        }
+      // A newer edit may have armed a debounce timer during this request.
+      clearTimer(workspaceId);
+      record.saveError = layoutSaveError(caught);
+      if (record.saveError.kind !== 'retry' && record.saveError.kind !== 'conflict') {
+        record.writable = false;
+        record.dirty = false;
       }
     } finally {
       if (saveControllers.get(workspaceId) === controller) {
@@ -438,7 +451,6 @@ export const useTopologyStore = defineStore('topology', () => {
           record.dirty
           && record.localRevision !== localRevision
           && record.saveError === null
-          && !record.conflict
         ) {
           scheduleSave(workspaceId, 0);
         }
@@ -451,7 +463,6 @@ export const useTopologyStore = defineStore('topology', () => {
     if (
       record === undefined
       || !record.dirty
-      || record.conflict
       || !isLayoutEditable(workspaceId)
     ) {
       return;
@@ -519,6 +530,7 @@ export const useTopologyStore = defineStore('topology', () => {
     reloadLayout,
     releaseWorkspace,
     isLayoutEditable,
+    canSaveLayout,
     clear,
   };
 });

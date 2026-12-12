@@ -168,8 +168,11 @@ positions are dirty, and a refresh response cannot overwrite positions entered
 while it was in flight. Saves are full replacements, debounced, and
 revision-checked. A 409 `revision_conflict` never overwrites the newer layout:
 the canvas keeps the optimistic positions, stops saving, and offers an explicit
-snapshot reload. Other save failures keep the displayed graph and surface a
-retry. A 404/410 disables further writes.
+snapshot reload. Network and temporary server failures allow retry with the
+same revision while the user can still configure the layout. A 404/410 stops
+writes and offers the Workspace Directory. A 403 keeps the layout read-only
+until the session is refreshed by reloading the page. Capacity and validation
+errors offer a fresh snapshot without resubmitting the rejected layout.
 
 Each rendered link is available through one native, accessible link list with a
 stable Link ID value. Every option has a distinct accessible name built from the

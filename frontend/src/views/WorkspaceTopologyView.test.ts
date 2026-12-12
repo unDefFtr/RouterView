@@ -84,6 +84,7 @@ async function mountView(options: {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
+      { path: '/workspaces', name: 'workspaces', component: { template: '<div />' } },
       { path: '/workspaces/:workspaceId/topology', name: 'workspace-topology', component: { template: '<div />' } },
       { path: '/workspaces/:workspaceId/devices', name: 'workspace-devices', component: { template: '<div />' } },
       { path: '/managed-devices/new', name: 'managed-device-add', component: { template: '<div />' } },
@@ -221,6 +222,12 @@ describe('WorkspaceTopologyView layout and selection', () => {
     await flushPromises();
 
     expect(wrapper.get('[data-layout-conflict]').text()).toContain('其他会话');
+    expect(wrapper.text()).not.toContain('重试保存');
+    mocks.fetchWorkspaceTopology.mockRejectedValueOnce(new Error('offline'));
+    await button(wrapper, '重新加载布局').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('offline');
+    expect(wrapper.findAll('button').some(item => item.text() === '重试')).toBe(false);
     mocks.fetchWorkspaceTopology.mockResolvedValueOnce(snapshot(
       [asset('a'), asset('b')],
       [link('l1', 'a', 'b')],
@@ -244,11 +251,11 @@ describe('WorkspaceTopologyView layout and selection', () => {
     expect(store.recordFor('ws-a')!.layoutRevision).toBe(5);
   });
 
-  it('keeps the graph and re-enables refresh after a deleted-workspace save failure', async () => {
-    const { wrapper, store } = await mountView();
+  it.each([404, 410])('keeps the graph and offers the directory after a %i save failure', async status => {
+    const { wrapper, store, router } = await mountView();
     store.setAssetPosition('ws-a', 'a', 40, 40);
     await flushPromises();
-    mocks.saveWorkspaceLayout.mockRejectedValueOnce(new ApiError(404, {
+    mocks.saveWorkspaceLayout.mockRejectedValueOnce(new ApiError(status, {
       code: 'not_found',
       message: 'missing',
       fields: {},
@@ -262,6 +269,68 @@ describe('WorkspaceTopologyView layout and selection', () => {
     expect(wrapper.text()).not.toContain('编辑布局');
     const refreshButton = button(wrapper, '刷新');
     expect(refreshButton.attributes('disabled')).toBeUndefined();
+    expect(wrapper.text()).not.toContain('重试保存');
+    await wrapper.get('[role="alert"] a').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe('workspaces');
+    expect(mocks.saveWorkspaceLayout).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a newly read-only user discard an unsent edit without issuing a write', async () => {
+    const { wrapper, store, auth } = await mountView();
+    store.setAssetPosition('ws-a', 'a', 40, 40);
+    auth.user!.capabilities = ['read'];
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('保存布局');
+    await button(wrapper, '重新加载布局').trigger('click');
+    await flushPromises();
+    expect(mocks.saveWorkspaceLayout).not.toHaveBeenCalled();
+    expect(store.recordFor('ws-a')!.positions.a.x).toBe(10);
+    expect(wrapper.text()).not.toContain('编辑布局');
+    expect(button(wrapper, '刷新').attributes('disabled')).toBeUndefined();
+  });
+
+  it('retries only a writable workspace and preserves its revision across navigation', async () => {
+    const { wrapper, store, router, auth } = await mountView();
+    store.setAssetPosition('ws-a', 'a', 40, 40);
+    mocks.saveWorkspaceLayout.mockRejectedValueOnce(new Error('offline'));
+    await store.saveLayout('ws-a');
+    await flushPromises();
+    expect(wrapper.text()).toContain('重试保存');
+    auth.user!.capabilities = ['read'];
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('重试保存');
+    expect(wrapper.text()).toContain('重新加载布局');
+    auth.user!.capabilities = ['read', 'configure'];
+    await router.push('/workspaces/ws-b/topology');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('重试保存');
+    await router.push('/workspaces/ws-a/topology');
+    await flushPromises();
+    await button(wrapper, '重试保存').trigger('click');
+    await flushPromises();
+    expect(mocks.saveWorkspaceLayout.mock.calls.map(([id, body]) => [id, body.expected_revision]))
+      .toEqual([['ws-a', 2], ['ws-a', 2]]);
+    expect(wrapper.text()).not.toContain('重试保存');
+  });
+
+  it.each([
+    [403, 'forbidden', '重新加载页面以更新权限'],
+    [409, 'layout_capacity_exceeded', '重新加载布局'],
+    [422, 'invalid_data', '重新加载布局'],
+  ] as const)('offers a read instead of replaying a %i rejection', async (status, code, action) => {
+    const { wrapper, store } = await mountView();
+    store.setAssetPosition('ws-a', 'a', 40, 40);
+    mocks.saveWorkspaceLayout.mockRejectedValueOnce(new ApiError(status, {
+      code, message: 'rejected', fields: {}, request_id: '',
+    }));
+    await store.saveLayout('ws-a');
+    await flushPromises();
+    expect(wrapper.text()).toContain(action);
+    expect(wrapper.text()).not.toContain('重试保存');
+    expect(wrapper.text()).not.toContain('编辑布局');
+    await store.saveLayout('ws-a');
+    expect(mocks.saveWorkspaceLayout).toHaveBeenCalledTimes(1);
   });
 
   it('keeps ?asset= in sync with asset and link selection', async () => {

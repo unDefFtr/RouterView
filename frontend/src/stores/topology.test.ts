@@ -316,7 +316,9 @@ describe('topology store layout writes', () => {
 
     await store.saveLayout('ws-a');
     const record = store.recordFor('ws-a')!;
-    expect(record.conflict).toBe(true);
+    expect(record.saveError?.kind).toBe('conflict');
+    expect(store.canSaveLayout('ws-a')).toBe(false);
+    await store.saveLayout('ws-a');
     expect(record.dirty).toBe(true);
     expect(record.layoutRevision).toBe(3);
     expect(record.positions.a).toEqual({ asset_id: 'a', x: 50, y: 60 });
@@ -337,7 +339,7 @@ describe('topology store layout writes', () => {
       },
     ));
     await store.reloadLayout('ws-a');
-    expect(record.conflict).toBe(false);
+    expect(record.saveError).toBeNull();
     expect(record.dirty).toBe(false);
     expect(record.layoutRevision).toBe(5);
     expect(record.positions.a).toEqual({ asset_id: 'a', x: 9, y: 9 });
@@ -351,7 +353,8 @@ describe('topology store layout writes', () => {
 
     await store.saveLayout('ws-a');
     const record = store.recordFor('ws-a')!;
-    expect(record.saveError).toBe('offline');
+    expect(record.saveError).toEqual({ kind: 'retry', message: 'offline' });
+    expect(store.canSaveLayout('ws-a')).toBe(true);
     expect(record.dirty).toBe(true);
     expect(record.positions.a).toEqual({ asset_id: 'a', x: 50, y: 60 });
 
@@ -398,7 +401,8 @@ describe('topology store layout writes', () => {
     await store.saveLayout('ws-a');
 
     const record = store.recordFor('ws-a')!;
-    expect(record.saveError).toContain('500');
+    expect(record.saveError?.kind).toBe('reload');
+    expect(record.saveError?.message).toContain('500');
     expect(record.writable).toBe(false);
     expect(record.dirty).toBe(false);
     expect(store.isLayoutEditable('ws-a')).toBe(false);
@@ -459,10 +463,72 @@ describe('topology store layout writes', () => {
     await store.saveLayout('ws-a');
 
     const record = store.recordFor('ws-a')!;
-    expect(record.saveError).toBe('工作区不存在或已被删除。');
+    expect(record.saveError).toEqual({ kind: 'missing', message: '工作区不存在或已被删除。' });
     expect(record.writable).toBe(false);
     expect(record.dirty).toBe(false);
     expect(store.isLayoutEditable('ws-a')).toBe(false);
+  });
+
+  it('rechecks configure permission at dispatch and keeps a 403 read-only across snapshot reads', async () => {
+    vi.useFakeTimers();
+    await loadLayout([]);
+    store.setAssetPosition('ws-a', 'a', 12, 21);
+    auth.user!.capabilities = ['read'];
+    await vi.advanceTimersByTimeAsync(600);
+    await store.saveLayout('ws-a');
+    expect(mocks.saveWorkspaceLayout).not.toHaveBeenCalled();
+    auth.user!.capabilities = ['read', 'configure'];
+    mocks.saveWorkspaceLayout.mockRejectedValueOnce(new ApiError(403, {
+      code: 'forbidden', message: 'denied', fields: {}, request_id: '',
+    }));
+    await store.saveLayout('ws-a');
+    await store.refresh('ws-a');
+    expect(store.recordFor('ws-a')!.saveError?.kind).toBe('forbidden');
+    expect(store.isLayoutEditable('ws-a')).toBe(false);
+    store.setAssetPosition('ws-a', 'a', 100, 200);
+    await store.saveLayout('ws-a');
+    expect(mocks.saveWorkspaceLayout).toHaveBeenCalledTimes(1);
+    expect(auth.authenticated).toBe(true);
+  });
+
+  it('holds queued edits after a failed write and drains newer edits after a successful retry', async () => {
+    vi.useFakeTimers();
+    await loadLayout([]);
+    const first = deferred<WorkspaceLayout>();
+    mocks.saveWorkspaceLayout.mockReturnValueOnce(first.promise);
+    store.setAssetPosition('ws-a', 'a', 10, 20);
+    const saving = store.saveLayout('ws-a');
+    store.setAssetPosition('ws-a', 'a', 30, 40);
+    first.reject(new Error('offline'));
+    await saving;
+    await vi.advanceTimersByTimeAsync(600);
+    expect(mocks.saveWorkspaceLayout).toHaveBeenCalledTimes(1);
+    const second = deferred<WorkspaceLayout>();
+    mocks.saveWorkspaceLayout.mockReturnValueOnce(second.promise);
+    const retry = store.saveLayout('ws-a');
+    expect(store.canSaveLayout('ws-a')).toBe(false);
+    store.setAssetPosition('ws-a', 'a', 50, 60);
+    second.resolve(layout([], { revision: 4 }));
+    await retry;
+    await vi.advanceTimersByTimeAsync(600);
+    expect(mocks.saveWorkspaceLayout.mock.calls.map(([, body]) => [body.expected_revision, body.positions[0].x]))
+      .toEqual([[3, 10], [3, 30], [4, 50]]);
+  });
+
+  it('drops a late denial after session replacement', async () => {
+    await loadLayout([]);
+    const first = deferred<WorkspaceLayout>();
+    mocks.saveWorkspaceLayout.mockReturnValueOnce(first.promise);
+    store.setAssetPosition('ws-a', 'a', 10, 20);
+    const saving = store.saveLayout('ws-a');
+    auth.expireFromWebSocket();
+    authenticate();
+    await loadLayout([], { revision: 9 });
+    first.reject(new ApiError(403, { code: 'forbidden', message: 'denied', fields: {}, request_id: '' }));
+    await saving;
+    expect(store.recordFor('ws-a')!.layoutRevision).toBe(9);
+    expect(store.recordFor('ws-a')!.saveError).toBeNull();
+    expect(store.isLayoutEditable('ws-a')).toBe(true);
   });
 
   it('saves a viewport change after the debounce delay', async () => {

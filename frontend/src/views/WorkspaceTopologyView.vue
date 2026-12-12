@@ -15,7 +15,6 @@ const workspaceId = computed(() => (
   typeof route.params.workspaceId === 'string' ? route.params.workspaceId : ''
 ));
 const record = computed(() => topology.recordFor(workspaceId.value) ?? null);
-const canConfigure = computed(() => auth.can('configure'));
 const editing = ref(false);
 const deepLinkNotice = ref<string | null>(null);
 let pendingAsset: string | null | undefined;
@@ -25,14 +24,8 @@ const assets = computed(() => record.value?.assets ?? []);
 const totalAssets = computed(() => record.value?.totals.asset_count ?? 0);
 const totalLinks = computed(() => record.value?.totals.link_count ?? 0);
 const isLoading = computed(() => record.value?.loadState === 'loading');
-const layoutEditable = computed(() => {
-  const current = record.value;
-  return current !== null
-    && canConfigure.value
-    && !isLoading.value
-    && !current.conflict
-    && topology.isLayoutEditable(workspaceId.value);
-});
+const layoutEditable = computed(() => topology.isLayoutEditable(workspaceId.value));
+const canSave = computed(() => topology.canSaveLayout(workspaceId.value));
 const layoutNotice = computed(() => {
   const current = record.value;
   if (current === null || current.assets.length === 0) return null;
@@ -49,19 +42,10 @@ const canPage = computed(() => {
   return current !== null
     && !isLoading.value
     && !current.dirty
-    && !current.saving
-    && !current.conflict;
+    && !current.saving;
 });
 const canFirst = computed(() => canPage.value && (record.value?.page?.cursor ?? null) !== null);
 const canNext = computed(() => canPage.value && record.value?.page?.has_more === true);
-const refreshDisabled = computed(() => {
-  const current = record.value;
-  return current === null
-    || isLoading.value
-    || current.saving
-    || current.dirty
-    || current.conflict;
-});
 const completenessText = computed(() => {
   const current = record.value;
   if (current === null) return '';
@@ -147,7 +131,7 @@ function clearSelection(): void {
 }
 
 function refresh(): void {
-  if (!refreshDisabled.value) void topology.refresh(workspaceId.value);
+  if (canPage.value) void topology.refresh(workspaceId.value);
 }
 
 function retryLoad(): void {
@@ -177,6 +161,10 @@ function toggleEditing(): void {
 
 function saveLayout(): void {
   void topology.saveLayout(workspaceId.value);
+}
+
+function reloadPage(): void {
+  window.location.reload();
 }
 
 function reloadLayout(): void {
@@ -231,21 +219,21 @@ onUnmounted(() => {
           <button
             type="button"
             class="btn"
-            :disabled="refreshDisabled"
+            :disabled="!canPage"
             @click="refresh"
           >刷新</button>
           <button
-            v-if="canConfigure && layoutEditable && assets.length > 0"
+            v-if="layoutEditable && assets.length > 0"
             type="button"
             class="btn"
             :disabled="record.saving"
             @click="toggleEditing"
           >{{ editing ? '完成编辑' : '编辑布局' }}</button>
           <button
-            v-if="canConfigure && layoutEditable && assets.length > 0 && (record.dirty || record.saving)"
+            v-if="layoutEditable && assets.length > 0 && !record.saveError && (record.dirty || record.saving)"
             type="button"
             class="btn primary"
-            :disabled="!record.dirty || record.saving || record.conflict"
+            :disabled="!canSave"
             @click="saveLayout"
           >保存布局</button>
         </div>
@@ -270,14 +258,27 @@ onUnmounted(() => {
 
       <p v-if="layoutNotice" class="notice warning" data-layout-notice>{{ layoutNotice }}</p>
 
-      <p v-if="record.conflict" class="notice danger" data-layout-conflict>
-        <span>布局已在其他会话中更新，本地未保存的调整不会被写入。</span>
-        <button type="button" class="btn" @click="reloadLayout">重新加载布局</button>
+      <p
+        v-if="record.saveError"
+        class="notice danger"
+        role="alert"
+        :data-layout-conflict="record.saveError.kind === 'conflict' ? '' : undefined"
+      >
+        <span>{{ record.saveError.message }}</span>
+        <RouterLink v-if="record.saveError.kind === 'missing'" :to="{ name: 'workspaces' }" class="link">
+          返回工作区目录
+        </RouterLink>
+        <button v-else-if="record.saveError.kind === 'forbidden'" type="button" class="btn" @click="reloadPage">
+          重新加载页面以更新权限
+        </button>
+        <button v-else-if="record.saveError.kind === 'retry' && canSave" type="button" class="btn" @click="saveLayout">
+          重试保存
+        </button>
+        <button v-else type="button" class="btn" :disabled="isLoading" @click="reloadLayout">重新加载布局</button>
       </p>
-
-      <p v-if="record.saveError" class="notice danger" role="alert">
-        <span>{{ record.saveError }}</span>
-        <button type="button" class="btn" @click="saveLayout">重试保存</button>
+      <p v-else-if="record.dirty && !record.saving && !auth.can('configure')" class="notice danger" role="alert">
+        <span>当前权限无法保存本地调整，重新加载将恢复服务器布局。</span>
+        <button type="button" class="btn" :disabled="isLoading" @click="reloadLayout">重新加载布局</button>
       </p>
 
       <p v-if="deepLinkNotice" class="notice info" data-asset-notice>
@@ -295,7 +296,7 @@ onUnmounted(() => {
       <div v-else-if="record.loadState === 'error'" class="card panel" role="alert">
         <p class="panel-title">无法加载拓扑</p>
         <p class="panel-copy">{{ record.error }}</p>
-        <button type="button" class="btn" @click="retryLoad">重试</button>
+        <button v-if="!record.dirty" type="button" class="btn" @click="retryLoad">重试</button>
       </div>
 
       <div v-else-if="assets.length === 0" class="card panel" data-topology-empty>
