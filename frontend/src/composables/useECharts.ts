@@ -109,8 +109,8 @@ export function useECharts(darkMode: Ref<boolean>) {
     );
     const axisLabel = overlayElement(
       'traffic-chart-tooltip-axis',
-      'position:absolute;bottom:0;transform:translateX(-50%);display:none;padding:2px 4px;'
-      + "border-radius:2px;font:10px/1.2 'JetBrains Mono',monospace;white-space:nowrap;"
+      'position:absolute;display:none;width:max-content;max-width:100%;overflow-wrap:anywhere;padding:2px 4px;'
+      + "border-radius:2px;font:10px/1.2 'JetBrains Mono',monospace;"
       + 'background:#333;color:#fff',
     );
     const box = overlayElement(
@@ -194,9 +194,6 @@ export function useECharts(darkMode: Ref<boolean>) {
     view.cursor.style.bottom = 'auto';
     view.cursor.style.height = `${Math.max(0, plotBottom - plotTop)}px`;
     view.axisLabel.style.display = 'block';
-    view.axisLabel.style.left = `${x}px`;
-    view.axisLabel.style.top = `${plotBottom + 3}px`;
-    view.axisLabel.style.bottom = 'auto';
     view.axisLabel.textContent = content.time;
     view.box.style.display = 'block';
     view.box.style.background = palette.tooltipBackground;
@@ -221,6 +218,15 @@ export function useECharts(darkMode: Ref<boolean>) {
     const boxHeight = view.box.offsetHeight;
     const hostWidth = chartRef.value?.clientWidth ?? 0;
     const hostHeight = chartRef.value?.clientHeight ?? 0;
+    // Only the label moves at the edges. Measure after setting the text so
+    // date prefixes, fractional widths and wrapping fit the clipping layer.
+    const layer = view.layer.getBoundingClientRect();
+    const label = view.axisLabel.getBoundingClientRect();
+    const labelLeft = Math.max(0, Math.min(x - label.width / 2, layer.width - label.width));
+    const labelTop = Math.max(0, Math.min(plotBottom + 3, layer.height - label.height));
+    view.axisLabel.style.left = `${labelLeft}px`;
+    view.axisLabel.style.top = `${labelTop}px`;
+
     let left = x + 12;
     if (left + boxWidth > hostWidth - 4) left = x - boxWidth - 12;
     left = Math.max(4, Math.min(left, Math.max(4, hostWidth - boxWidth - 4)));

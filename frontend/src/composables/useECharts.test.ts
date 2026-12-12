@@ -234,6 +234,50 @@ describe('useECharts', () => {
     expect(host!.querySelector('.traffic-chart-tooltip')).toBeNull();
   });
 
+  it('fits the time label to the overlay without shifting the category or main tooltip', () => {
+    const { chart, wrapper } = mountChart();
+    const labels = ['00:00', '00:01', '07/01 00:02'];
+    chart.initChart({
+      xAxis: { data: labels },
+      series: [{ data: [1, 2, 3] }, { data: [4, 5, 6] }],
+    });
+    const instance: ChartMock = echartsMocks.init.mock.results[0].value;
+    const host = chart.chartRef.value!;
+    const layer = host.querySelector<HTMLElement>('.traffic-chart-tooltip-layer')!;
+    const cursor = host.querySelector<HTMLElement>('.traffic-chart-tooltip-cursor')!;
+    const axis = host.querySelector<HTMLElement>('.traffic-chart-tooltip-axis')!;
+    const box = tooltipBox(chart);
+    let width = 262;
+    Object.defineProperty(host, 'clientWidth', { get: () => width });
+    Object.defineProperty(box, 'offsetWidth', { value: 124 });
+    vi.spyOn(layer, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, width, 220));
+    vi.spyOn(axis, 'getBoundingClientRect').mockImplementation(() => {
+      const natural = axis.textContent === labels[2] ? 74.5 : 38;
+      return new DOMRect(0, 0, Math.min(width, natural), width < natural ? 28 : 16);
+    });
+    function move(index: number, x: number, left: number) {
+      instance.convertFromPixel.mockReturnValue([index, 0]);
+      instance.convertToPixel.mockImplementation(finder => 'yAxisIndex' in (finder as object) ? 200 : x);
+      instance.emitZr('mousemove', { offsetX: Math.round(x), offsetY: 80 });
+      expect(axis.textContent).toBe(labels[index]);
+      expect(axis.style.left).toBe(`${left}px`);
+      expect(cursor.style.left).toBe(`${x}px`);
+      expect(box.textContent).toContain(labels[index]);
+    }
+    move(0, 8, 0);
+    expect(box.style.left).toBe('20px');
+    move(1, 100, 81);
+    move(2, 252.5, 187.5);
+    expect(box.style.left).toBe('116.5px');
+    width = 64;
+    move(2, 55, 0);
+    expect(axis.style.top).toBe('192px');
+    width = 332;
+    move(2, 252.5, 215.25);
+    expect(axis.style.top).toBe('203px');
+    wrapper.unmount();
+  });
+
   it('recomputes the stationary pointer against the post-pan transform', () => {
     const { chart, wrapper } = mountChart();
     const { options } = trafficFixture();
