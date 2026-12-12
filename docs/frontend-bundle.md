@@ -6,16 +6,17 @@ bundle is measured, and the measured result of the RV-014R optimization.
 
 ## Chunk boundaries
 
-There are 19 JavaScript chunks. Chunk file names carry a content hash, so use
-`frontend/dist/.vite/manifest.json` or the build output rather than the names
-below when comparing builds.
+The optimized build emits 25 JavaScript files. The table lists selected
+chunks from earlier builds, including the chart split before the DataZoom
+synchronization fix. Use the [budget baseline](#budget-baseline) for current
+sizes and `frontend/dist/.vite/manifest.json` to resolve hashed names.
 
 | Chunk | Contains | Raw | Gzip |
 |---|---|---:|---:|
-| `index-*.js` | application entry, router, API client, stores, shared components and Feather icons | 92.29 kB | 27.34 kB |
-| `vue-*.js` | `vue`, `pinia`, `vue-router` (manual chunk) | 96.96 kB | 37.72 kB |
-| `trafficScope-*.js` | ECharts core, line chart, grid, tooltip, canvas renderer | 466.67 kB | 156.55 kB |
-| `TrafficView-*.js` | traffic history view and its history-only ECharts pieces (DataZoom) | 44.30 kB | 15.31 kB |
+| `index-*.js` | application entry, router, API client, stores, shared components and Feather icons | 108.38 kB | 31.81 kB |
+| `vue-*.js` | `vue`, `pinia`, `vue-router` (manual chunk) | 97.47 kB | 37.89 kB |
+| `trafficScope-*.js` | ECharts core, line chart, grid, canvas renderer, chart tooltip overlay | 420.83 kB | 141.51 kB |
+| `TrafficView-*.js` | traffic history view and its history-only ECharts pieces (DataZoom) | 44.30 kB | 15.29 kB |
 | `SettingsView-*.js` | device settings view | 27.84 kB | 8.62 kB |
 | `DashboardView-*.js` | device dashboard view | 22.94 kB | 7.86 kB |
 | `WizardView-*.js` | onboarding wizard | 21.13 kB | 6.58 kB |
@@ -51,11 +52,15 @@ history-only `DataZoomComponent` into the chunk the dashboard loads. The
 current split keeps DataZoom in `TrafficView-*.js`, so the dashboard loads the
 smaller `trafficScope-*.js` only.
 
-The chart runtime is already specialized. `frontend/src/composables/useECharts.ts`
-registers `echarts/core` plus `LineChart`, `GridComponent`, `TooltipComponent`,
-and `CanvasRenderer`, and `frontend/src/composables/useEChartsDataZoom.ts`
-registers `DataZoomComponent` from the traffic history view only. Keep it that
-way; do not import from the `echarts` root entry.
+The chart runtime is specialized. `frontend/src/composables/useECharts.ts`
+registers `echarts/core` plus `LineChart`, `GridSimpleComponent`, and
+`CanvasRenderer`, and `frontend/src/composables/useEChartsDataZoom.ts`
+registers `DataZoomComponent` from the traffic history view only. The chart
+does not register `TooltipComponent` or the axis-pointer stack; `useECharts.ts`
+renders the axis tooltip, dashed pointer and timestamp label as a small DOM
+overlay driven by `trafficTooltipContent` from the same option the canvas
+renders. Keep the runtime split this way; do not import from the `echarts`
+root entry.
 
 ## Feather icons
 
@@ -89,16 +94,22 @@ tests keep Vue's default runtime flags.
 
 ## Measurement
 
-Build with a manifest and measure the emitted files:
+Use Node.js 24.4.0 from `.nvmrc` and pnpm 10.24.0 from
+`frontend/package.json`, matching `.github/workflows/ci.yml`. Run from the
+repository root. The production build includes the authoritative budget check.
+The last two commands are optional for route analysis.
 
 ```bash
+pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build                      # typecheck, build, budget check
 pnpm --dir frontend exec vite build --manifest # manifest for closure analysis
 node frontend/scripts/check-bundle-budget.mjs  # aggregate raw and gzip totals
 ```
 
-`frontend/scripts/check-bundle-budget.mjs` reports three different numbers,
-and they are not interchangeable:
+`frontend/scripts/check-bundle-budget.mjs` checks individual files and
+aggregate totals separately for JavaScript and CSS. It sums raw bytes and
+per-file `gzipSync(contents, { level: 9 })` bytes. Compare exact bytes before
+rounding to decimal kB. Route closures are separate measurements.
 
 - aggregate emitted JavaScript: every `.js` file in `frontend/dist/assets`,
   including route chunks no single visitor downloads;
@@ -106,8 +117,35 @@ and they are not interchangeable:
 - route-specific JavaScript: the import closure of one route component, and
   its cold total together with the entry closure.
 
-Closure sizes come from `frontend/dist/.vite/manifest.json`; read each file
-named by the closure and sum raw bytes and `gzipSync` bytes.
+For closure sizes, follow static imports in `frontend/dist/.vite/manifest.json`
+and count each file once using the same compression settings.
+
+## Budget baseline
+
+The December 12 recovery measurements compare RV-022 (`6de7f2a`) with the
+optimized build including the DataZoom fix. All figures are bytes. Use the
+pinned Node.js 24.4.0 results for CI and future change budgets.
+
+| Aggregate | RV-022 | Optimized | Limit | Remaining |
+|---|---:|---:|---:|---:|
+| JS raw (25 files) | 899,053 | 853,452 | 900,000 | 46,548 |
+| JS gzip | 311,444 | 296,395 | 310,000 | 13,605 |
+| CSS raw (20 files) | 357,803 | 357,803 | 375,000 | 17,197 |
+| CSS gzip | 137,284 | 137,284 | 160,000 | 22,716 |
+
+RV-022 exceeded the pinned JS gzip limit by 1,444 B. The optimization saves
+15,049 B gzip. The largest optimized JS file, `trafficScope-*.js`, measures
+421,237 B raw and 142,109 B gzip.
+
+The same JS files compress differently across runtimes. Record
+`process.versions.zlib` alongside `node --version` when comparing results.
+
+| Runtime | zlib | RV-022 gzip | Optimized gzip | Remaining JS gzip |
+|---|---|---:|---:|---:|
+| Node.js 24.4.0 (CI) | `1.3.1-470d3a2` | 311,444 | 296,395 | 13,605 |
+| Node.js 24.18.0 (historical Nix) | `1.3.2` | 309,984 | 294,988 | 15,012 |
+
+Using the historical Nix headroom would overstate the CI allowance by 1,407 B.
 
 ## Measured result (RV-014R)
 
@@ -140,7 +178,8 @@ Per-chunk effect of the two changes:
 ## Measured result (RV-022 topology canvas)
 
 The RV-022 canvas is a lazy route chunk and adds no graph or canvas
-dependency. The measurement below is the production build after the canvas:
+dependency. The following historical RV-022S figures predate the final
+`6de7f2a` measurement above.
 
 | Measurement | Value | Budget |
 |---|---:|---:|
@@ -153,9 +192,8 @@ dependency. The measurement below is the production build after the canvas:
 The entry grew by about 4.97 kB raw / 1.30 kB gzip because using the RV-021
 snapshot, layout and save calls pulls their typed parsers out of the
 tree-shaken client into the shared API chunk. The route chunk contains the
-canvas, store and layout utilities. Aggregate JS headroom is now 967 B raw and
-0 B gzip; further production additions require a new measurement and a
-targeted reduction rather than a silent budget change.
+canvas, store and layout utilities. That build had 967 B raw and 0 B gzip
+of aggregate JS headroom.
 
 The RV-022S interaction remediation added distinguishable link option names,
 concentric loop geometry for coincident endpoints and a loading guard for user
@@ -163,8 +201,7 @@ viewport mutations without raising either budget. It also removed redundant
 topology bookkeeping: the per-workspace epoch map was never needed after release
 because the live record and its generation already fence stale responses, and
 the queued-save set duplicated the post-save `localRevision` check. Two
-consecutive production builds measured exactly 899,033 B / 310,000 B gzip JS, so
-the gzip budget has no remaining headroom.
+consecutive production builds measured exactly 899,033 B / 310,000 B gzip JS.
 
 The RV-022R interaction remediation kept the route chunk smaller than the
 original canvas by moving node-kind colors and link styling to CSS, replacing
@@ -181,12 +218,40 @@ are unchanged. Non-Latin monospace text falls back through the existing
 `--font-mono` stack. This was a targeted raw-CSS reduction required by the
 canvas, not a general budget increase.
 
+## Historical bundle headroom recovery (Nix Node.js 24.18.0)
+
+The chart tooltip no longer uses `TooltipComponent` or the axis-pointer stack.
+`useECharts.ts` switched to `GridSimpleComponent` and renders the same axis
+tooltip, dashed pointer and timestamp label in a DOM overlay. The overlay keeps
+the download/upload rows, missing-rate and gap states, theme colors, pointer
+clamping and DataZoom coexistence, and it does not intercept pointer events.
+
+| Measurement | Before | After | Change |
+|---|---:|---:|---:|
+| Aggregate JS (25 files) | 899.05 kB / 309.98 kB gzip | 853.45 kB / 294.99 kB gzip | -45.60 kB / -14.99 kB |
+| `trafficScope-*.js` | 466.67 kB / 156.55 kB | 421.24 kB / 141.65 kB | -45.43 kB / -14.90 kB |
+| `index-*.js` | 108.54 kB / 31.91 kB | 108.38 kB / 31.80 kB | -0.16 kB / -0.11 kB |
+
+Dropping
+`TooltipComponent` alone was measured at about 26 kB raw / 8.7 kB gzip;
+dropping its axis-pointer dependency and using `GridSimpleComponent` accounts
+for the rest. The DataZoom synchronization fix adds 412 B raw / 85 B gzip,
+leaving 15,012 B of gzip headroom under Nix. Budgets, route splitting, DataZoom, graph
+parsing, layout CAS and generation fencing are unchanged.
+
+The overlay refresh is lifecycle-aware: the last in-plot pointer position is
+retained, a `datazoom` or `finished` event schedules one animation-frame
+recalculation against the rebuilt coordinate system, and pointer exit, resize,
+option replacement, theme recreation and disposal cancel pending frames and
+remove listeners. A stationary pointer therefore cannot keep tooltip values
+from a pre-zoom transform, and a queued frame cannot resurrect a dismissed
+overlay.
+
 ## Limit of this optimization
 
-ECharts accounts for roughly half of the emitted JavaScript and is already the
-minimal tree-shaken line/grid/tooltip/canvas build. The remaining candidate
-cuts would change user-facing behavior: dropping `TooltipComponent` (about
-24 kB raw), dropping `DataZoomComponent` (about 33 kB raw, and the traffic
-history range control depends on it), or replacing ECharts with a hand-written
-chart. The aggregate raw budget therefore cannot be reduced by a further 15%
-without a behavior change; the reductions above are the safe end state.
+ECharts still accounts for roughly half of the emitted JavaScript. The
+remaining candidate cuts would change user-facing behavior: dropping
+`DataZoomComponent` (about 33 kB raw / 11 kB gzip, and the traffic history
+range control depends on it) or replacing ECharts with a hand-written chart.
+The aggregate budget should not be reduced by a further large step without a
+behavior change; the reductions above are the safe end state.

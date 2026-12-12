@@ -118,6 +118,84 @@ function formatXLabel(ts: string, isLongRange: boolean): string {
   return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 
+export interface TrafficChartPalette {
+  text: string;
+  grid: string;
+  tooltipBackground: string;
+  tooltipBorder: string;
+  tooltipText: string;
+}
+
+/** Shared chart colors so the canvas option and the DOM tooltip agree. */
+export function trafficChartPalette(darkMode: boolean): TrafficChartPalette {
+  return {
+    text: darkMode ? '#8b90a5' : '#5a6080',
+    grid: darkMode ? '#1e2235' : '#f1f5f9',
+    tooltipBackground: darkMode ? '#1a1e2b' : '#ffffff',
+    tooltipBorder: darkMode ? '#2a2e3f' : '#e2e8f0',
+    tooltipText: darkMode ? '#e4e7f0' : '#1a1f36',
+  };
+}
+
+export interface TrafficTooltipContent {
+  time: string;
+  download: string;
+  upload: string;
+  gap: boolean;
+}
+
+function xAxisLabels(option: EChartsCoreOption): unknown[] | null {
+  if (!('xAxis' in option)) return null;
+  const xAxis = option.xAxis;
+  if (typeof xAxis !== 'object' || xAxis === null || Array.isArray(xAxis)) return null;
+  if (!('data' in xAxis)) return null;
+  return Array.isArray(xAxis.data) ? xAxis.data : null;
+}
+
+function seriesValue(option: EChartsCoreOption, seriesIndex: number, index: number): unknown {
+  if (!('series' in option) || !Array.isArray(option.series)) return undefined;
+  const series = option.series[seriesIndex];
+  if (typeof series !== 'object' || series === null || !('data' in series)) return undefined;
+  return Array.isArray(series.data) ? series.data[index] : undefined;
+}
+
+/** Top inset of the chart grid, used to bound the DOM axis-pointer line. */
+export function trafficChartGridTop(option: EChartsCoreOption): number {
+  if (!('grid' in option)) return 0;
+  const grid = option.grid;
+  if (typeof grid !== 'object' || grid === null || Array.isArray(grid)) return 0;
+  return 'top' in grid && typeof grid.top === 'number' && Number.isFinite(grid.top)
+    ? grid.top
+    : 0;
+}
+
+/**
+ * Resolve the tooltip row at an x-axis index. The chart avoids ECharts'
+ * tooltip and axis-pointer stack, so this reads the same option the canvas
+ * renders instead of relying on the removed component.
+ */
+export function trafficTooltipContent(
+  option: EChartsCoreOption,
+  index: number,
+): TrafficTooltipContent | null {
+  const labels = xAxisLabels(option);
+  if (labels === null || !Number.isInteger(index) || index < 0 || index >= labels.length) {
+    return null;
+  }
+  // The traffic option always renders download first and upload second.
+  const rate = (seriesIndex: number): string => {
+    const value = seriesValue(option, seriesIndex, index);
+    return typeof value === 'number' && Number.isFinite(value) ? formatBitrate(value) : '—';
+  };
+  const time = String(labels[index] ?? '');
+  return {
+    time,
+    download: rate(0),
+    upload: rate(1),
+    gap: time === '···',
+  };
+}
+
 /**
  * Build an ECharts option for a smooth area traffic chart.
  */
@@ -127,11 +205,9 @@ export function buildTrafficChartOption(
   timeRange: TimeRange,
   opts?: { dataZoom?: boolean },
 ): EChartsCoreOption {
-  const textColor = darkMode ? '#8b90a5' : '#5a6080';
-  const gridColor = darkMode ? '#1e2235' : '#f1f5f9';
-  const tooltipBg = darkMode ? '#1a1e2b' : '#ffffff';
-  const tooltipBorder = darkMode ? '#2a2e3f' : '#e2e8f0';
-  const tooltipText = darkMode ? '#e4e7f0' : '#1a1f36';
+  const palette = trafficChartPalette(darkMode);
+  const textColor = palette.text;
+  const gridColor = palette.grid;
 
   const isLongRange = timeRange === '24H' || timeRange === '7D' || timeRange === '30D';
 
@@ -170,7 +246,7 @@ export function buildTrafficChartOption(
           height: 20,
           bottom: 4,
           borderColor: gridColor,
-          backgroundColor: darkMode ? '#1a1e2b' : '#ffffff',
+          backgroundColor: palette.tooltipBackground,
           fillerColor: darkMode ? 'rgba(79,140,255,0.15)' : 'rgba(37,99,235,0.1)',
           handleStyle: {
             color: darkMode ? '#4f8cff' : '#2563eb',
@@ -218,37 +294,6 @@ export function buildTrafficChartOption(
       },
       splitNumber: 5,
       min: 0,
-    },
-    tooltip: {
-      trigger: 'axis',
-      backgroundColor: tooltipBg,
-      borderColor: tooltipBorder,
-      borderWidth: 1,
-      textStyle: {
-        color: tooltipText,
-        fontSize: 12,
-        fontFamily: "'JetBrains Mono', monospace",
-      },
-      formatter: (params: any) => {
-        if (!Array.isArray(params)) return '';
-        const time = params[0]?.axisValue || '—';
-        if (time === '···') return '<div style="color:#8b90a5;font-size:12px">⏸ 记录中断</div>';
-        const dl = params.find((p: any) => p.seriesName === '下载')?.value;
-        const ul = params.find((p: any) => p.seriesName === '上传')?.value;
-        const dlStr = dl != null ? formatBitrate(dl) : '—';
-        const ulStr = ul != null ? formatBitrate(ul) : '—';
-        return `
-          <div style="font-weight:600;margin-bottom:4px">${time}</div>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#4f8cff"></span>
-            下载 <b>${dlStr}</b>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;margin-top:2px">
-            <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e"></span>
-            上传 <b>${ulStr}</b>
-          </div>
-        `;
-      },
     },
     series: [
       {
