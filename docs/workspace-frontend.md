@@ -200,17 +200,12 @@ gesture; only the owning pointer commits a drag. Pointer cancellation abandons
 that drag, while unmount and gesture termination release capture and clear the
 active state.
 
-Every topology read and write captures the Workspace ID, an epoch, a request
-generation and the authentication lifetime before awaiting. A late response can
-only update its captured workspace record and is dropped after release, route
-change, logout or session replacement. A released load leaves its record
-reloadable, so entering A, switching A -> B while A's read is pending, returning
-to A, and then receiving A's old response starts and keeps a fresh A snapshot
-instead of stranding A in `loading`. Entering A, switching A -> B with stale
-responses in flight, refreshing a direct route, deleting the active Workspace,
-and unmounting all therefore keep the active graph isolated. The canvas uses no
-second device identity, WebSocket subscription, store, icon library, or styling
-system.
+Each Workspace has one active topology request. Saving requires a ready
+snapshot. A normal refresh leaves unsaved edits alone, while an explicit reload
+cancels the pending save and adopts the server layout. Leaving the Workspace or
+replacing the session cancels pending requests and timers. A late response is
+ignored even if the user has already returned to the same Workspace. Edits
+made during a save retain their local revision until the next save succeeds.
 
 At the historical RV-022S baseline, the topology route chunk measured 26,268 B
 raw / 9,453 B gzip, with 5,386 B / 1,259 B scoped CSS. Aggregate JS measured

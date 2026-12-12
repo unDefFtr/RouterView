@@ -3,7 +3,6 @@ import { ref, watch } from 'vue';
 import {
   ApiError,
   fetchWorkspaceTopology,
-  getAuthenticationGeneration,
   saveWorkspaceLayout,
   type AssetReference,
   type LayoutPosition,
@@ -34,8 +33,6 @@ interface LayoutSaveError {
 
 export interface TopologyWorkspaceState {
   workspaceId: string;
-  /** Fences every asynchronous result captured before a release or reload. */
-  epoch: number;
   assets: WorkspaceAsset[];
   links: WorkspaceLink[];
   assetRefs: AssetReference[];
@@ -48,7 +45,6 @@ export interface TopologyWorkspaceState {
   failedLoad: LoadOptions | null;
   selectedAssetId: string | null;
   selectedLinkId: string | null;
-  selectionEpoch: number;
   writable: boolean;
   layoutRevision: number;
   positions: Record<string, LayoutPosition>;
@@ -70,7 +66,6 @@ const LAYOUT_ERROR = '布局保存失败';
 function createRecord(workspaceId: string): TopologyWorkspaceState {
   return {
     workspaceId,
-    epoch: 0,
     assets: [],
     links: [],
     assetRefs: [],
@@ -83,7 +78,6 @@ function createRecord(workspaceId: string): TopologyWorkspaceState {
     failedLoad: null,
     selectedAssetId: null,
     selectedLinkId: null,
-    selectionEpoch: 0,
     writable: false,
     layoutRevision: 0,
     positions: {},
@@ -129,27 +123,20 @@ function positionsFrom(rows: readonly LayoutPosition[]): Record<string, LayoutPo
   return positions;
 }
 
-/**
- * Workspace-scoped topology snapshot plus presentation layout. Every read and
- * write captures the workspace, an epoch, a generation and the authentication
- * lifetime before awaiting. A late response may only update the record that
- * owns it, and only while that record and session are still current.
- */
 export const useTopologyStore = defineStore('topology', () => {
   const byWorkspace = ref<Record<string, TopologyWorkspaceState>>({});
   const auth = useAuthStore();
 
-  let sessionEpoch = 0;
-  const loadGenerations = new Map<string, number>();
-  const saveGenerations = new Map<string, number>();
-  const loadControllers = new Map<string, AbortController>();
-  const saveControllers = new Map<string, AbortController>();
+  // Saves require a ready snapshot. A load either refuses dirty state or
+  // explicitly replaces it, so only one request can own a workspace at a time.
+  const requests = new Map<string, AbortController>();
   const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  function captureSession(): () => boolean {
-    const epoch = sessionEpoch;
-    const generation = getAuthenticationGeneration();
-    return () => epoch === sessionEpoch && generation === getAuthenticationGeneration();
+  function beginRequest(workspaceId: string): AbortSignal {
+    requests.get(workspaceId)?.abort();
+    const controller = new AbortController();
+    requests.set(workspaceId, controller);
+    return controller.signal;
   }
 
   function recordFor(workspaceId: string): TopologyWorkspaceState | undefined {
@@ -159,8 +146,7 @@ export const useTopologyStore = defineStore('topology', () => {
   function ensureRecord(workspaceId: string): TopologyWorkspaceState {
     const existing = byWorkspace.value[workspaceId];
     if (existing !== undefined) return existing;
-    const record = createRecord(workspaceId);
-    byWorkspace.value = { ...byWorkspace.value, [workspaceId]: record };
+    byWorkspace.value[workspaceId] = createRecord(workspaceId);
     // Return the reactive proxy, not the raw target, so initial load writes
     // are observable by the canvas and view.
     return byWorkspace.value[workspaceId];
@@ -170,17 +156,6 @@ export const useTopologyStore = defineStore('topology', () => {
     const timer = saveTimers.get(workspaceId);
     if (timer !== undefined) clearTimeout(timer);
     saveTimers.delete(workspaceId);
-  }
-
-  function invalidateSaves(workspaceId: string, record: TopologyWorkspaceState): void {
-    saveGenerations.set(workspaceId, (saveGenerations.get(workspaceId) ?? 0) + 1);
-    clearTimer(workspaceId);
-    const controller = saveControllers.get(workspaceId);
-    if (controller !== undefined) {
-      controller.abort();
-      saveControllers.delete(workspaceId);
-    }
-    record.saving = false;
   }
 
   function isLayoutEditable(workspaceId: string): boolean {
@@ -213,21 +188,10 @@ export const useTopologyStore = defineStore('topology', () => {
     ) {
       return;
     }
-    record.epoch++;
-    invalidateSaves(workspaceId, record);
-    const generation = (loadGenerations.get(workspaceId) ?? 0) + 1;
-    loadGenerations.set(workspaceId, generation);
-    loadControllers.get(workspaceId)?.abort();
-    const controller = new AbortController();
-    loadControllers.set(workspaceId, controller);
-    const epoch = record.epoch;
-    const isSessionCurrent = captureSession();
+    clearTimer(workspaceId);
+    const signal = beginRequest(workspaceId);
     const cursor = options.cursor ?? null;
-    const isCurrent = () => generation === loadGenerations.get(workspaceId)
-      && epoch === record.epoch
-      && isSessionCurrent()
-      && !controller.signal.aborted;
-
+    record.saving = false;
     record.loadState = 'loading';
     record.error = null;
     record.failedLoad = null;
@@ -236,8 +200,8 @@ export const useTopologyStore = defineStore('topology', () => {
         limit: TOPOLOGY_PAGE_LIMIT,
         link_limit: TOPOLOGY_LINK_LIMIT,
         cursor,
-      }, controller.signal);
-      if (!isCurrent()) return;
+      }, signal);
+      if (signal.aborted) return;
       const firstLoad = record.page === null;
       record.assets = snapshot.assets;
       record.links = snapshot.links;
@@ -269,33 +233,28 @@ export const useTopologyStore = defineStore('topology', () => {
         });
       }
       record.dirty = false;
-      record.localRevision++;
       record.loadState = 'ready';
       if (
         record.selectedAssetId !== null
         && !record.assets.some(asset => asset.asset_id === record.selectedAssetId)
       ) {
         record.selectedAssetId = null;
-        record.selectionEpoch++;
       }
       if (
         record.selectedLinkId !== null
         && !record.links.some(link => link.link_id === record.selectedLinkId)
       ) {
         record.selectedLinkId = null;
-        record.selectionEpoch++;
       }
     } catch (caught: unknown) {
-      if (!isCurrent()) return;
+      if (signal.aborted) return;
       record.failedLoad = options;
       record.error = caught instanceof DOMException && caught.name === 'TimeoutError'
         ? '读取拓扑超时，请重试。'
         : describeError(caught, LOAD_ERROR);
       record.loadState = 'error';
     } finally {
-      if (loadControllers.get(workspaceId) === controller) {
-        loadControllers.delete(workspaceId);
-      }
+      if (!signal.aborted) requests.delete(workspaceId);
     }
   }
 
@@ -322,8 +281,6 @@ export const useTopologyStore = defineStore('topology', () => {
       && record.assets.some(asset => asset.asset_id === assetId)
       ? assetId
       : null;
-    if (record.selectedAssetId === next && record.selectedLinkId === null) return;
-    record.selectionEpoch++;
     record.selectedAssetId = next;
     record.selectedLinkId = null;
   }
@@ -335,8 +292,6 @@ export const useTopologyStore = defineStore('topology', () => {
       && record.links.some(link => link.link_id === linkId)
       ? linkId
       : null;
-    if (record.selectedLinkId === next && record.selectedAssetId === null) return;
-    record.selectionEpoch++;
     record.selectedLinkId = next;
     record.selectedAssetId = null;
   }
@@ -344,8 +299,6 @@ export const useTopologyStore = defineStore('topology', () => {
   function clearSelection(workspaceId: string): void {
     const record = recordFor(workspaceId);
     if (record === undefined) return;
-    if (record.selectedAssetId === null && record.selectedLinkId === null) return;
-    record.selectionEpoch++;
     record.selectedAssetId = null;
     record.selectedLinkId = null;
   }
@@ -391,7 +344,7 @@ export const useTopologyStore = defineStore('topology', () => {
    * positions both survive, so saving a viewport cannot unplace a node.
    */
   function layoutPayload(record: TopologyWorkspaceState): LayoutPosition[] {
-    return [...Object.values(record.positions)]
+    return Object.values(record.positions)
       .sort((left, right) => left.asset_id.localeCompare(right.asset_id));
   }
 
@@ -399,29 +352,17 @@ export const useTopologyStore = defineStore('topology', () => {
     const record = recordFor(workspaceId);
     if (record === undefined || !canSaveLayout(workspaceId)) return;
     clearTimer(workspaceId);
-    const generation = (saveGenerations.get(workspaceId) ?? 0) + 1;
-    saveGenerations.set(workspaceId, generation);
-    const epoch = record.epoch;
+    const signal = beginRequest(workspaceId);
     const localRevision = record.localRevision;
-    const isSessionCurrent = captureSession();
-    const positions = layoutPayload(record);
-    const viewport = normalizeViewport(record.viewport);
-    const controller = new AbortController();
-    saveControllers.set(workspaceId, controller);
     record.saving = true;
     record.saveError = null;
-    const isCurrent = () => generation === saveGenerations.get(workspaceId)
-      && epoch === record.epoch
-      && isSessionCurrent()
-      && !controller.signal.aborted;
-
     try {
       const saved = await saveWorkspaceLayout(workspaceId, {
         expected_revision: record.layoutRevision,
-        viewport,
-        positions,
-      }, controller.signal);
-      if (!isCurrent()) return;
+        viewport: normalizeViewport(record.viewport),
+        positions: layoutPayload(record),
+      }, signal);
+      if (signal.aborted) return;
       record.layoutRevision = saved.revision;
       if (record.localRevision === localRevision) {
         record.positions = positionsFrom(saved.positions);
@@ -431,7 +372,7 @@ export const useTopologyStore = defineStore('topology', () => {
         record.dirty = true;
       }
     } catch (caught: unknown) {
-      if (!isCurrent()) return;
+      if (signal.aborted) return;
       // A newer edit may have armed a debounce timer during this request.
       clearTimer(workspaceId);
       record.saveError = layoutSaveError(caught);
@@ -440,10 +381,8 @@ export const useTopologyStore = defineStore('topology', () => {
         record.dirty = false;
       }
     } finally {
-      if (saveControllers.get(workspaceId) === controller) {
-        saveControllers.delete(workspaceId);
-      }
-      if (isCurrent()) {
+      if (!signal.aborted) {
+        requests.delete(workspaceId);
         record.saving = false;
         if (
           record.dirty
@@ -480,34 +419,20 @@ export const useTopologyStore = defineStore('topology', () => {
   }
 
   function releaseWorkspace(workspaceId: string): void {
-    const record = recordFor(workspaceId);
-    if (record !== undefined) {
-      record.epoch++;
-      record.saving = false;
-      record.localRevision++;
-      // The released request can no longer settle this record, so leave it
-      // reloadable instead of stranding the view in a permanent loading state.
-      if (record.loadState === 'loading') record.loadState = 'idle';
-    }
-    loadGenerations.set(workspaceId, (loadGenerations.get(workspaceId) ?? 0) + 1);
-    loadControllers.get(workspaceId)?.abort();
-    loadControllers.delete(workspaceId);
-    saveGenerations.set(workspaceId, (saveGenerations.get(workspaceId) ?? 0) + 1);
-    saveControllers.get(workspaceId)?.abort();
-    saveControllers.delete(workspaceId);
     clearTimer(workspaceId);
+    requests.get(workspaceId)?.abort();
+    requests.delete(workspaceId);
+    const record = recordFor(workspaceId);
+    if (!record) return;
+    record.saving = false;
+    if (record.loadState === 'loading') record.loadState = 'idle';
   }
 
   function clear(): void {
-    sessionEpoch++;
-    for (const controller of loadControllers.values()) controller.abort();
-    for (const controller of saveControllers.values()) controller.abort();
+    for (const controller of requests.values()) controller.abort();
     for (const timer of saveTimers.values()) clearTimeout(timer);
-    loadControllers.clear();
-    saveControllers.clear();
+    requests.clear();
     saveTimers.clear();
-    loadGenerations.clear();
-    saveGenerations.clear();
     byWorkspace.value = {};
   }
 

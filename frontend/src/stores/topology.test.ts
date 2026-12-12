@@ -428,6 +428,25 @@ describe('topology store layout writes', () => {
     expect(record.dirty).toBe(true);
   });
 
+  it('keeps a reloaded layout when the previous save settles late', async () => {
+    await loadLayout([]);
+    store.setAssetPosition('ws-a', 'a', 50, 60);
+    const pending = deferred<WorkspaceLayout>();
+    mocks.saveWorkspaceLayout.mockReturnValueOnce(pending.promise);
+    const saving = store.saveLayout('ws-a');
+    mocks.fetchWorkspaceTopology.mockResolvedValueOnce(snapshot([asset('a')], [], {
+      layout: layout([{ asset_id: 'a', x: 10, y: 20 }], { revision: 5 }),
+    }));
+    await store.reloadLayout('ws-a');
+    pending.resolve(layout([{ asset_id: 'a', x: 50, y: 60 }], { revision: 4 }));
+    await saving;
+
+    const record = store.recordFor('ws-a')!;
+    expect(record.layoutRevision).toBe(5);
+    expect(record.positions.a).toMatchObject({ x: 10, y: 20 });
+    expect(record.dirty).toBe(false);
+  });
+
   it('keeps the newest A response when an older A request settles last', async () => {
     const oldA = deferred<ReturnType<typeof snapshot>>();
     const newA = snapshot([asset('a2')], [], { totals: { asset_count: 1, link_count: 0 } });
@@ -593,20 +612,20 @@ describe('topology store lifecycle and selection', () => {
     let record = store.recordFor('ws-a')!;
     expect(record.selectedAssetId).toBe('a');
     expect(record.selectedLinkId).toBeNull();
-    expect(record.selectionEpoch).toBe(1);
 
     store.selectLink('ws-a', 'l1');
     record = store.recordFor('ws-a')!;
     expect(record.selectedLinkId).toBe('l1');
     expect(record.selectedAssetId).toBeNull();
-    expect(record.selectionEpoch).toBe(2);
 
     store.selectAsset('ws-a', 'missing');
     expect(store.recordFor('ws-a')!.selectedAssetId).toBeNull();
     expect(store.recordFor('ws-a')!.selectedLinkId).toBeNull();
     expect(deviceRegistry.selectedDeviceId).toBeNull();
 
+    store.selectAsset('ws-a', 'b');
     store.clearSelection('ws-a');
-    expect(store.recordFor('ws-a')!.selectionEpoch).toBe(3);
+    expect(record.selectedAssetId).toBeNull();
+    expect(record.selectedLinkId).toBeNull();
   });
 });
