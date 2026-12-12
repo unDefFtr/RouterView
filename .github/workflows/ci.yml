@@ -78,11 +78,9 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        run: pnpm typecheck
       - name: Test
         run: pnpm test --run
-      - name: Build
+      - name: Typecheck and build
         run: pnpm build
 
   compose:
