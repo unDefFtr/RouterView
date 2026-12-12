@@ -20,7 +20,6 @@ const apiMocks = vi.hoisted(() => ({
   fetchWorkspace: vi.fn(),
   deleteWorkspace: vi.fn(),
   listManagedDevices: vi.fn(),
-  fetchServiceConfig: vi.fn(),
   fetchManagedDevice: vi.fn(),
   login: vi.fn(),
 }));
@@ -102,10 +101,13 @@ async function settle(): Promise<void> {
   await flushPromises();
 }
 
-/** Delays the production Settings configuration guard. */
+/** Pause the onboarding decision while Settings navigation is pending. */
 function holdSettingsGuard() {
-  const hold = deferred<Record<string, unknown>>();
-  apiMocks.fetchServiceConfig.mockReturnValueOnce(hold.promise);
+  const hold = deferred<void>();
+  apiMocks.listManagedDevices.mockImplementationOnce(async () => {
+    await hold.promise;
+    return [{ onboarding_complete: true }];
+  });
   return hold;
 }
 
@@ -129,7 +131,6 @@ beforeEach(() => {
   };
   apiMocks.listManagedDevices.mockResolvedValue([device]);
   apiMocks.fetchManagedDevice.mockResolvedValue(device);
-  apiMocks.fetchServiceConfig.mockResolvedValue({});
 });
 
 describe('workspace directory cardinality', () => {
@@ -238,7 +239,7 @@ describe('directory creation and cancelled departures', () => {
     expect(registry.knownIds.has('created')).toBe(true);
     expect(router.currentRoute.value.fullPath).toBe('/workspaces?directory=1');
 
-    settingsGuard.resolve({});
+    settingsGuard.resolve();
     expect(isNavigationFailure(await settings)).toBe(false);
     expect(router.currentRoute.value.fullPath).toBe('/settings');
   });
@@ -255,7 +256,7 @@ describe('directory creation and cancelled departures', () => {
 
     const cancelled = await router.push('/workspaces?directory=1');
     expect(isNavigationFailure(cancelled, NavigationFailureType.duplicated)).toBe(true);
-    settingsGuard.resolve({});
+    settingsGuard.resolve();
     expect(isNavigationFailure(await settings)).toBe(true);
     await settle();
 
@@ -284,7 +285,7 @@ describe('directory creation and cancelled departures', () => {
       await router.push('/workspaces'),
       NavigationFailureType.duplicated,
     )).toBe(true);
-    settingsGuard.resolve({});
+    settingsGuard.resolve();
     expect(isNavigationFailure(await settings)).toBe(true);
     await settle();
 
@@ -307,7 +308,7 @@ describe('directory creation and cancelled departures', () => {
     const settings = router.push('/settings');
     await flushPromises();
     await router.push('/workspaces');
-    settingsGuard.resolve({});
+    settingsGuard.resolve();
     await settings;
     await settle();
 

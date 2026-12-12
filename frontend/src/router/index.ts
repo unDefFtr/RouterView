@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteLocationNormalized, RouteRecordRaw, Router } from 'vue-router';
-import { fetchServiceConfig, listManagedDevices } from '@/api';
+import { listManagedDevices } from '@/api';
 import type { Capability } from '@/api';
 import { useAuthStore } from '@/stores/auth';
 import { useDeviceRegistryStore } from '@/stores/deviceRegistry';
@@ -224,27 +224,16 @@ export async function authNavigationGuard(to: RouteLocationNormalized) {
   const capability = to.meta.capability as Capability | undefined;
   if (capability && !auth.can(capability)) return { name: 'dashboard' };
 
-  if (to.name === 'wizard' && auth.authenticated) {
+  const enteringWizard = to.name === 'wizard';
+  if (auth.authenticated && (enteringWizard || (to.meta.requiresWizard && auth.can('configure')))) {
     try {
-      const [, devices] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
-      // Never pick a target: a completed or multi-device installation leaves
-      // the wizard.
-      if (devices.length > 1 || devices.some(device => device.onboarding_complete)) {
-        return { name: 'dashboard' };
-      }
-    } catch {
-      // Keep the wizard reachable so it can render the backend state.
-    }
-  }
-
-  if (to.meta.requiresWizard && auth.authenticated) {
-    try {
-      const [, devices] = await Promise.all([fetchServiceConfig(), listManagedDevices()]);
+      const devices = await listManagedDevices();
       const needsWizard = devices.length === 0
         || (devices.length === 1 && !devices[0].onboarding_complete);
-      if (needsWizard && auth.can('configure')) return { name: 'wizard' };
+      if (enteringWizard && !needsWizard) return { name: 'dashboard' };
+      if (!enteringWizard && needsWizard && auth.can('configure')) return { name: 'wizard' };
     } catch {
-      // The destination remains useful for showing the backend connection state.
+      // Let the destination render the backend connection state.
     }
   }
   return true;

@@ -5,7 +5,7 @@ import { authNavigationGuard } from './index';
 import { useAuthStore } from '@/stores/auth';
 
 const api = vi.hoisted(() => ({
-  fetchServiceConfig: vi.fn(), fetchAuthStatus: vi.fn(), fetchMe: vi.fn(),
+  fetchAuthStatus: vi.fn(), fetchMe: vi.fn(),
   listManagedDevices: vi.fn(),
   login: vi.fn(), logout: vi.fn(), pair: vi.fn(), setupAdmin: vi.fn(),
 }));
@@ -57,7 +57,6 @@ function authenticateAs(role: 'admin' | 'viewer') {
 beforeEach(() => {
   setActivePinia(createPinia());
   for (const mock of Object.values(api)) mock.mockReset();
-  api.fetchServiceConfig.mockResolvedValue({ revision: 0 });
   api.listManagedDevices.mockResolvedValue([]);
 });
 
@@ -86,6 +85,13 @@ describe('authentication navigation guard', () => {
     expect(await authNavigationGuard(route('settings', {
       requiresAuth: true, capability: 'configure',
     }))).toEqual({ name: 'dashboard' });
+  });
+
+  it('keeps read-only users on the dashboard before onboarding is complete', async () => {
+    authenticateAs('viewer');
+    expect(await authNavigationGuard(route('dashboard', {
+      requiresAuth: true, requiresWizard: true,
+    }))).toBe(true);
   });
 
   it('forces the wizard when there are zero managed devices', async () => {
