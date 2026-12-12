@@ -89,6 +89,7 @@ jobs:
     permissions:
       contents: read
     env:
+      ROUTERVIEW_VERSION: ""
       OIDC_ISSUER_URL: https://127.0.0.1:9
       OIDC_CLIENT_ID: routerview-ci
       OIDC_CLIENT_SECRET_SOURCE: ./secrets/routerview_oidc_client_secret
@@ -146,12 +147,10 @@ jobs:
           validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Start Compose deployment
         env:
+          COMPOSE_FILE: compose.yaml:compose.oidc.yaml
           ROUTERVIEW_HTTP_BIND: 127.0.0.1
           ROUTERVIEW_HTTPS_BIND: 127.0.0.1
-        run: >-
-          docker compose --env-file .env.compose.example
-          -f compose.yaml -f compose.oidc.yaml
-          up --detach --build --wait --wait-timeout 180
+        run: sh deploy.sh source
       - name: Verify Compose deployment
         run: |
           set -euo pipefail

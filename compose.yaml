@@ -6,7 +6,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: backend-runtime
-    image: ${ROUTERVIEW_BACKEND_IMAGE:-routerview-backend:local}
+    image: ${ROUTERVIEW_VERSION:+ghcr.io/undefftr/}routerview-backend:${ROUTERVIEW_VERSION:-local}
     restart: unless-stopped
     environment:
       DB_PATH: /var/lib/routerview/routerview.db
@@ -62,7 +62,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: caddy-runtime
-    image: ${ROUTERVIEW_CADDY_IMAGE:-routerview-caddy:local}
+    image: ${ROUTERVIEW_VERSION:+ghcr.io/undefftr/}routerview-caddy:${ROUTERVIEW_VERSION:-local}
     restart: unless-stopped
     environment:
       ROUTERVIEW_DOMAIN: ${ROUTERVIEW_DOMAIN:-routerview.local}

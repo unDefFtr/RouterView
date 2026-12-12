@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { readFile } from 'node:fs/promises'
+import { parseEnv } from 'node:util'
 
 const [tag, cargoMetadataPath, frontendPackagePath] = process.argv.slice(2)
 
@@ -40,6 +41,11 @@ if (frontendPackage?.name !== 'routerview-frontend' || typeof frontendPackage.ve
 const backendVersion = backendPackages[0].version
 const frontendVersion = frontendPackage.version
 const expectedTag = `v${backendVersion}`
+const template = await readFile(new URL('../.env.compose.example', import.meta.url), 'utf8')
+if (parseEnv(template).ROUTERVIEW_VERSION !== backendVersion) {
+  console.error(`Set ROUTERVIEW_VERSION in .env.compose.example to ${backendVersion}`)
+  process.exit(1)
+}
 if (frontendVersion !== backendVersion || tag !== expectedTag) {
   console.error(
     `release version mismatch: tag=${tag}, backend=${backendVersion}, frontend=${frontendVersion}; expected tag ${expectedTag}`,

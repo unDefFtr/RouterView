@@ -23,6 +23,8 @@ test-results
 *.db
 *.db-shm
 *.db-wal
+*.db.lock
+routerview-local-ca.crt
 *.log
 secrets
 backups
