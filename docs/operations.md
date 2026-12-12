@@ -42,20 +42,17 @@ unless intentionally renaming the administrator.
 
 ## Host preparation
 
-1. Install Docker Engine and the Compose v2 plugin. Allocate free disk space of
+1. Install Docker Engine and Compose v2.40 or newer. Allocate free disk space of
    at least 2.2 times the current SQLite database size before an upgrade.
 2. Give the host a stable LAN address. Create a DNS A/AAAA record, such as
    `routerview.local`, that resolves to that address from administrator devices.
 3. Restrict inbound TCP 80/443 to the management LAN in the host firewall.
    RouterView does not require any other inbound port.
-4. Copy `.env.compose.example` to `.env`. Set `ROUTERVIEW_DOMAIN`.
-5. Create the encryption key without putting its bytes in shell history:
-
-   ```bash
-   install -d -m 0700 secrets
-   openssl rand -out secrets/routerview_master_key 32
-   chmod 0444 secrets/routerview_master_key
-   ```
+4. Extract the release in a persistent directory. The POSIX shell helper uses
+   standard Unix utilities and `/dev/urandom`. Run it as the deployment owner.
+   For a custom bind address or DNS configuration, copy `.env.compose.example`
+   to `.env` before first install and edit the desired values. For a custom
+   `ROUTERVIEW_MASTER_KEY_SOURCE`, provision that file yourself.
 
 Docker Compose implements a local file-backed secret as a bind mount and may
 ignore the requested container UID/GID/mode. The key is therefore read-only but
@@ -74,37 +71,33 @@ Compose model with older containers is unsupported.
 
 ### Published GHCR images
 
-The v0.2.1 images are public and support `linux/amd64` and `linux/arm64`. Set
-both image variables in `.env` to the same exact version:
+Run `sh deploy.sh install routerview.local` with your DNS name. It creates a
+minimal `.env` if absent, generates `secrets/routerview_master_key` once,
+pulls the public amd64/arm64 images, starts both services with `--no-build`
+and `--wait`, and exports `routerview-local-ca.crt`. Repeat with the same
+name to resume a failed install. It never issues or rotates the setup token.
+A missing key with existing project volumes requires recovery from backup.
+Keep the Compose project name (default `routerview`) and volume names stable.
 
-```dotenv
-ROUTERVIEW_BACKEND_IMAGE=ghcr.io/undefftr/routerview-backend:0.2.1
-ROUTERVIEW_CADDY_IMAGE=ghcr.io/undefftr/routerview-caddy:0.2.1
-```
+`ROUTERVIEW_VERSION` selects the backend and Caddy image tags together. Use
+the exact value from the target release's `.env.compose.example`, without `v`.
+The Caddy image includes the matching frontend. No login is required. Use
+`docker compose config --images` to record the pair. Never use moving tags.
 
-Validate the resolved image names and pull them before running any one-shot
-maintenance command:
-
-```bash
-docker compose config --quiet
-docker compose config --images
-docker compose pull
-```
-
-No GHCR login is required for these public packages. Production deployments
-must use an exact version or OCI index digest, not the moving `latest` or `0.2`
-tags. The backend and Caddy images must always be upgraded or rolled back
-together. The Caddy image contains the frontend built from the same release.
+For an existing deployment, retain `.env`, all secrets, bind addresses, OIDC
+files and volumes. Replace `ROUTERVIEW_BACKEND_IMAGE` and
+`ROUTERVIEW_CADDY_IMAGE` with `ROUTERVIEW_VERSION=0.2.1` for that release or
+the equivalent exact target version. Clear any old shell overrides too.
+Use the [upgrade procedure](#upgrade-and-migration) for version changes.
 
 ### Local source build
 
-To build the same checkout locally instead, leave `ROUTERVIEW_BACKEND_IMAGE`
-and `ROUTERVIEW_CADDY_IMAGE` unset, then run:
-
-```bash
-docker compose config --quiet
-docker compose build
-```
+Use `sh deploy.sh source routerview.local` in a full checkout. The helper
+creates `.env` with `ROUTERVIEW_VERSION=` or expects the value to be empty
+in an existing file. `docker compose build` builds both local images with
+Docker's toolchains. The resulting `routerview-backend:local` and
+`routerview-caddy:local` tags are separate from published images. Use this
+path for the workspace UI before its first release.
 
 The backend is attached to an internal application network and an outbound
 router-access network, but it has no published port. Only Caddy publishes
@@ -122,12 +115,23 @@ use only its directly connected source network and configure it to overwrite
 `X-Real-IP` with exactly one IP address. Do not trust an entire LAN or a
 generic private-address range.
 
-Start the complete deployment before creating the first administrator:
+### First administrator
+
+The published 0.2.1 pair predates online token issuance and the workspace UI.
+Use `sh deploy.sh admin` once in an interactive terminal. It stops both
+services, prompts twice for the `admin` password in a one-shot backend, and
+starts the stack on success. If interrupted, retry the command. Sign in after
+trusting the CA. This older release also reports `poller_degraded` from
+`/api/ready` until it can poll a router. The readiness and token contracts
+below describe this checkout.
+
+For this checkout, check health and request a token from a private terminal.
+`sh deploy.sh up` reuses the prepared images after `sh deploy.sh stop`. Use
+`sh deploy.sh logs` to follow both services.
 
 ```bash
-docker compose up -d --no-build --wait --wait-timeout 180
-docker compose ps
-docker compose exec backend routerview-backend admin setup-token
+sh deploy.sh status
+sh deploy.sh token
 ```
 
 The last command prints a cryptographically random, 15-minute one-time token to
@@ -388,8 +392,8 @@ enter an IdP password into that prompt.
 
 ## Trust the local CA
 
-Caddy persists its CA under the `caddy_data` volume. After first start, export
-the public root certificate:
+Caddy persists its CA under the `caddy_data` volume. The install and source
+commands export the public root certificate. To export it again, run
 
 ```bash
 docker compose cp \
@@ -646,7 +650,9 @@ output does not match the recorded one.
 3. Copy the database and its manifest to the host, and copy the master key to a
    separate private location.
 4. Verify the copies with `sha256sum -c` and `db check --path`.
-5. Then quiesce: stop Caddy and the backend before running `db migrate`.
+5. Leave the stack running for `sh deploy.sh upgrade`. It takes another online
+   backup before stopping both services for offline migration. For manual
+   upgrades, stop both services yourself before running `db migrate`.
 
 ### Restore procedure
 
@@ -1069,18 +1075,21 @@ an empty import result; devices are then created through the authenticated
 managed-device API and receive a workspace membership in that same transaction.
 Use the backup, restore rehearsal and rollback procedures in this guide.
 
-1. Read the release notes, record the current output of
-   `docker compose config --images`, and back up the master key separately.
-2. Update the checkout to the target Git release so its `compose.yaml` matches
-   the target containers. Prepare both target images without stopping the
-   current deployment. For a GHCR deployment, update both image variables to
-   the same exact version and pull them:
+### Applying an upgrade
 
-   ```bash
-   docker compose config --images
-   docker compose pull
-   ```
+Read the release notes and complete the [pre-upgrade backup](#pre-upgrade-backup-procedure).
+With the current stack running, replace the release files in place. Preserve
+`.env` and `secrets/`. Set `ROUTERVIEW_VERSION` in `.env` to the exact new
+version from `.env.compose.example` or leave it empty for a source build.
+Run `sh deploy.sh upgrade`. It performs the steps below and stops on failure.
+If an offline step fails, leave the services stopped while investigating.
+Follow the [rollback rules](#rollback-rules) before restarting. After success,
+verify login, live traffic and retained history as in the manual procedure.
 
+For manual operation, use the same configuration and perform these steps.
+
+1. Record `docker compose config --images` for the target.
+2. Pull both images with `docker compose pull`.
    For a source deployment, build the checked-out release instead:
 
    ```bash
@@ -1144,8 +1153,8 @@ nor creates a device and never reactivates a `history_only` source. The imported
 device keeps the legacy `config_revision` as its initial device revision, and
 only that device receives legacy defaults and MAC overrides.
 
-For a GHCR rollback, set both image variables to the previous exact version or
-recorded digests and run `docker compose pull` before restoring and starting the
+For a GHCR rollback, restore the previous release's Compose files and matching
+`.env` and run `docker compose pull` before restoring and starting the
 stack. Never mix backend and Caddy versions. Before any new-schema write,
 restore the pre-migration backup and start the previous images (rule R0 in
 [Rollback rules](#rollback-rules)). After new-schema writes, first export a

@@ -9,71 +9,42 @@ client routes and the development upgrade from the first-device wizard.
 
 ## Production deployment
 
-The supported production topology is Caddy on ports 80/443 and an unexposed
-backend on a private Docker network. Caddy issues a certificate from its local
-CA, serves the frontend, and proxies `/api/*` and `/ws/v2` to the backend.
+Use a management LAN host with Docker Engine, Compose v2.40 or newer and a
+POSIX shell. Point a local DNS name at the host and restrict 80/443 to the LAN.
+Caddy serves the frontend over HTTPS and proxies the API and WebSocket to a
+private backend. Keep its CA volume and the database volumes across upgrades.
 
-Prerequisites: Docker Engine with Compose v2, a local DNS record for the chosen
-name, and a host that can reach the router management network.
+From an extracted release containing `deploy.sh`, `compose.yaml` and
+`.env.compose.example`, run the following with your DNS name.
 
-Use the Compose file from the same release as both images. For v0.2.1:
-
-```bash
-git clone --depth 1 --branch v0.2.1 \
-  https://github.com/unDefFtr/RouterView.git routerview
-cd routerview
-cp .env.compose.example .env
-install -d -m 0700 secrets
-openssl rand -out secrets/routerview_master_key 32
-chmod 0444 secrets/routerview_master_key
+```sh
+sh deploy.sh install routerview.local
 ```
 
-Edit `.env`, especially `ROUTERVIEW_DOMAIN`, and set both published images to
-the same exact version:
+This creates `.env` and a private master key if needed, pulls both public GHCR
+images at the release version, waits for health and exports the public CA.
+You can rerun the command without replacing the key or configuration. No
+registry login, Rust, Node, just or Nix is required. For an unreleased checkout
+or a local build, use `sh deploy.sh source routerview.local` in a fresh checkout.
+The published 0.2.1 images predate the workspace UI in this branch.
 
-```dotenv
-ROUTERVIEW_BACKEND_IMAGE=ghcr.io/undefftr/routerview-backend:0.2.1
-ROUTERVIEW_CADDY_IMAGE=ghcr.io/undefftr/routerview-caddy:0.2.1
-```
+1. Back up `secrets/routerview_master_key` separately from the database.
+2. [Verify and trust the local CA](docs/operations.md#trust-the-local-ca) from
+   `routerview-local-ca.crt` on each client.
+3. Follow the install command's instructions in a private terminal. For the
+   published 0.2.1 images, `sh deploy.sh admin` stops both services, prompts
+   for the `admin` password and starts them again. Sign in at your HTTPS URL.
+4. For this checkout, run `sh deploy.sh token`, open `/setup-required` on
+   your HTTPS site and create the administrator. The token expires in 15
+   minutes. Reissuing invalidates the previous token. Keep it out of logs,
+   URLs, command arguments and chat. Add a device from a workspace's Devices tab.
 
-```bash
-docker compose config --quiet
-docker compose config --images
-docker compose pull
-docker compose up -d --no-build --wait --wait-timeout 180
-docker compose ps
-docker compose exec backend routerview-backend admin setup-token
-```
-
-The GHCR packages are public and do not require `docker login`. Keep backend and
-Caddy on the same exact version; do not use the moving `latest` tag for a
-production deployment. The Caddy image already contains the matching frontend.
-To build from source instead, leave the image variables unset and replace
-`docker compose pull` with `docker compose build`. The final `up --no-build`
-then uses the images selected by the explicit pull or build step.
-
-The backend has no published port. Do not add one, and do not expose Caddy to
-the public Internet. Trust Caddy's local root certificate on each client before
-entering credentials. The final command prints a 15-minute one-time token. Open
-`https://<ROUTERVIEW_DOMAIN>/setup-required` and create the local administrator.
-The workspace flow requires the matching backend and frontend built from this
-checkout. Earlier images may open their own setup wizard. In the workspace
-directory, choose a workspace, open its Devices tab
-and add the router. Service settings control probes, retention and theme.
-The device's settings control its connection and polling interval.
-
-Issuing another token invalidates the previous one, and successful setup
-consumes it. Keep the token out of command arguments, environment variables,
-URLs, logs, and chat history; enter it only in the setup form. Initial
-administrator fallback, CA installation, backup, migration, restore, key
-rotation, and rollback procedures are documented in
-[Operations](docs/operations.md).
-
-The Compose topology pins Caddy to a private address and trusts only that `/32`
-to supply the client address used by login backoff and WebSocket limits. Direct
-deployments leave `TRUSTED_PROXY_CIDRS` empty. A custom reverse proxy must be
-listed by its exact source network and must overwrite `X-Real-IP` with one
-bare client IP; never trust a LAN range or pass through a client-provided chain.
+Use `sh deploy.sh status`, `logs`, `backup`, `stop` or `up` for daily work.
+For an upgrade, first [back up and verify the installation](docs/operations.md#pre-upgrade-backup-procedure).
+Update the release files in place, set the single `ROUTERVIEW_VERSION` in
+`.env` to the target version (empty for source), then run `sh deploy.sh upgrade`
+with the old stack running. See [Operations](docs/operations.md#install-and-first-setup)
+for old image settings, custom secrets, offline migrations and rollback.
 
 ### Optional OpenID Connect login
 
@@ -94,8 +65,8 @@ ${EDITOR:-vi} secrets/routerview_oidc_client_secret
 chmod 0444 secrets/routerview_oidc_client_secret
 ```
 
-Uncomment the OIDC settings in `.env.compose.example` after copying it to
-`.env`. Set `COMPOSE_FILE=compose.yaml:compose.oidc.yaml`, the exact issuer and
+Copy the OIDC block from `.env.compose.example` into `.env` and uncomment it.
+Set `COMPOSE_FILE=compose.yaml:compose.oidc.yaml`, the exact issuer and
 client ID, a display name, and distinct viewer/admin group values. The provider
 must return the configured group claim as an array of strings. RouterView
 always requests `openid profile email`; optional scopes may be comma- or
@@ -121,132 +92,45 @@ requirements, outage handling, rotation, and emergency revocation.
 
 ## Development
 
-Toolchains are pinned in `rust-toolchain.toml` and `.nvmrc`.
+Install [just](https://just.systems/), Rust 1.91.1 with rustfmt and Clippy,
+Node 24.4.0 and pnpm 10.24.0 on Linux, macOS or Windows. On Windows use a
+native terminal with the Rust MSVC build tools. Alternatively enter `nix develop`
+on Linux or macOS for the full toolchain. The Flake tracks Node 24 and pnpm 10
+so patch versions can differ. All environments use the same commands.
 
-### Nix Flake development and runtime apps
-
-With Nix installed, enter the pinned Rust, Node, and pnpm environment with:
-
-```bash
-nix develop
+```sh
+just dev
 ```
 
-Create the synthetic local development key once (the key bytes stay outside the
-Flake), then use the same two-terminal flow described above:
+Open `http://localhost:5173`. On first run, use `just token` in a second
+terminal and enter the result at `/setup-required`. Ctrl+C stops both servers.
+Vite uses a fixed port to match `PUBLIC_ORIGIN` and proxies `/api` and `/ws/v2`
+to the backend on 3001. The backend binds all interfaces, so firewall that
+port. Token issuance uses only the loopback listener on 3002.
 
-```bash
-mkdir -p secrets
-openssl rand -out secrets/routerview-dev-master-key 32
-chmod 0600 secrets/routerview-dev-master-key
-```
+| Command | Action |
+| --- | --- |
+| `just` | List the tasks |
+| `just backend` / `just frontend` | Run either server alone |
+| `just deps` | Prepare the frozen pnpm install, also automatic for frontend tasks |
+| `just check` / `just test` | Check formatting, lint and types / run Rust and Vue tests |
+| `just build` | Produce `target/release/routerview-backend` and `frontend/dist` |
+| `just reset` | After confirmation, archive the offline default database under `secrets/reset-<timestamp>` and keep its key |
 
-The Flake uses the nixpkgs Node 24 and pnpm 10 package lines; their patch
-versions may differ from `.nvmrc` and `package.json` as nixpkgs advances.
-Build the standalone artifacts with:
+The backend creates `secrets/routerview-dev.db` on first start and reuses
+`secrets/routerview-dev-master-key`. The launcher creates a missing 32-byte
+key only for a new database. Restore a missing key for existing data. To keep
+using an older `traffic.db`, set `DB_PATH` to its absolute path before launch.
+An explicit `ROUTERVIEW_MASTER_KEY_FILE` must point to the matching existing
+file. Reset refuses a `DB_PATH` override. `SERVER_PORT` and `SETUP_PORT` can be
+set in the shell. Use the same environment for separate terminals. Keep
+production `.env` files in a separate checkout.
 
-```bash
-nix build .#routerview-backend
-nix build .#routerview-frontend
-nix build .#routerview-caddy
-```
-
-Run the backend with a temporary or existing SQLite path and master-key file:
-
-```bash
-ROUTERVIEW_MASTER_KEY_FILE="$PWD/secrets/routerview-dev-master-key" \
-DB_PATH="$PWD/secrets/routerview-dev.db" \
-PUBLIC_ORIGIN=http://127.0.0.1:5173 \
-nix run .#backend
-```
-
-The standalone Caddy app expects the backend on `127.0.0.1:3001`. Set the
-domain before starting it; Caddy uses its normal user state directories for
-local certificates and other mutable state:
-
-```bash
-ROUTERVIEW_DOMAIN=127.0.0.1 nix run .#caddy
-```
-
-Compose remains the supported production deployment path because it supplies
-the hardened users, networks, file-backed secrets, persistent volumes, and
-Caddy CA lifecycle required for production.
-
-
-### Linux and macOS
-
-```bash
-# Terminal 1
-mkdir -p secrets
-openssl rand -out secrets/routerview-dev-master-key 32
-chmod 0600 secrets/routerview-dev-master-key
-export ROUTERVIEW_MASTER_KEY_FILE="$PWD/secrets/routerview-dev-master-key"
-export PUBLIC_ORIGIN=http://localhost:5173
-cargo run --package routerview-backend
-
-# Terminal 2
-cd frontend
-corepack enable
-corepack prepare pnpm@10.24.0 --activate
-pnpm install --frozen-lockfile
-pnpm dev
-
-# Terminal 3, after the backend is running
-cargo run --package routerview-backend -- admin setup-token
-```
-
-### Windows PowerShell
-
-Run the backend from the repository root:
-
-```powershell
-New-Item -ItemType Directory -Force secrets | Out-Null
-$keyPath = Join-Path $PWD 'secrets\routerview-dev-master-key'
-$keyBytes = [byte[]]::new(32)
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-try {
-    $rng.GetBytes($keyBytes)
-    [IO.File]::WriteAllBytes($keyPath, $keyBytes)
-} finally {
-    [Array]::Clear($keyBytes, 0, $keyBytes.Length)
-    $rng.Dispose()
-}
-$principal = "$env:USERDOMAIN\$env:USERNAME"
-icacls.exe $keyPath /inheritance:r /grant:r "${principal}:(F)" | Out-Null
-$env:ROUTERVIEW_MASTER_KEY_FILE = (Resolve-Path $keyPath).Path
-$env:PUBLIC_ORIGIN = 'http://localhost:5173'
-cargo run --package routerview-backend
-```
-
-In a second PowerShell terminal, start Vite:
-
-```powershell
-corepack enable
-corepack prepare pnpm@10.24.0 --activate
-pnpm --dir frontend install --frozen-lockfile
-pnpm --dir frontend dev
-```
-
-After the backend is running, request the setup token from a third terminal:
-
-```powershell
-$env:PUBLIC_ORIGIN = 'http://localhost:5173'
-cargo run --package routerview-backend -- admin setup-token
-```
-
-The backend binds port 3001 on all interfaces; keep that port firewalled from
-untrusted networks. Vite listens on `http://localhost:5173` and proxies API and
-WebSocket requests to the backend. `PUBLIC_ORIGIN` must exactly match the URL
-used in the browser for authenticated mutations and WebSocket connections. The
-setup-token command contacts the running daemon's loopback control endpoint and
-does not open SQLite directly. Enter its output at
-`http://localhost:5173/setup-required`, then open a workspace to add a device.
-The other administrator CLI commands are offline writers: stop the backend
-before using `admin setup` or `admin reset-password` against the same database.
-
-On Windows, the setup token file defaults to the current user's temporary
-directory. Native Windows operation is supported for development and
-administration; production deployments continue to use the Compose topology
-documented in [Operations](docs/operations.md).
+The optional standalone Flake builds are `nix build .#routerview-backend`,
+`nix build .#routerview-frontend` and `nix build .#routerview-caddy`.
+`nix run .#backend` requires an explicit `ROUTERVIEW_MASTER_KEY_FILE`,
+`DB_PATH` and matching `PUBLIC_ORIGIN` for the intended environment.
+`ROUTERVIEW_DOMAIN=127.0.0.1 nix run .#caddy` proxies to `127.0.0.1:3001`.
 
 ## Verification
 

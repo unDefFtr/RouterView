@@ -78,6 +78,12 @@ Subscription IDs and sequences guard live data, independently of edit revisions.
 
 ## Development
 
+Use [just dev](../README.md#development) for the same Vite and Axum workflow
+inside or outside the optional Nix shell. Production keeps the compiled Vue
+assets in Caddy alongside SPA routing, local TLS issuance, response headers
+and reverse proxy configuration. This lets Rust builds and tests run without
+a frontend build. The deployment helper selects both images together.
+
 Follow one user action through its route, state owner, authenticated client,
 Axum handler and transaction or worker. Test the behavior at the affected
 boundary. For changes to shared identity, routing or storage, cover session
