@@ -4,6 +4,9 @@ RouterView is a self-hosted MikroTik RouterOS monitoring dashboard. A Rust/Axum
 service polls managed RouterOS devices and stores their traffic history in
 SQLite; a Vue application consumes the REST and device-scoped WebSocket APIs.
 
+See [Nexora architecture](docs/architecture.md) for resource ownership,
+client routes and the development upgrade from the first-device wizard.
+
 ## Production deployment
 
 The supported production topology is Caddy on ports 80/443 and an unexposed
@@ -52,10 +55,12 @@ then uses the images selected by the explicit pull or build step.
 The backend has no published port. Do not add one, and do not expose Caddy to
 the public Internet. Trust Caddy's local root certificate on each client before
 entering credentials. The final command prints a 15-minute one-time token. Open
-`https://<ROUTERVIEW_DOMAIN>/setup-required`, create the local administrator,
-and complete the three-step wizard for the RouterOS connection, collection and
-retention intervals, and theme. RouterView signs in the new administrator and
-opens the Dashboard when the wizard is saved.
+`https://<ROUTERVIEW_DOMAIN>/setup-required` and create the local administrator.
+The workspace flow requires the matching backend and frontend built from this
+checkout. Earlier images may open their own setup wizard. In the workspace
+directory, choose a workspace, open its Devices tab
+and add the router. Service settings control probes, retention and theme.
+The device's settings control its connection and polling interval.
 
 Issuing another token invalidates the previous one, and successful setup
 consumes it. Keep the token out of command arguments, environment variables,
@@ -234,7 +239,7 @@ WebSocket requests to the backend. `PUBLIC_ORIGIN` must exactly match the URL
 used in the browser for authenticated mutations and WebSocket connections. The
 setup-token command contacts the running daemon's loopback control endpoint and
 does not open SQLite directly. Enter its output at
-`http://localhost:5173/setup-required`, then complete the initialization wizard.
+`http://localhost:5173/setup-required`, then open a workspace to add a device.
 The other administrator CLI commands are offline writers: stop the backend
 before using `admin setup` or `admin reset-password` against the same database.
 
@@ -245,12 +250,14 @@ documented in [Operations](docs/operations.md).
 
 ## Verification
 
+The frontend build includes type checking. Run `pnpm --dir frontend typecheck`
+when only static checks are needed.
+
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
 pnpm --dir frontend install --frozen-lockfile
-pnpm --dir frontend typecheck
 pnpm --dir frontend test --run
 pnpm --dir frontend build
 pnpm --dir frontend run licenses:test && pnpm --dir frontend run licenses:bundle

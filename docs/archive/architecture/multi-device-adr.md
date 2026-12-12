@@ -51,7 +51,7 @@ Historical router sources already form a separate, persistent identity domain.
 ### Shared rollback rules
 
 These rules are referenced by each decision; none implies an SQL down-migration.
-[Operations](../operations.md#upgrade-and-migration) remains the operational
+[Operations](../../operations.md#upgrade-and-migration) remains the operational
 source of truth and must be updated by the implementation issues.
 
 - **R0 - failed migration or pre-cutover rollback:** a failed migration rolls back

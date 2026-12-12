@@ -59,7 +59,7 @@ repository root; every claim names the file and symbol that establishes it.
 | [router/index.ts](../../frontend/src/router/index.ts), routes (lines 10-120), `deviceNavigationGuard` (line 220), `LegacyDeviceTarget` (line 16) | Canonical device pages live under `/managed-devices/:deviceId` with children `dashboard|traffic|terminals|settings`; legacy paths redirect only when exactly one managed device exists, otherwise to `/managed-devices`. | Workspace routes are added beside the device namespace; device pages remain canonical and unchanged. |
 | [scripts/check-bundle-budget.mjs](../../frontend/scripts/check-bundle-budget.mjs), `maxTotalBytes` (line 15), `maxTotalGzipBytes` (line 16) | JS budget 900,000 bytes total / 310,000 gzip; CSS 375,000 / 160,000. The RV-014 record measured 899.84 kB JS, leaving roughly 0.16 kB of headroom. | The topology canvas must be built with existing dependencies. A graph or canvas library cannot fit without an explicit, measured budget increase. |
 | [package.json](../../frontend/package.json), `dependencies` | Runtime dependencies are `@fontsource/jetbrains-mono`, `echarts`, `feather-icons`, `misans`, `pinia`, `vue`, `vue-router`; no graph or canvas library. | SVG plus Vue is the rendering contract for the MVP topology canvas. |
-| [operations.md](../operations.md), `Upgrade and migration` | States schema v8, the transactional importer, multi-device operation, `/ws/v2` as the only realtime stream, and points at this ADR for workspace/topology contracts while calling them unimplemented. | The pointer is the only operations change RV-016 makes; the features stay unimplemented until the milestones below. |
+| [operations.md](../../operations.md), `Upgrade and migration` | States schema v8, the transactional importer, multi-device operation, `/ws/v2` as the only realtime stream, and points at this ADR for workspace/topology contracts while calling them unimplemented. | The pointer is the only operations change RV-016 makes; the features stay unimplemented until the milestones below. |
 
 ### Documentation drift and roadmap state
 
@@ -1339,7 +1339,7 @@ pre-existing global `/api/managed-devices` list is unchanged by this contract.
 
 RV-019's directory, route context, member directory, typed client, and minimal
 metadata controls are implemented in the current working tree; see
-[Workspace frontend](../workspace-frontend.md) for usage and compatibility.
+[Workspace frontend](../../workspace-frontend.md) for usage and compatibility.
 Topology, overview, inspectors, and consolidated navigation remain proposed for
 RV-022 through RV-027; the RV-021 graph HTTP API and its typed client are
 implemented, while no topology view is mounted.
@@ -1431,7 +1431,7 @@ State contracts:
   `apply_migrations_with_import`,
   [db/schema.rs](../../backend/src/db/schema.rs) line 66). R0/R1/R2 remain the
   only rollback rules; no down-migration is added. See
-  [operations.md](../operations.md#database-backup-and-restore).
+  [operations.md](../../operations.md#database-backup-and-restore).
 - `db backup`, `db restore` and `db check` need no change: backups copy the whole
   database and `db check` enumerates tables dynamically
   ([db/maintenance.rs](../../backend/src/db/maintenance.rs), `table_counts`).
@@ -1462,7 +1462,7 @@ State contracts:
   - Repeating `db migrate` is a no-op; a failed migration (for example a
     deliberately failing post-condition) rolls back schema, version, backfill
     and default marker together.
-- Rollback (see [operations.md](../operations.md#upgrade-and-migration)):
+- Rollback (see [operations.md](../../operations.md#upgrade-and-migration)):
   restore the pre-upgrade backup with its key (R0); after new writes, retain a
   new-schema backup and expect to lose workspace, asset, link and layout data in
   any legacy export (R1); never point an old binary at a v9 or v10 database
@@ -1537,7 +1537,7 @@ State contracts:
 ## Dependency-ordered implementation milestones
 
 Each milestone below was unimplemented when this ADR was accepted; RV-017 and
-RV-018 are now implemented (see [operations.md](../operations.md)). Dependencies
+RV-018 are now implemented (see [operations.md](../../operations.md)). Dependencies
 are the only sequencing constraint; no milestone may ship a partial incompatible
 contract.
 
@@ -1613,7 +1613,7 @@ never select an arbitrary fallback. A pending creation or directory read is
 fenced from cancelled departures and session replacement without rolling back a
 committed mutation. Device URLs, data stores, configuration queues, and `/ws/v2`
 are unchanged.
-See [Workspace frontend](../workspace-frontend.md) for request semantics,
+See [Workspace frontend](../../workspace-frontend.md) for request semantics,
 asynchronous isolation, and deferred scope.
 
 ### RV-020 - Network Asset and Topology Graph Schema

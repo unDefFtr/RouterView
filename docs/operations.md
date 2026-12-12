@@ -145,15 +145,11 @@ Caddy or the main application router.
 Trust Caddy's local CA as described below, then open
 `https://<ROUTERVIEW_DOMAIN>/setup-required`. Enter the token, choose the local
 administrator username and password, and submit the form. RouterView creates a
-normal administrator session and opens the initialization wizard. Complete its
-three steps:
-
-1. Set the RouterOS host, port, HTTPS or explicitly permitted HTTP, username,
-   password, and self-signed-certificate policy, then test the connection.
-2. Set polling and probe intervals, raw and aggregate retention periods, and
-   the interface theme.
-3. Review and save the configuration. RouterView applies it immediately and
-   opens the Dashboard without a service restart.
+normal administrator session and opens the workspace directory. Choose a
+workspace, open its Devices tab, and add a device. Enter the RouterOS
+connection, credentials, TLS policy and polling interval. Test the connection
+and register the device. Every additional device follows the same flow.
+An empty installation can be used to organize workspaces before registration.
 
 If no browser is available, retain the offline `admin setup` fallback. Stop the
 daemon first so the one-shot container can acquire the writer lock:
@@ -188,23 +184,20 @@ image versions, Compose networks, and container hardening. Changing these
 settings requires normal deployment review and, where applicable, container
 recreation.
 
-The first-run wizard creates the first managed device (endpoint, credentials,
-TLS compatibility, device poll interval) and the service preferences (probe
-interval, retention, theme). The ordinary authenticated settings pages keep
-service preferences editable, and for an installation with exactly one managed
-device they also edit that device's connection, display name and poll interval.
-Latency-quality thresholds and probe targets remain in the ordinary settings
-pages rather than the first-run wizard.
+Service settings at `/settings` control probe targets and intervals, latency
+thresholds, retention and theme. Each device's Settings page controls its
+connection, credential, display name and poll interval. Registration does not
+change service preferences.
 
 The one-time legacy import reads the legacy RouterOS, polling, probe and
 retention environment variables and SQLite overrides to build the initial
 managed device. After the import completes, device connection fields,
-`accept_invalid_certs`, the device poll interval and onboarding state belong
+`accept_invalid_certs`, and the device poll interval belong
 exclusively to managed-device rows; they are never merged from the environment
 again and `GET/PUT /api/config` rejects them. Service settings keep the
 precedence SQLite override, then environment default, then built-in default.
-An upgrade does not copy environment fallbacks into SQLite automatically; a
-wizard or settings save writes an override only when an administrator saves it.
+An upgrade does not copy environment fallbacks into SQLite automatically.
+An administrator must save a change to create an override.
 The deployment-owned plain-HTTP policy, `server_port` and the master key are
 never writable through the API.
 
@@ -519,8 +512,8 @@ retired identity for the retention window.
 
 `GET` and `PUT /api/config` are service-only. They expose probe interval,
 retention, latency thresholds, theme and the deployment HTTP policy; device
-connection fields, device poll interval, `accept_invalid_certs` and onboarding
-state are rejected with 422. `server_port` and `allow_insecure_router_http` are
+connection fields, device poll interval, `accept_invalid_certs` and obsolete wizard
+fields are rejected with 422. `server_port` and `allow_insecure_router_http` are
 deployment-owned and never accepted from the API.
 
 ### Scoped traffic and terminal API
@@ -578,9 +571,9 @@ shell resolves that explicit identity; no view substitutes a current, first or
 legacy device. An unknown address renders an explicit unavailable state, a
 deleted device keeps its history notice but loses realtime data and connection
 settings, and a `history_only` source shows the same read-only notice. The
-unscoped `/`, `/devices` and `/traffic` paths redirect into the device route only
-when exactly one managed device exists; otherwise they send the operator to
-`/managed-devices` to choose one.
+root and unmatched UI paths open `/workspaces`. See the [client upgrade
+notes](architecture.md#upgrading-a-development-checkout) for retired routes
+and device fields.
 
 ## Database backup and restore
 
@@ -945,15 +938,10 @@ workspace keep their positions, and repeating the same move deletes nothing.
 and every other internal failure map to a sanitized 500 `internal_error`; SQL,
 credential and verification details never reach the client.
 
-The pre-existing `GET /api/managed-devices` stays a complete, unpaged array. The
-RV-016 contract leaves that route unchanged, and the array shape cannot grow
-pagination without breaking existing consumers, so RV-018 records it as a
-deliberate, documented exception; every new workspace-scoped list is bounded.
-`GET /api/managed-devices/{device_id}` and the device entries in both lists gain
-additive `workspace_id` and `asset_id`; a live managed device reports its
-persisted v10 asset, while a deleted or history-only identity reports null.
-`POST /api/managed-devices` gains the optional `workspace_id`; no existing field
-is renamed, removed or reinterpreted.
+The global device directory is an unpaged array. Workspace member lists are
+paginated. Live managed devices report their persisted workspace and asset
+IDs. Registration accepts an optional `workspace_id`. Device summaries and
+configuration no longer carry wizard progress.
 
 RV-021 adds the Workspace graph API and typed frontend client over the v10
 persistence layer. Every read below returns either a bounded page or aggregate
@@ -1070,28 +1058,16 @@ saves leave the displayed graph intact. Workspace switching, route changes,
 logout and unmount release the captured workspace record and drop late
 responses. Above 500 assets the canvas is read-only with a visible notice.
 
-Not implemented in RV-022: inspectors, overview view, realtime graph
-subscriptions, consolidated Workspace navigation, per-workspace authorization,
-automatic discovery, and any change to managed-device identity or monitoring.
-
-Multi-device operation is unchanged: managed-device CRUD and deletion, one
-worker per managed device, device-scoped traffic history and terminals, and
-`/ws/v2` as the only realtime stream. The runtime has no singleton publisher or
-unscoped stream; `/ws` is unregistered and returns 404. The v9 and v10 upgrades
-are additive, so the R0/R1/R2 rollback rules above still apply, and an older
-binary must never open a v9 or v10 database. Workspace and topology contracts
-are specified in [the RV-016 ADR](architecture/workspace-topology-adr.md); v9
-Workspace persistence, membership and HTTP APIs, v10 asset, port, link and
-layout persistence, the RV-021 graph, layout and overview HTTP APIs, and the
-RV-022 topology canvas are implemented.
+For the current resource model and live stream lifecycle see
+[architecture](architecture.md) and [WebSocket v2](websocket-v2-protocol.md).
+Keep the rollback rules above when crossing a schema boundary.
 
 Do not manually advance `user_version`, edit the completion record, insert
 device config rows, or insert or delete `workspace_devices` rows outside the
 supported registration, move and tombstone paths. A fresh installation records
 an empty import result; devices are then created through the authenticated
 managed-device API and receive a workspace membership in that same transaction.
-The full acceptance matrix and rollout procedure for a release are in
-`docs/release-acceptance.md`.
+Use the backup, restore rehearsal and rollback procedures in this guide.
 
 1. Read the release notes, record the current output of
    `docker compose config --images`, and back up the master key separately.

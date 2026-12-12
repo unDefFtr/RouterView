@@ -6,12 +6,19 @@ for repository work.
 
 ## Repository Overview
 
-RouterView is a self-hosted MikroTik RouterOS monitoring dashboard:
+Nexora uses the RouterView packages and deployment names. Start with
+[the architecture guide](docs/architecture.md) for current boundaries.
 
-- `backend/` is a Rust 2021 Axum service using Tokio and `rusqlite`. It polls
-  RouterOS, stores traffic history in SQLite, and exposes REST and WebSocket
-  APIs.
-- `frontend/` is a Vue 3, Pinia, Vite, TypeScript, and Vitest application.
+- A workspace owns membership and topology. A managed device owns its
+  connection, credentials, worker, live stream, traffic and terminal edits.
+- Use the route ID for device context. Keep directory loading, selection and
+  invalid states in the registry and route layout. Child pages only render
+  after successful resolution. Service settings have no device context.
+- Keep the Rust/Axum handler, SQLite transaction, Vue client and business
+  tests together when changing an unreleased contract. Document the cutover
+  and preserve existing data. Avoid aliases for superseded client fields.
+- Work on the feature at hand. Historical ADRs in docs/archive record past
+  decisions and acceptance evidence. They do not define feature gates.
 - `compose.yaml`, `Dockerfile`, and `deploy/Caddyfile` define the supported
   production topology. Caddy serves the built frontend and proxies API and
   WebSocket traffic to the unexposed backend.
@@ -178,14 +185,15 @@ configuration, polling, API, or WebSocket code.
 
 ```bash
 pnpm --dir frontend install --frozen-lockfile
-pnpm --dir frontend typecheck
 pnpm --dir frontend test --run
 pnpm --dir frontend build
 ```
 
-The production build includes the bundle-budget check. Add focused Vitest
-coverage for changed behavior, including loading, error, empty, authorization,
-and responsive state transitions where applicable.
+Build runs type checking once before Vite. Use `pnpm --dir frontend typecheck`
+for a standalone check. Vite reports chunk sizes. Investigate unexpected
+increases in the affected route or shared imports. Prefer focused Vitest
+coverage of observable behavior. For a single feature, run the affected tests
+and build. Use the full suite for shared changes to navigation or state.
 
 ### Licenses and Dependency Inventory
 
@@ -219,8 +227,8 @@ non-conflicting ports, networks, and temporary secrets. Verify:
 - Caddy serves the frontend and proxies API traffic over HTTPS.
 - Container user, read-only root filesystem, capabilities, security options,
   networks, and port bindings remain hardened.
-- Expected readiness failures from an unconfigured or unreachable router are
-  distinguished from liveness failures.
+- Service readiness is independent of the number and reachability of routers.
+  Check individual device readiness through the managed-device API.
 
 Always tear down the exact isolated project with volumes and orphans removed.
 Never stop, recreate, inspect secrets from, or delete resources belonging to
@@ -261,9 +269,9 @@ completion report.
 
 ## Backend and Data Safety Invariants
 
-- Preserve API, WebSocket, configuration, and database compatibility unless
-  the task explicitly authorizes a breaking change and supplies a migration
-  and rollback plan.
+- Coordinate changes to unreleased client/server contracts in one branch.
+  Include migration and rollback instructions for persisted data changes.
+  Never delete or reset a developer's database without explicit approval.
 - The daemon holds an exclusive lifetime lock for writers. Run `admin`,
   `db migrate`, `db restore`, and key-management writer commands only after
   stopping the backend. Never replace these offline one-shot commands with
