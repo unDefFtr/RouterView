@@ -45,6 +45,20 @@ helpers over new abstractions or dependencies.
 - Use Cargo's locked dependency graph for verification and release commands.
   Include `--locked` whenever the command supports it.
 
+## Feature-driven development
+
+- Start with the requested user behavior and deliver it end to end. Favor
+  readable code, simple workflows and the smallest change that solves the
+  current problem.
+- Handle concrete failure modes at the boundary that owns them. Preserve
+  existing safeguards and avoid duplicate checks, speculative fallbacks and
+  abstractions for hypothetical future features.
+- Keep routine reviews and tests focused on the changed behavior and its
+  callers. Reserve broad engineering reviews and cleanup for major milestones
+  such as an integrated cutover or release preparation. Do not repeat a
+  repository-wide review for each feature or make unrelated cleanup a merge
+  requirement.
+
 ## Working Method
 
 1. Start with `git status --short --branch`. Existing tracked changes and
