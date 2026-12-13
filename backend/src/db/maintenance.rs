@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, MAIN_DB};
+use rusqlite::{backup::NO_PROGRESS, Connection, OpenFlags, MAIN_DB};
 use sha2::{Digest, Sha256};
 
 use super::schema;
@@ -225,7 +225,7 @@ pub fn restore_database(
     let temporary = temporary_path(target, "restore");
     create_private_empty_file(&temporary)?;
     let restore_result = (|| -> DatabaseResult<()> {
-        source_conn.backup(MAIN_DB, &temporary, None)?;
+        source_conn.backup(MAIN_DB, &temporary, NO_PROGRESS)?;
         let restored_report = normalize_and_check_snapshot(&temporary, false)?;
         if restored_report.table_counts != source_report.table_counts
             || restored_report.user_version != source_report.user_version
@@ -898,7 +898,7 @@ where
 
     let result = (|| -> DatabaseResult<DatabaseReport> {
         before_snapshot();
-        source.backup(MAIN_DB, &temporary, None)?;
+        source.backup(MAIN_DB, &temporary, NO_PROGRESS)?;
         // The live source may advance during an online backup. Security and
         // consistency guarantees therefore come exclusively from the snapshot.
         let backup_report = normalize_and_check_snapshot(&temporary, true)?;

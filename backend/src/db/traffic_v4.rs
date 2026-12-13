@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -1330,16 +1329,12 @@ impl TrafficDb {
             return Err(error);
         }
 
-        let conn = self.traffic_read_connection(control.as_ref())?;
+        let mut conn = self.traffic_read_connection(control.as_ref())?;
         if let Some(error) = traffic_query_interruption(control.as_ref()) {
             return Err(error);
         }
-        let progress_guard = control
-            .clone()
-            .map(|control| TrafficQueryProgressGuard::install(&conn, control));
-        let transaction = TrafficReadTransactionGuard::begin(&conn)?;
-        let result = operation(&conn);
-        drop(progress_guard);
+        let mut transaction = TrafficReadTransactionGuard::begin(conn.as_mut(), control.clone())?;
+        let result = operation(transaction.conn);
         transaction.rollback()?;
 
         if let Some(error) = traffic_query_interruption(control.as_ref()) {
@@ -1400,10 +1395,8 @@ enum TrafficReadConnection<'a> {
     Shared(MutexGuard<'a, Connection>),
 }
 
-impl Deref for TrafficReadConnection<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
+impl AsMut<Connection> for TrafficReadConnection<'_> {
+    fn as_mut(&mut self) -> &mut Connection {
         match self {
             Self::Dedicated(conn) => conn,
             Self::Shared(conn) => conn,
@@ -1412,17 +1405,37 @@ impl Deref for TrafficReadConnection<'_> {
 }
 
 struct TrafficReadTransactionGuard<'a> {
-    conn: &'a Connection,
+    conn: &'a mut Connection,
     active: bool,
+    has_progress_handler: bool,
 }
 
 impl<'a> TrafficReadTransactionGuard<'a> {
-    fn begin(conn: &'a Connection) -> DatabaseResult<Self> {
+    fn begin(
+        conn: &'a mut Connection,
+        control: Option<TrafficQueryControl>,
+    ) -> DatabaseResult<Self> {
         conn.execute_batch("BEGIN DEFERRED TRANSACTION;")?;
-        Ok(Self { conn, active: true })
+        let guard = Self {
+            conn,
+            active: true,
+            has_progress_handler: control.is_some(),
+        };
+        if let Some(control) = control {
+            guard.conn.progress_handler(
+                TRAFFIC_QUERY_PROGRESS_INTERVAL,
+                Some(move || control.interruption().is_some()),
+            )?;
+        }
+        Ok(guard)
     }
 
-    fn rollback(mut self) -> DatabaseResult<()> {
+    fn rollback(&mut self) -> DatabaseResult<()> {
+        // A cancelled query must not interrupt rollback or the next shared read.
+        if self.has_progress_handler {
+            self.conn.progress_handler(0, None::<fn() -> bool>)?;
+            self.has_progress_handler = false;
+        }
         self.conn.execute_batch("ROLLBACK;")?;
         self.active = false;
         Ok(())
@@ -1432,28 +1445,8 @@ impl<'a> TrafficReadTransactionGuard<'a> {
 impl Drop for TrafficReadTransactionGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.conn.execute_batch("ROLLBACK;");
+            let _ = self.rollback();
         }
-    }
-}
-
-struct TrafficQueryProgressGuard<'a> {
-    conn: &'a Connection,
-}
-
-impl<'a> TrafficQueryProgressGuard<'a> {
-    fn install(conn: &'a Connection, control: TrafficQueryControl) -> Self {
-        conn.progress_handler(
-            TRAFFIC_QUERY_PROGRESS_INTERVAL,
-            Some(move || control.interruption().is_some()),
-        );
-        Self { conn }
-    }
-}
-
-impl Drop for TrafficQueryProgressGuard<'_> {
-    fn drop(&mut self) {
-        self.conn.progress_handler(0, None::<fn() -> bool>);
     }
 }
 
@@ -3651,31 +3644,30 @@ mod tests {
 
     #[test]
     fn sqlite_progress_handler_interrupts_and_is_removed_after_query() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let guard = TrafficQueryProgressGuard::install(
-            &conn,
-            TrafficQueryControl::cancellable(cancelled.clone()),
-        );
+        let guard = TrafficReadTransactionGuard::begin(
+            &mut conn,
+            Some(TrafficQueryControl::cancellable(cancelled.clone())),
+        )
+        .unwrap();
         cancelled.store(true, Ordering::Relaxed);
-        let error = conn
-            .query_row(
-                "WITH RECURSIVE counter(value) AS (
+        let sql = "WITH RECURSIVE counter(value) AS (
                      VALUES(1) UNION ALL SELECT value + 1 FROM counter WHERE value < 100000
-                 ) SELECT SUM(value) FROM counter",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
+                 ) SELECT SUM(value) FROM counter";
+        let error = guard
+            .conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
             .unwrap_err();
         assert_eq!(
             error.sqlite_error_code(),
             Some(rusqlite::ErrorCode::OperationInterrupted)
         );
         drop(guard);
+        assert!(conn.is_autocommit());
         assert_eq!(
-            conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
+            conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
+            5_000_050_000
         );
     }
 

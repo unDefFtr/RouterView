@@ -5,6 +5,7 @@ use super::workspaces::{
 };
 use super::{schema, TrafficDb};
 use crate::secrets::{device_password_slot, EncryptedSecret};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{params, Connection};
 use std::path::Path;
 
@@ -739,8 +740,8 @@ fn workspace_device_page_plan_stays_inside_the_workspace_index() {
 
 static TRACED_STATEMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn trace_statement(event: rusqlite::trace::TraceEvent<'_>) {
-    if matches!(event, rusqlite::trace::TraceEvent::Stmt(..)) {
+fn trace_statement(event: TraceEvent<'_>) {
+    if matches!(event, TraceEvent::Stmt(..)) {
         TRACED_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -749,18 +750,17 @@ fn trace_statement(event: rusqlite::trace::TraceEvent<'_>) {
 /// statements it executed.
 fn traced_detail_load(db: &TrafficDb, router_ids: &[i64]) -> (usize, usize) {
     {
-        let conn = db.test_connection();
-        conn.trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_statement),
-        );
+        let mut conn = db.test_connection();
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_statement))
+            .unwrap();
     }
     TRACED_STATEMENTS.store(0, std::sync::atomic::Ordering::SeqCst);
     let rows = db.live_managed_device_rows(router_ids).unwrap();
     let statements = TRACED_STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
     {
-        let conn = db.test_connection();
-        conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+        let mut conn = db.test_connection();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
     }
     (rows.len(), statements)
 }

@@ -359,17 +359,19 @@ fn capture_statements<T>(
     operation: impl FnOnce() -> T,
 ) -> (T, Vec<StatementTrace>) {
     {
-        let conn = db.test_connection();
+        let mut conn = db.test_connection();
         STATEMENT_TRACES.with_borrow_mut(|traces| traces.clear());
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_PROFILE,
             Some(record_statement),
-        );
+        )
+        .unwrap();
     }
     let value = operation();
     let traces = {
-        let conn = db.test_connection();
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        let mut conn = db.test_connection();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         STATEMENT_TRACES.with_borrow_mut(std::mem::take)
     };
     (value, traces)
