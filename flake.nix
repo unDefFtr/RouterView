@@ -76,7 +76,7 @@
               src = ./frontend;
               inherit pnpm;
               fetcherVersion = 3;
-              hash = "sha256-9V1yvfxeX2/zhVzLmG8sMjOjzc+N9gYAZtG9l1pZb78=";
+              hash = "sha256-2FVz4Bbyb0NhRE1ZJ3QqKH3eoU+cxS+5ipwcKc3lrxM=";
             };
             nativeBuildInputs = [
               nodejs
