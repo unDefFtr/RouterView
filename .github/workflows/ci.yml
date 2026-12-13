@@ -37,7 +37,10 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --all-targets --all-features --locked
+        shell: bash
+        run: |
+          cargo test --workspace --all-targets --all-features --locked |
+            awk '{ print } /^test [[:alnum:]_:]+ \.\.\. FAILED$/ { print "::error::Failed Rust test " $2 }'
 
   frontend:
     name: Frontend (${{ matrix.os }})
